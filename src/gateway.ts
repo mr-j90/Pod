@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod';
 import { readFileSync, statSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
-import { manifestHash, Store, type DeploymentResources, type Project, type ProjectBot } from './store';
+import { manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
 type Config = { principals: Principal[] };
@@ -44,6 +44,30 @@ function projectInventory(store: Store, principal: Principal): ProjectSummary[] 
   }))();
 }
 
+function projectBotSummary(store: Store, project: ProjectSummary) {
+  if (project.bot) return project.bot;
+  const latest = store.provisioningRuns(project.id)[0];
+  const { bot }: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
+  if (!bot) return null;
+  if (bot.state === 'active') return { id: bot.id, state: bot.state };
+  return { name: bot.name, state: bot.state };
+}
+
+function portfolioStatus(store: Store, principal: Principal) {
+  return store.db.transaction(() => {
+    const inventory = projectInventory(store, principal);
+    const visible = new Set(inventory.map(project => project.id));
+    const projects = inventory.map(project => {
+      const workerStatus: Partial<Record<WorkerRun['state'], number>> = {};
+      for (const { state } of store.workers(project.id)) workerStatus[state] = (workerStatus[state] ?? 0) + 1;
+      return { ...project, bot: projectBotSummary(store, project), workerStatus };
+    });
+    const openDependencies = store.dependencies().filter(({ state, projectId, dependsOn }) =>
+      state === 'open' && visible.has(projectId) && visible.has(dependsOn));
+    return { projects, openDependencies };
+  })();
+}
+
 export function startGateway(configPath: string, port = 0) {
   const config = loadConfig(configPath);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
@@ -77,6 +101,9 @@ export function startGateway(configPath: string, port = 0) {
           mcp.registerTool(`${prefix}_create_dependency`, { description: 'Create a dependency from your project', inputSchema: dependencyInput }, data => call('/v1/dependencies', 'POST', data));
           mcp.registerTool(`${prefix}_resolve_dependency`, { description: 'Resolve a dependency on your project', inputSchema: { id: z.string().uuid() } }, ({ id }) => call(`/v1/dependencies/${id}/resolve`, 'POST'));
         }
+      }
+      if (principal.role === 'atlas') {
+        mcp.registerTool('pod_get_portfolio_status', { description: 'Brief Atlas on visible projects and their open dependencies', inputSchema: {} }, () => call('/v1/portfolio/status'));
       }
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       await mcp.connect(transport);
@@ -124,6 +151,9 @@ export function startGateway(configPath: string, port = 0) {
     if (request.method !== 'GET') return reply({ error: 'Not found' }, 404);
     const store = new Store();
     try {
+      if (url.pathname === '/v1/portfolio/status') {
+        return principal.role === 'atlas' ? reply(portfolioStatus(store, principal)) : reply({ error: 'Forbidden' }, 403);
+      }
       if (url.pathname === '/v1/projects') return reply(projectInventory(store, principal));
       const project = /^\/v1\/projects\/([a-z0-9-]+)(?:\/status)?$/.exec(url.pathname);
       if (project) {

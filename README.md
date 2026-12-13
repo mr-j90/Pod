@@ -74,11 +74,13 @@ A project principal can create a dependency with `POST /v1/dependencies` and JSO
 
 To enable Atlas discovery, set `"discoverProjects": true` on the `atlas` principal whose `id` matches the manifest's `spec.reportsTo`. Use `"projects": []` for discovery alone. `GET /v1/projects` and `pod_list_projects` refresh the inventory on each request. They include projects whose registered manifest completed provisioning with a persistent bot, including paused projects, and report the bot's `id` and `state`. Project detail and status reads, including `pod_get_project`, use the same scope and summaries.
 
+Atlas can read `GET /v1/portfolio/status` for one briefing across its project inventory. Each project includes its lifecycle state, recorded Orca bot state and identity when known, and worker counts by recorded state. The briefing includes open dependencies whose requester and provider are both visible to Atlas.
+
 ## MCP
 
 The same gateway command also serves stateless Streamable HTTP MCP at `http://127.0.0.1:8787/mcp`. Configure your MCP client to send the same `Authorization: Bearer <token>` header on every request. Requests with an Origin header are accepted only when it exactly matches the gateway's loopback origin; the HTTP Host must also match `127.0.0.1` and its listening port. Requests without an Origin are supported for local non-browser clients.
 
-The MCP tools are `pod_list_projects`, `pod_get_project`, and, for project principals, `pod_get_inbox`, `pod_send_message`, `pod_ack_message`, `pod_create_dependency`, and `pod_resolve_dependency`. The corresponding `fleet_*` names remain available as aliases. They use the same authorization and policy checks as the gateway endpoints. MCP is stateless and supports only this subset. Do not expose this local bearer-token service to an untrusted network.
+Both roles can use `pod_list_projects` and `pod_get_project`. Atlas can call `pod_get_portfolio_status`. Project principals can use `pod_get_inbox`, `pod_send_message`, `pod_ack_message`, `pod_create_dependency`, and `pod_resolve_dependency`. The discovery and project tools retain their `fleet_*` aliases. All tools use the same authorization and policy checks as the gateway endpoints. Do not expose this local bearer-token service to an untrusted network.
 
 ## Local coordination
 

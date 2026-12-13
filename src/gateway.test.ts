@@ -116,6 +116,97 @@ test('Atlas discovers newly provisioned projects through the gateway', async () 
   }
 });
 
+test('Atlas receives a consolidated portfolio briefing for its visible projects', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pod-portfolio-'));
+  const previous = process.env.POD_DB;
+  const database = join(dir, 'pod.sqlite');
+  process.env.POD_DB = database;
+  const config = join(dir, 'config.json');
+  const atlas = 'a'.repeat(32), scoped = 's'.repeat(32), beta = 'b'.repeat(32);
+  const path = '/v1/portfolio/status';
+  const toolName = 'pod_get_portfolio_status';
+  const store = new Store(database);
+  let server: ReturnType<typeof startGateway> | undefined;
+  try {
+    writeFileSync(config, JSON.stringify({ principals: [
+      { id: 'atlas', token: atlas, role: 'atlas', projects: [], discoverProjects: true },
+      { id: 'scoped-atlas', token: scoped, role: 'atlas', projects: ['alpha', 'pending'] },
+      { id: 'beta', token: beta, role: 'project', projects: ['beta'] },
+    ] }), { mode: 0o600 });
+
+    for (const [id, name, reportsTo] of [
+      ['gamma', 'Gamma', 'another-atlas'], ['beta', 'Beta', 'atlas'], ['alpha', 'Alpha', 'atlas'], ['pending', 'Pending', 'atlas'],
+    ]) {
+      const manifest = JSON.stringify({ spec: { reportsTo, policies: { allowCrossProjectAccess: true } } });
+      store.register({ id, name, manifest, state: 'draft' });
+      store.resolveApproval(store.requestApproval(id, 'deploy'), 'approved');
+      const { run } = store.beginDeployment(store.project(id)!);
+      const runId = `run-${id}`;
+      const botName = `pod-${id}`;
+      if (id === 'pending') {
+        store.saveProvisioning(run, { runId, bot: { name: botName, runId, state: 'awaiting_owner_acceptance', receipt: 'pending-offer' } }, 'awaiting_owner_acceptance');
+      } else {
+        store.saveProvisioning(run, { runId, bot: { name: botName, runId, id: `bot-${id}`, state: 'active' } }, 'active');
+        const issue = { sourceId: '1', number: 1, title: 'Test issue', state: 'open', url: `https://example.com/${id}/issues/1`, updatedAt: '2026-12-13T12:00:00Z' };
+        store.ingestIssues(id, `github:example/${id}`, [issue], undefined);
+        const worker = store.reserveWorker(store.project(id)!, store.events(id)[0]!, runId, 1)!;
+        store.startWorker(worker.id, `dispatch-${id}`, null);
+        if (id === 'beta') store.settleWorker(worker.id, 'succeeded', { summary: 'Done' });
+        if (id === 'gamma') store.settleWorker(worker.id, 'failed', { summary: 'Failed' });
+      }
+    }
+    store.setState('beta', 'paused');
+    const blocker = { projectId: 'alpha', dependsOn: 'beta', description: 'Publish the schema', state: 'open' };
+    const { id } = store.dependency(blocker.projectId, blocker.dependsOn, blocker.description);
+    store.resolveDependency(store.dependency('beta', 'alpha', 'Review the change').id);
+    store.dependency('alpha', 'gamma', 'Wait for an out-of-scope provider');
+    store.dependency('gamma', 'beta', 'Out-of-scope requester');
+
+    server = startGateway(config);
+    const base = `http://127.0.0.1:${server.port}`;
+    const request = (path: string, token?: string, method = 'GET') => fetch(`${base}${path}`, { method, headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    const rpc = async (token: string, method: string, params: object = {}) => {
+      const response = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-03-26' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()).result;
+    };
+
+    const response = await request(path, atlas);
+    expect(response.status).toBe(200);
+    const alphaSummary = { id: 'alpha', name: 'Alpha', state: 'active', bot: { id: 'bot-alpha', state: 'active' }, workerStatus: { running: 1 } };
+    const expected = {
+      projects: [alphaSummary, { id: 'beta', name: 'Beta', state: 'paused', bot: { id: 'bot-beta', state: 'active' }, workerStatus: { succeeded: 1 } }],
+      openDependencies: [{ id, ...blocker }],
+    };
+    expect(await response.json()).toEqual(expected);
+
+    const call = { name: toolName, arguments: {} };
+    const result = await rpc(atlas, 'tools/call', call);
+    expect(result.isError).toBe(false);
+    expect(JSON.parse(result.content[0].text)).toEqual(expected);
+    expect(await (await request(path, scoped)).json()).toEqual({
+      projects: [alphaSummary, { id: 'pending', name: 'Pending', state: 'awaiting_owner_acceptance', bot: { name: 'pod-pending', state: 'awaiting_owner_acceptance' }, workerStatus: {} }],
+      openDependencies: [],
+    });
+
+    expect((await request(path)).status).toBe(401);
+    expect((await request(path, beta)).status).toBe(403);
+    expect((await rpc(beta, 'tools/list')).tools.map((tool: { name: string }) => tool.name)).not.toContain(toolName);
+    expect((await rpc(beta, 'tools/call', call)).isError).toBe(true);
+    expect((await request(`/v1/dependencies/${id}/resolve`, beta, 'POST')).status).toBe(200);
+    expect(await (await request(path, atlas)).json()).toEqual({ ...expected, openDependencies: [] });
+  } finally {
+    await server?.stop(true);
+    store.close();
+    if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('gateway authenticates and confines project and inbox reads', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pod-gateway-'));
   const previous = process.env.POD_DB;
