@@ -3,10 +3,11 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod';
 import { readFileSync, statSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
-import { Store } from './store';
+import { manifestHash, Store, type DeploymentResources, type Project, type ProjectBot } from './store';
 
-type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[] };
+type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
 type Config = { principals: Principal[] };
+type ProjectSummary = Pick<Project, 'id' | 'name' | 'state'> & { bot?: Pick<Extract<ProjectBot, { state: 'active' }>, 'id' | 'state'> };
 const dependencyInput = z.strictObject({ dependsOn: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), description: z.string().min(1) });
 
 function loadConfig(path: string): Config {
@@ -16,13 +17,31 @@ function loadConfig(path: string): Config {
   if (!value || typeof value !== 'object' || !('principals' in value) || !Array.isArray(value.principals) || value.principals.length === 0) throw new Error('Gateway config requires principals');
   const ids = new Set<string>(), tokens = new Set<string>();
   const principals: Principal[] = value.principals.map((item: unknown) => {
-    if (!item || typeof item !== 'object' || !('id' in item) || !('token' in item) || !('role' in item) || !('projects' in item) || typeof item.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.id) || typeof item.token !== 'string' || !/^[A-Za-z0-9_-]{32,}$/.test(item.token) || (item.role !== 'project' && item.role !== 'atlas') || !Array.isArray(item.projects) || !item.projects.length || !item.projects.every((x: unknown) => typeof x === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x))) throw new Error('Invalid gateway principal');
+    if (!item || typeof item !== 'object' || !('id' in item) || !('token' in item) || !('role' in item) || !('projects' in item) || typeof item.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.id) || typeof item.token !== 'string' || !/^[A-Za-z0-9_-]{32,}$/.test(item.token) || (item.role !== 'project' && item.role !== 'atlas') || !Array.isArray(item.projects) || !item.projects.every((x: unknown) => typeof x === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x))) throw new Error('Invalid gateway principal');
+    const discoverProjects = 'discoverProjects' in item ? item.discoverProjects : false;
+    if (typeof discoverProjects !== 'boolean' || (discoverProjects && item.role !== 'atlas')) throw new Error('Invalid Atlas project discovery grant');
+    if (!discoverProjects && item.projects.length === 0) throw new Error('Invalid gateway principal');
     if (ids.has(item.id) || tokens.has(item.token)) throw new Error('Duplicate gateway principal or token');
     if (item.role === 'project' && (item.projects.length !== 1 || item.projects[0] !== item.id)) throw new Error('Project principal ID must match its sole project scope');
     ids.add(item.id); tokens.add(item.token);
-    return { id: item.id, token: item.token, role: item.role, projects: item.projects };
+    return { id: item.id, token: item.token, role: item.role, projects: item.projects, discoverProjects };
   });
   return { principals };
+}
+
+function projectSummary({ id, name, state }: Project) { return { id, name, state }; }
+
+function projectInventory(store: Store, principal: Principal): ProjectSummary[] {
+  if (!principal.discoverProjects) return store.projects().filter(project => principal.projects.includes(project.id)).map(projectSummary);
+
+  return store.db.transaction(() => store.projects().flatMap(project => {
+    if (JSON.parse(project.manifest)?.spec?.reportsTo !== principal.id) return [];
+    const hash = manifestHash(project.manifest);
+    const deployment = store.provisioningRuns(project.id).find(run => run.state === 'active' && run.manifestHash === hash);
+    if (!deployment) return [];
+    const { bot }: DeploymentResources = JSON.parse(deployment.resources);
+    return bot?.state === 'active' ? [{ ...projectSummary(project), bot: { id: bot.id, state: bot.state } }] : [];
+  }))();
 }
 
 export function startGateway(configPath: string, port = 0) {
@@ -105,13 +124,17 @@ export function startGateway(configPath: string, port = 0) {
     if (request.method !== 'GET') return reply({ error: 'Not found' }, 404);
     const store = new Store();
     try {
-      const summary = (p: { id: string; name: string; state: string }) => ({ id: p.id, name: p.name, state: p.state });
-      if (url.pathname === '/v1/projects') return reply(store.projects().filter(p => principal.projects.includes(p.id)).map(summary));
+      if (url.pathname === '/v1/projects') return reply(projectInventory(store, principal));
       const project = /^\/v1\/projects\/([a-z0-9-]+)(?:\/status)?$/.exec(url.pathname);
       if (project) {
-        if (!principal.projects.includes(project[1]!)) return reply({ error: 'Forbidden' }, 403);
-        const item = store.project(project[1]!);
-        return item ? reply(summary(item)) : reply({ error: 'Not found' }, 404);
+        const id = project[1]!;
+        if (principal.discoverProjects) {
+          const summary = projectInventory(store, principal).find(item => item.id === id);
+          return summary ? reply(summary) : reply({ error: 'Forbidden' }, 403);
+        }
+        if (!principal.projects.includes(id)) return reply({ error: 'Forbidden' }, 403);
+        const item = store.project(id);
+        return item ? reply(projectSummary(item)) : reply({ error: 'Not found' }, 404);
       }
       const inbox = /^\/v1\/agents\/([a-z0-9-]+)\/inbox$/.exec(url.pathname);
       if (inbox) {
