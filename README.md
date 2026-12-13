@@ -48,7 +48,7 @@ sudo -k
 
 Keep the existing enrollment when updating the helper. A replacement key invalidates signatures made with the previous key. The enrollment holds a public key and a device-bound wrapped key reference. The Secure Enclave requires user presence for each signature. `pod approvals resolve` prompts for Touch ID or the login password whether you approve or reject. On a machine without the required macOS facilities, the decision fails and stays pending. [Apple Secure Enclave key protection](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave)
 
-Pod verifies signatures using the root-owned public key. A signature binds the approval ID, project or Atlas, action, manifest hash, decision, and any checkout path or Atlas MCP URL. SQLite stores the decision and signature. The guarantee depends on a trusted Pod runtime and enrollment. A process that controls the macOS UI, knows your password, or has administrator access may obtain consent or replace that trust. A database writer can still delete records, restore old valid decisions, or alter other local state.
+Pod verifies signatures using the root-owned public key. A signature binds the approval ID, project or Atlas, action, manifest hash, decision, and any checkout path and directory identity or Atlas MCP URL. SQLite stores the decision and signature. The guarantee depends on a trusted Pod runtime and enrollment. A process that controls the macOS UI, knows your password, or has administrator access may obtain consent or replace that trust. A database writer can still delete records or restore old valid decisions. A same-user database writer can alter cached provisioning resources and lifecycle state, including marking a project active. Sandboxing agents away from the Pod database is the boundary for protecting those records.
 
 Existing active projects continue to poll, dispatch, and report status. Redeploying the same manifest of an already-active project returns the recorded deployment as `unchanged` without requesting approval or calling Orca. A new deployment or a changed manifest requires a signed approval.
 
@@ -100,14 +100,14 @@ pod project plan projects/my-project.yaml
 pod project register projects/my-project.yaml
 ```
 
-Run deployment commands from the root of the project's local checkout, or set `POD_ORCA_REPO_PATH` to that checkout. Set the variable if you use the unlinked CLI from the Pod checkout.
+Request deployment approval from the root of the project's local checkout, or set `POD_ORCA_REPO_PATH` to that checkout. Set the variable before requesting approval if you use the unlinked CLI from the Pod checkout.
 
 ```sh
 pod project deploy my-project --dry-run
 pod approvals request my-project deploy
 ```
 
-Replace `APPROVAL_ID` with the `id` returned by the approval request.
+Replace `APPROVAL_ID` with the `id` returned by the approval request. Review the returned `repoPath`. Pod deploys from that checkout even when the deploy command runs from another directory. Request a fresh approval if you move or replace the checkout.
 
 ```sh
 pod approvals resolve APPROVAL_ID approved
