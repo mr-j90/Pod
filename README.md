@@ -32,7 +32,38 @@ Start the Orca app and check its local runtime.
 pod doctor
 ```
 
-### Add a project
+### Deploy Atlas
+
+Start the Pod gateway from a local shell outside Orca so it can provision project coordinators. Use the same `POD_DB` for the gateway, the CLI, and the Orca bot chat. If you already run the gateway, use its config and listening port. For an Atlas-only gateway, create a private config with an empty principals array.
+
+```sh
+umask 077
+mkdir -p ~/.pod
+printf '%s\n' '{"principals":[]}' > ~/.pod/atlas-gateway.json
+pod gateway serve ~/.pod/atlas-gateway.json 8787
+```
+
+In a separate shell, preview the deployment and request approval. Atlas uses `http://127.0.0.1:8787/mcp` by default. If your gateway uses a different port, set `POD_ATLAS_MCP_URL` to its loopback MCP URL before requesting approval.
+
+```sh
+pod atlas deploy --dry-run
+pod atlas deploy
+pod approvals resolve <approval-id> approved
+```
+
+Replace `<approval-id>` with the `approvalId` from `pod atlas deploy`. Ask an existing local Orca bot to run `pod atlas deploy` in its chat. Accept the Atlas card there with its proposed name and purpose. Run `pod atlas deploy` again to record Atlas's identity and configure its Pod tool. `pod status` shows Atlas's state and bot identity. Repeating deployment reuses the existing bot and tool. An owner-only file beside the database holds Atlas's gateway token. Atlas discovers deployed Pod projects automatically.
+
+### Add a project with Atlas
+
+In Atlas's Home Chat, give Atlas a Project manifest and the absolute path to an existing local checkout of the manifest's GitHub repository. Ask Atlas to propose the project and show you the plan and approval ID. Approve it from your shell.
+
+```sh
+pod approvals resolve <approval-id> approved
+```
+
+Ask Atlas to deploy the project. Accept the project bot card in Atlas's Home Chat, then ask Atlas to repeat the deployment. The project becomes active and appears in Atlas's portfolio status. The latest `deploy` approval for the registered manifest governs deployment. Atlas can request approval through Pod, and the operator resolves it with the CLI.
+
+### Add a project from the CLI
 
 Copy `projects/pod.yaml` to a new manifest such as `projects/my-project.yaml`. Edit these fields.
 
@@ -143,7 +174,7 @@ Atlas can read `GET /v1/portfolio/status` for one briefing across its project in
 
 The same gateway command also serves stateless Streamable HTTP MCP at `http://127.0.0.1:8787/mcp`. Configure your MCP client to send the same `Authorization: Bearer <token>` header on every request. Requests with an Origin header are accepted only when it exactly matches the gateway's loopback origin; the HTTP Host must also match `127.0.0.1` and its listening port. Requests without an Origin are supported for local non-browser clients.
 
-Both roles can use `pod_list_projects` and `pod_get_project`. Atlas can call `pod_get_portfolio_status`. Project principals can use `pod_get_inbox`, `pod_send_message`, `pod_ack_message`, `pod_create_dependency`, and `pod_resolve_dependency`. The discovery and project tools retain their `fleet_*` aliases. All tools use the same authorization and policy checks as the gateway endpoints. Do not expose this local bearer-token service to an untrusted network.
+Both roles can use `pod_list_projects` and `pod_get_project`. Atlas can call `pod_get_portfolio_status`, `pod_propose_project` with a manifest object, and `pod_deploy_project` with a project `id` and optional absolute `repoPath`. The corresponding write endpoints are `POST /v1/projects/propose` with `{"manifest": {...}}` and `POST /v1/projects/<id>/deploy` with `{"repoPath": "..."}`. Deployment runs through the loopback gateway and posts the card in Atlas's Home Chat. Project principals can use `pod_get_inbox`, `pod_send_message`, `pod_ack_message`, `pod_create_dependency`, and `pod_resolve_dependency`. The discovery and project tools retain their `fleet_*` aliases. All tools use the same authorization and policy checks as the gateway endpoints. Do not expose this local bearer-token service to an untrusted network.
 
 ## Local coordination
 
