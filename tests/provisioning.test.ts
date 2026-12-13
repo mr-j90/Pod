@@ -55,6 +55,42 @@ function fixture() {
   return { dir, db, registerAndApprove, cli, json, deploymentArgs, deploymentEnv, accept, orcaState, saveOrca };
 }
 
+test("Atlas deploy waits for approval and owner acceptance, then reuses its bot and MCP tool", () => {
+  const f = fixture();
+  try {
+    const args = ["atlas", "deploy"];
+    expect(f.json([...args, "--dry-run"])).toMatchObject({ dryRun: true, mcpUrl: "http://127.0.0.1:8787/mcp" });
+    expect(f.json(["approvals", "list"])).toEqual([]);
+    expect(f.json(["status"]).atlas).toBeNull();
+    const pending = f.json(args);
+    expect(pending).toMatchObject({ state: "awaiting_approval", approvalId: expect.any(String) });
+    expect(f.json(args)).toEqual(pending);
+    expect(f.json(["approvals", "list"])).toEqual([expect.objectContaining({ id: pending.approvalId, projectId: null, action: "deploy", state: "pending" })]);
+    expect(f.orcaState().offers).toEqual([]);
+    f.json(["approvals", "resolve", pending.approvalId, "rejected"]);
+    const renewed = f.json(args);
+    expect(renewed.approvalId).not.toBe(pending.approvalId);
+    expect(f.orcaState().offers).toEqual([]);
+    f.json(["approvals", "resolve", renewed.approvalId, "approved"]);
+
+    expect(f.cli(args, { POD_TEST_SHELL: "1" }).stderr).toContain("Run this from a bot's chat.");
+    const waiting = f.json(args);
+    expect(waiting).toMatchObject({ approvalId: renewed.approvalId, state: "awaiting_owner_acceptance", bot: { name: "Atlas", state: "awaiting_owner_acceptance" } });
+    expect(f.json(args)).toEqual(waiting);
+    expect(f.json(["status"]).atlas).toEqual(waiting);
+    expect(f.orcaState().offers).toHaveLength(1);
+    f.accept("Atlas");
+    const active = f.json(args);
+    expect(active).toMatchObject({ state: "active", bot: { id: "bot-1", name: "Atlas", state: "active" } });
+    expect(f.json(args)).toEqual(active);
+    expect(f.json(["status"])).toMatchObject({ atlas: active, projects: [] });
+    expect(active).not.toHaveProperty("token");
+    expect(f.orcaState()).toMatchObject({ bots: [expect.objectContaining({ id: "bot-1" })], repos: [], runs: [], terminals: [],
+      tools: [{ botId: "bot-1", name: "pod", source: expect.stringContaining("atlas mcp") }] });
+    expect(f.orcaState().offers).toHaveLength(1);
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
 test("deploys and reapplies an Orca workspace with no terminals or visual layouts", () => {
   const f = fixture();
   try {

@@ -10,6 +10,7 @@ export type OrcaFixture = {
   runs: { id: string; objective: string; coordinator_handle: string }[];
   offers: Offer[];
   bots: Bot[];
+  tools?: { botId: string; name: string; source: string }[];
   terminalListsWithoutLayouts?: number;
 };
 
@@ -70,6 +71,18 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     break;
   }
   case "bot list": reply({ bots: state.bots, unreachable: [] }); break;
+  case "bot tools": {
+    const botId = flag("--bot");
+    if (!state.bots.some(bot => bot.id === botId)) throw new Error(`Unexpected bot ${botId}`);
+    state.tools ??= [];
+    if (args[2] === "add") {
+      const tool = { botId, name: flag("--name"), source: args[3]! };
+      if (state.tools.some(entry => entry.botId === botId && entry.name === tool.name)) throw new Error("Duplicate MCP tool");
+      state.tools.push(tool);
+      reply({ tool: { name: tool.name, detail: tool.source } });
+    } else reply({ own: state.tools.filter(tool => tool.botId === botId).map(({ name, source }) => ({ name, detail: source })) });
+    break;
+  }
   case "bot create": {
     if (!args.includes("--offer") || flag("--agent") !== "codex") throw new Error("Expected a Codex bot offer");
     if (process.env.POD_TEST_SHELL) {

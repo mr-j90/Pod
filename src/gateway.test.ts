@@ -1,10 +1,151 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { startGateway } from './gateway';
 import { deployProject } from './orchestrator';
-import { Store } from './store';
+import { manifestHash, Store } from './store';
+
+test('Atlas proposes a draft and deploys only the latest CLI-approved manifest', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pod-proposals-'));
+  const previous = process.env.POD_DB;
+  const database = join(dir, 'pod.sqlite');
+  process.env.POD_DB = database;
+  const config = join(dir, 'config.json');
+  const alpha = 'a'.repeat(32), atlas = 'b'.repeat(32);
+  const manifest = Bun.YAML.parse(readFileSync(resolve('tests/fixtures/provisioning/alpha.yaml'), 'utf8')) as Record<string, unknown>;
+  const store = new Store(database);
+  let server: ReturnType<typeof startGateway> | undefined;
+  let accepted = false;
+  const calls: string[] = [];
+  const adapter: Parameters<typeof deployProject>[1] = {
+    async discoverCapabilities() {
+      calls.push('discover');
+      return { adapter: { health: true, discoverCapabilities: true, listProjects: true, provisionProject: true, ensureBot: true,
+        invokeBot: false, ensureTask: false, dispatchWorker: false, ensureAutomation: false, getExecutionStatus: false, cancelExecution: false }, runtimeCapabilities: [], appVersion: undefined };
+    },
+    async provisionProject(input) {
+      calls.push('provision');
+      expect(input).toMatchObject({ projectId: 'alpha', repository: 'fixtures/alpha', path: dir });
+      return { repoId: 'repo-alpha', runId: 'run-alpha', caller: 'coordinator-alpha' };
+    },
+    async ensureBot({ name, runId }, prior) {
+      calls.push('bot');
+      if (accepted) {
+        expect(prior?.state).toBe('awaiting_owner_acceptance');
+        return { name, runId, id: 'bot-alpha', state: 'active' };
+      }
+      return { name, runId, state: 'awaiting_owner_acceptance', receipt: 'alpha-offer' };
+    },
+    async ensureTask() { throw new Error('Unexpected task creation'); },
+    async dispatchWorker() { throw new Error('Unexpected worker dispatch'); },
+    async getExecutionStatus() { throw new Error('Unexpected execution status read'); },
+  };
+  const cli = (...args: string[]) => {
+    const result = Bun.spawnSync([process.execPath, resolve('src/cli.ts'), ...args], { env: { ...process.env, POD_DB: database } });
+    expect(result.stderr.toString()).toBe('');
+    expect(result.exitCode).toBe(0);
+    return JSON.parse(result.stdout.toString());
+  };
+  try {
+    writeFileSync(config, JSON.stringify({ principals: [
+      { id: 'alpha', token: alpha, role: 'project', projects: ['alpha'] },
+      { id: 'atlas', token: atlas, role: 'atlas', projects: [], discoverProjects: true },
+    ] }), { mode: 0o600 });
+    server = startGateway(config, 0, adapter);
+    const base = `http://127.0.0.1:${server.port}`;
+    const post = (path: string, token: string, body: object) => fetch(`${base}${path}`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-03-26' }, body: JSON.stringify(body),
+    });
+    const rpc = async (token: string, method: string, params: object = {}) => {
+      const response = await post('/mcp', token, { jsonrpc: '2.0', id: 1, method, params });
+      return (await response.json()).result;
+    };
+    const tool = async (token: string, name: string, args: object = {}) => {
+      const result = await rpc(token, 'tools/call', { name, arguments: args });
+      return { error: result.isError, body: result.isError ? result.content[0].text : JSON.parse(result.content[0].text) };
+    };
+    const list = async (token: string) => (await rpc(token, 'tools/list')).tools.map(({ name }: { name: string }) => name);
+    const proposal = '/v1/projects/propose', deployment = '/v1/projects/alpha/deploy';
+    const deployInput = { repoPath: dir };
+    for (const [name, path, input, args] of [
+      ['pod_propose_project', proposal, { manifest }, { manifest }],
+      ['pod_deploy_project', deployment, deployInput, { id: 'alpha', ...deployInput }],
+    ] as const) {
+      expect((await post(path, alpha, input)).status).toBe(403);
+      expect(await list(alpha)).not.toContain(name);
+      expect(await list(atlas)).toContain(name);
+      expect((await tool(alpha, name, args)).error).toBe(true);
+    }
+    expect((await post(proposal, atlas, { manifest: {} })).status).toBe(400);
+    expect(store.projects()).toEqual([]);
+    expect(store.approvals()).toEqual([]);
+
+    const proposed = await tool(atlas, 'pod_propose_project', { manifest });
+    expect(proposed.error).toBe(false);
+    const { approvalId } = proposed.body;
+    const hash = manifestHash(store.project('alpha')!.manifest);
+    expect(proposed.body).toMatchObject({ project: { id: 'alpha', state: 'draft' }, plan: { projectId: 'alpha', manifestHash: hash, repository: 'fixtures/alpha' }, approvalId: expect.any(String) });
+    expect(store.approvals()).toEqual([expect.objectContaining({ id: approvalId, projectId: 'alpha', action: 'deploy', state: 'pending', manifestHash: hash })]);
+    const refused = async (state: string) => {
+      const response = await post(deployment, atlas, deployInput);
+      expect(response.status).toBe(403);
+      expect((await response.json()).error).toContain(`(${state})`);
+      expect(calls).toEqual([]);
+      expect(store.provisioningRuns('alpha')).toEqual([]);
+    };
+
+    for (const token of [alpha, atlas]) {
+      expect((await post(`/v1/approvals/${approvalId}/resolve`, token, { decision: 'approved' })).status).toBe(404);
+      expect((await list(token)).filter((name: string) => name.includes('approval'))).toEqual([]);
+      expect((await tool(token, 'pod_resolve_approval', { id: approvalId, decision: 'approved' })).error).toBe(true);
+    }
+    expect(store.approvals()[0]).toMatchObject({ state: 'pending' });
+    await refused('pending');
+    cli('approvals', 'resolve', approvalId, 'rejected');
+    await refused('rejected');
+
+    const { id: older } = cli('approvals', 'request', 'alpha', 'deploy');
+    cli('approvals', 'resolve', older, 'approved');
+    const { id: latest } = cli('approvals', 'request', 'alpha', 'deploy');
+    await refused('pending');
+    cli('approvals', 'resolve', latest, 'rejected');
+    await refused('rejected');
+
+    const revised = { ...manifest, metadata: { id: 'alpha', name: 'Revised Alpha' } };
+    const path = join(dir, 'revised.yaml');
+    writeFileSync(path, JSON.stringify(revised));
+    cli('project', 'register', path);
+    await refused('missing');
+    const request = await post(proposal, atlas, { manifest: revised });
+    expect(request.status).toBe(201);
+    const { approvalId: currentApproval } = await request.json();
+    cli('approvals', 'resolve', currentApproval, 'approved');
+
+    const provision = () => tool(atlas, 'pod_deploy_project', { id: 'alpha', ...deployInput });
+    const waiting = await provision();
+    expect(waiting).toMatchObject({ error: false, body: { state: 'awaiting_owner_acceptance' } });
+    expect(store.project('alpha')?.state).toBe('awaiting_owner_acceptance');
+    expect(store.provisioningRuns('alpha')).toEqual([expect.objectContaining({ approvalId: currentApproval, state: 'awaiting_owner_acceptance' })]);
+    expect((await tool(atlas, 'pod_get_portfolio_status')).body.projects).toEqual([]);
+    accepted = true;
+    const active = await provision();
+    expect(active).toMatchObject({ error: false, body: { state: 'active' } });
+    expect(store.provisioningRuns('alpha')).toEqual([expect.objectContaining({ id: waiting.body.provisioningRunId, state: 'active' })]);
+    expect(await provision()).toEqual({ error: false, body: { ...active.body, unchanged: true } });
+    expect(calls).toEqual(['discover', 'provision', 'bot', 'discover', 'bot']);
+    expect((await tool(atlas, 'pod_get_portfolio_status')).body.projects).toEqual([
+      expect.objectContaining({ id: 'alpha', name: 'Revised Alpha', state: 'active', bot: { id: 'bot-alpha', state: 'active' } }),
+    ]);
+    expect((await post(proposal, atlas, { manifest })).status).toBe(409);
+    expect(store.project('alpha')).toMatchObject({ name: 'Revised Alpha', state: 'active' });
+  } finally {
+    await server?.stop(true);
+    store.close();
+    if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('Atlas discovers newly provisioned projects through the gateway', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pod-discovery-'));
