@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { dispatchIssues, deployProject, syncWorkers } from "../src/orchestrator";
 import { OrcaAdapterError, type OrcaAdapter } from "../src/orca";
 import { Store } from "../src/store";
@@ -144,6 +144,31 @@ test("dispatch records an event, native task and worker evidence and enforces th
     await dispatchIssues(store, adapter, "a");
     expect(tasks.map(task => task.title)).toEqual(["GitHub example/repo#1", "GitHub example/repo#2"]);
   } finally { store.close(); }
+});
+
+test("dispatch gives the only worker slot to the first inserted issue when receipt times tie", async () => {
+  const { store, adapter, deploy, approve, issue } = fixture();
+  const randomUUID = spyOn(crypto, "randomUUID");
+  try {
+    approve();
+    await deploy();
+    const receivedAt = "2026-01-03T00:00:00.000Z";
+    setSystemTime(new Date(receivedAt));
+    randomUUID
+      .mockReturnValueOnce("ffffffff-ffff-4fff-bfff-ffffffffffff")
+      .mockReturnValueOnce("00000000-0000-4000-8000-000000000000");
+    issue("a", 2);
+    issue("a", 1);
+    expect(store.events("a").map(event => event.receivedAt)).toEqual([receivedAt, receivedAt]);
+
+    const workers = await dispatchIssues(store, adapter, "a");
+    expect(workers).toHaveLength(1);
+    expect(workers[0]).toMatchObject({ sourceId: "2", state: "running" });
+  } finally {
+    setSystemTime();
+    randomUUID.mockRestore();
+    store.close();
+  }
 });
 
 test("a failed worker preflight can retry the same native task", async () => {

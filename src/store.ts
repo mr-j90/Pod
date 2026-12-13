@@ -191,7 +191,8 @@ export class Store {
   }
   events(project?: string) {
     const sql = "SELECT id, project_id AS projectId, source, source_id AS sourceId, occurred_at AS occurredAt, received_at AS receivedAt, payload FROM events";
-    return project ? this.db.query<StoredEvent, [string]>(`${sql} WHERE project_id=? ORDER BY received_at, id`).all(project) : this.db.query<StoredEvent, []>(`${sql} ORDER BY received_at, id`).all();
+    const order = "ORDER BY received_at, rowid";
+    return project ? this.db.query<StoredEvent, [string]>(`${sql} WHERE project_id=? ${order}`).all(project) : this.db.query<StoredEvent, []>(`${sql} ${order}`).all();
   }
   workers(project?: string): WorkerRun[] {
     return project ? this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE t.project_id=? ORDER BY w.rowid`).all(project) : this.db.query<WorkerRun, []>(`${workerSelect} ORDER BY w.rowid`).all();

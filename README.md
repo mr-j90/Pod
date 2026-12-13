@@ -51,6 +51,8 @@ pod workers list pod
 
 Pod sends issue content as untrusted JSON alongside fixed acceptance criteria. It starts Codex in a dedicated Orca worktree with local workspace write access, no shell network access, and connectors disabled. The checkout must be free of project-level Codex configuration. A human reviews and publishes the worker's changes. `workers sync` collects results, and `workers list` shows the recorded Orca task, dispatch, and completion evidence. A start whose outcome is uncertain holds its worker slot for inspection.
 
+Dispatch considers issues in order of their first recorded receipt timestamp. When timestamps tie, the earlier SQLite insertion comes first. Dispatch uses the latest stored update for each issue.
+
 ## Local gateway
 
 The gateway listens only on `127.0.0.1`. It requires an owner-only JSON config file with unique bearer tokens and explicit project scopes. Generate a private example configuration and start it with the same `POD_DB` used for registration:
