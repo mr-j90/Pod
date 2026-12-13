@@ -6,7 +6,7 @@ import { startGateway } from './gateway';
 import { deployProject } from './orchestrator';
 import { Store } from './store';
 
-test.skip('Atlas discovers newly provisioned projects through the gateway (red-test-AC-1, red-test-AC-2, red-test-AC-3)', async () => {
+test('Atlas discovers newly provisioned projects through the gateway', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pod-discovery-'));
   const previous = process.env.POD_DB;
   const database = join(dir, 'pod.sqlite');

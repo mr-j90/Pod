@@ -59,7 +59,7 @@ Dispatch considers issues in order of their first recorded receipt timestamp. Wh
 
 ## Local gateway
 
-The gateway listens only on `127.0.0.1`. It requires an owner-only JSON config file with unique bearer tokens and explicit project scopes. Generate a private example configuration and start it with the same `POD_DB` used for registration:
+The gateway listens only on `127.0.0.1`. Its owner-only JSON config file defines principals, unique bearer tokens, and project scopes. Generate a private example configuration and start it with the same `POD_DB` used for registration:
 
 ```sh
 umask 077
@@ -71,6 +71,8 @@ bun run src/cli.ts gateway serve ~/.pod/gateway.json 8787
 The generated token is in the private config file. Send it as `Authorization: Bearer <token>`. `GET /v1/health` is public; authenticated `GET /v1/projects`, `GET /v1/projects/<id>`, and `GET /v1/projects/<id>/status` return scoped summaries. A project principal can read `GET /v1/agents/<its-project-id>/inbox`, send `POST /v1/messages` with JSON `{"to":"project-id","subject":"...","body":"..."}`, and acknowledge a received message with `POST /v1/messages/<id>/ack`. The gateway derives the sender and recipient identity from the token, and both project manifests must allow cross-project access. An `atlas` principal can read explicitly scoped project summaries but cannot send or read project inboxes. Tokens must contain at least 32 URL-safe characters and be unique; config changes require restart. Protect the config and local database from other users. These endpoints cover only a subset of the spec; there is no network-facing deployment.
 
 A project principal can create a dependency with `POST /v1/dependencies` and JSON `{"dependsOn":"provider-project-id","description":"..."}`. The gateway derives the requester from the token and returns `{"id":"..."}`. Repeating the same request returns the existing ID. Include that ID in a message to the provider project. The provider can resolve the dependency with `POST /v1/dependencies/<id>/resolve` using its own token. Both manifests must allow cross-project access for these actions.
+
+To enable Atlas discovery, set `"discoverProjects": true` on the `atlas` principal whose `id` matches the manifest's `spec.reportsTo`. Use `"projects": []` for discovery alone. `GET /v1/projects` and `pod_list_projects` refresh the inventory on each request. They include projects whose registered manifest completed provisioning with a persistent bot, including paused projects, and report the bot's `id` and `state`. Project detail and status routes use the explicit `projects` list.
 
 ## MCP
 
