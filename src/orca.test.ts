@@ -4,6 +4,22 @@ import { OrcaAdapter, OrcaAdapterError } from './orca';
 const status = JSON.stringify({ ok: true, result: { app: { running: true }, runtime: { state: 'ready', reachable: true, appVersion: '1.4.308', capabilities: ['bots.create.v1'] } } });
 
 describe('Orca adapter', () => {
+  test('a bot offer whose command could not start can be retried without a receipt', async () => {
+    const calls: string[] = [];
+    const adapter = new OrcaAdapter(async () => status, undefined, undefined, async args => {
+      const command = args.slice(0, 2).join(' ');
+      calls.push(command);
+      if (command === 'bot list') return JSON.stringify({ ok: true, result: { bots: [] } });
+      if (calls.length === 2) throw Object.assign(new Error('spawn failed'), { code: 'ENOENT' });
+      return JSON.stringify({ ok: true, result: { offered: true, message: 'card posted' } });
+    });
+    const input = { name: 'Atlas', purpose: 'Portfolio', does: 'Coordinate', reports: 'Report' };
+    let previous: Parameters<typeof adapter.ensurePersistentBot>[1];
+    const deploy = () => adapter.ensurePersistentBot(input, previous, bot => { previous = bot; });
+    await expect(deploy()).rejects.toThrow();
+    await expect(deploy()).resolves.toMatchObject({ state: 'awaiting_owner_acceptance' });
+    expect(calls).toEqual(['bot list', 'bot create', 'bot list', 'bot create']);
+  });
   test('reports readiness and separates runtime capabilities from supported adapter operations', async () => {
     const adapter = new OrcaAdapter(async () => status);
     expect(await adapter.health()).toEqual({ appRunning: true, runtimeState: 'ready', reachable: true, appVersion: '1.4.308', runtimeCapabilities: ['bots.create.v1'] });

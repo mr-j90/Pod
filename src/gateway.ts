@@ -14,8 +14,8 @@ type Principal = { id: string; token: string; role: 'project' | 'atlas'; project
 type Config = { principals: Principal[] };
 type ProjectSummary = Pick<Project, 'id' | 'name' | 'state'> & { bot?: Pick<Extract<ProjectBot, { state: 'active' }>, 'id' | 'state'> };
 const dependencyInput = z.strictObject({ dependsOn: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), description: z.string().min(1) });
-const proposalInput = z.strictObject({ manifest: z.record(z.string(), z.unknown()) });
 const deployInput = z.strictObject({ repoPath: z.string().max(4096).refine(path => isAbsolute(path) && !path.includes('\0'), 'Expected an absolute checkout path').optional() });
+const proposalInput = deployInput.extend({ manifest: z.record(z.string(), z.unknown()) });
 
 function loadConfig(path: string): Config {
   const info = statSync(path);
@@ -38,11 +38,15 @@ function loadConfig(path: string): Config {
 
 function projectSummary({ id, name, state }: Project) { return { id, name, state }; }
 
+function projectInScope(project: Project, principal: Principal) {
+  return principal.discoverProjects ? JSON.parse(project.manifest)?.spec?.reportsTo === principal.id : principal.projects.includes(project.id);
+}
+
 function projectInventory(store: Store, principal: Principal): ProjectSummary[] {
-  if (!principal.discoverProjects) return store.projects().filter(project => principal.projects.includes(project.id)).map(projectSummary);
+  if (!principal.discoverProjects) return store.projects().filter(project => projectInScope(project, principal)).map(projectSummary);
 
   return store.db.transaction(() => store.projects().flatMap(project => {
-    if (JSON.parse(project.manifest)?.spec?.reportsTo !== principal.id) return [];
+    if (!projectInScope(project, principal)) return [];
     const hash = manifestHash(project.manifest);
     const deployment = store.provisioningRuns(project.id).find(run => run.state === 'active' && run.manifestHash === hash);
     if (!deployment) return [];
@@ -104,7 +108,7 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       const mcp = new McpServer({ name: 'pod', version: '0.1.0' });
       // Tool calls return through the same authenticated HTTP handler as direct clients.
       const call = async (path: string, method = 'GET', body?: unknown) => {
-        const result = await fetch(`http://${host}${path}`, { method, headers: { Authorization: authorization, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+        const result = await fetch(`http://${host}${path}`, { method, redirect: 'error', proxy: false, headers: { Authorization: authorization, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
         return { content: [{ type: 'text' as const, text: await result.text() }], isError: !result.ok };
       };
       for (const prefix of ['pod', 'fleet']) {
@@ -131,13 +135,20 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       if (principal.role !== 'atlas') return reply({ error: 'Forbidden' }, 403);
       const input = proposalInput.safeParse(await request.json().catch(() => undefined));
       if (!input.success) return reply({ error: 'Invalid request' }, 400);
-      let project: Project, plan: ReturnType<typeof planProjectProposal>;
-      try { project = parseManifest(input.data.manifest); plan = planProjectProposal(project); }
+      let project: Project;
+      try { project = parseManifest(input.data.manifest); }
       catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid manifest' }, 400); }
       const store = new Store();
       try {
-        const approvalId = store.propose(project);
-        return reply({ project: projectSummary(project), plan, approvalId }, 201);
+        return store.db.transaction(() => {
+          const existing = store.project(project.id);
+          if ((!existing && !principal.discoverProjects) || (existing && !projectInScope(existing, principal)) || !projectInScope(project, principal)) return reply({ error: 'Forbidden' }, 403);
+          let plan: ReturnType<typeof planProjectProposal>;
+          try { plan = planProjectProposal(project, input.data.repoPath); }
+          catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid deployment plan' }, 400); }
+          const approvalId = store.propose(project, plan.path);
+          return reply({ project: projectSummary(project), plan, approvalId }, 201);
+        }).immediate();
       } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Proposal rejected' }, 409); }
       finally { store.close(); }
     }
@@ -149,10 +160,12 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       const id = deployment[1]!;
       const store = new Store();
       try {
-        if (!store.project(id)) return reply({ error: 'Project not found' }, 404);
+        const project = store.project(id);
+        if (!project) return principal.discoverProjects || !principal.projects.includes(id) ? reply({ error: 'Forbidden' }, 403) : reply({ error: 'Project not found' }, 404);
+        if (!projectInScope(project, principal)) return reply({ error: 'Forbidden' }, 403);
         const atlas = store.atlasStatus();
         if (atlas?.state !== 'active' || atlas.bot?.state !== 'active') return reply({ error: 'Deploy Atlas before provisioning a project from its chat' }, 409);
-        return reply(await deployProject(store, orca, id, { ...input.data, offerFromBot: atlas.bot.id }));
+        return reply(await deployProject(store, orca, project, { ...input.data, offerFromBot: atlas.bot.id }));
       } catch (error) {
         return reply({ error: error instanceof Error ? error.message : 'Deployment failed' }, error instanceof DeploymentApprovalError ? 403 : 409);
       } finally { store.close(); }

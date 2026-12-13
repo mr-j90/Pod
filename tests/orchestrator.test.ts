@@ -101,6 +101,37 @@ test("partial Orca progress is retained on deployment failure", async () => {
   } finally { store.close(); }
 });
 
+test.each(["checkout", "offer", "activation"] as const)("a superseded deployment cannot proceed through %s", async stage => {
+  const { store, deploy, approve, adapter } = fixture();
+  try {
+    approve();
+    const provision = adapter.provisionProject;
+    const supersede = () => {
+      const id = store.requestApproval("a", "deploy");
+      if (stage !== "checkout") store.resolveApproval(id, "rejected");
+    };
+    adapter.provisionProject = async (input, save) => {
+      const resources = await provision(input, save);
+      if (stage === "checkout") supersede();
+      return resources;
+    };
+    let posted = false;
+    adapter.ensureBot = async ({ name, runId }, _, save) => {
+      if (stage === "checkout") throw new Error("Unexpected bot reconciliation");
+      if (stage === "offer") supersede();
+      save({ name, runId, state: "requesting" });
+      posted = true;
+      if (stage === "activation") supersede();
+      return { name, runId, id: "bot", state: "active" };
+    };
+    await expect(deploy()).rejects.toBeInstanceOf(Error);
+    expect(store.provisioningRuns("a")[0]).toMatchObject({ state: "degraded", error: expect.stringContaining("superseded") });
+    expect(store.project("a")?.state).toBe("degraded");
+    expect(posted).toBe(stage === "activation");
+    if (stage !== "activation") expect(JSON.parse(store.provisioningRuns("a")[0]!.resources).bot).toBeUndefined();
+  } finally { store.close(); }
+});
+
 test("unsupported provisioning is explicit and makes no provision call", async () => {
   const { store, deploy, approve, calls, adapter } = fixture();
   try {

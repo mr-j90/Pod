@@ -9,6 +9,12 @@ function string(value: unknown, name: string): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${name} must be a nonempty string`);
   return value;
 }
+export function orchestratorModel(value: unknown): string | undefined {
+  if (value === undefined) return;
+  const model = string(value, "spec.orchestrator.model");
+  if (model.length > 512 || model.startsWith("-") || /[\u0000-\u001f]/.test(model)) throw new Error("Invalid spec.orchestrator.model");
+  return model;
+}
 export function readManifest(path: string): Project {
   return parseManifest(Bun.YAML.parse(readFileSync(path, "utf8")));
 }
@@ -20,6 +26,7 @@ export function parseManifest(parsed: unknown): Project {
   if (spec.reportsTo !== "atlas") throw new Error("spec.reportsTo must be atlas");
   const orchestrator = object(spec.orchestrator, "spec.orchestrator");
   for (const key of ["template", "version", "provider"]) string(orchestrator[key], `spec.orchestrator.${key}`);
+  orchestratorModel(orchestrator.model);
   const policies = object(spec.policies, "spec.policies");
   for (const key of ["allowProductionDeploy", "allowProtectedBranchMerge", "allowCrossProjectAccess"]) if (typeof policies[key] !== "boolean") throw new Error(`spec.policies.${key} must be boolean`);
   const execution = object(spec.execution, "spec.execution");

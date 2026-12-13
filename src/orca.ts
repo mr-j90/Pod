@@ -85,8 +85,11 @@ function field(value: Record<string, unknown>, key: string): string {
 async function commandResult(runner: OrcaCommandRunner, args: string[], chatId?: string): Promise<Record<string, unknown>> {
   let output: string;
   try { output = await runner([...args, '--environment', 'local', '--json'], chatId); } catch (error) {
-    const stdout = (error as { stdout?: unknown }).stdout;
-    if (typeof stdout !== 'string' || !stdout.trim()) throw new OrcaAdapterError('unavailable', `Orca ${args.slice(0, 2).join(' ')} failed without a receipt; inspect Orca before retrying`);
+    const { stdout, code } = error as { stdout?: unknown; code?: string | number };
+    if (typeof stdout !== 'string' || !stdout.trim()) {
+      const notStarted = typeof code === 'string' && /^(ENOENT|EACCES|ENOTDIR|ENOEXEC|E2BIG|EMFILE|ENFILE|ENOMEM)$/.test(code);
+      throw new OrcaAdapterError('unavailable', `Orca ${args.slice(0, 2).join(' ')} failed without a receipt${notStarted ? `; command could not start (${code})` : '; inspect Orca before retrying'}`, notStarted ? 'command_not_started' : undefined);
+    }
     output = stdout;
   }
   let response: unknown;
@@ -238,7 +241,7 @@ export class OrcaAdapter {
     save({ name, state: 'requesting' });
     let result: Record<string, unknown>;
     try { result = await commandResult(this.execute, args, chatId); } catch (error) {
-      if (error instanceof OrcaAdapterError && (error.code === 'unsupported' || error.receiptCode === 'invalid_argument' ||
+      if (error instanceof OrcaAdapterError && (error.code === 'unsupported' || error.receiptCode === 'invalid_argument' || error.receiptCode === 'command_not_started' ||
           error.message.endsWith("Run this from a bot's chat.") || error.message.endsWith('Run this from your chat in Orca.'))) save();
       throw error;
     }

@@ -78,8 +78,10 @@ test("Atlas deploy waits for approval and owner acceptance, then reuses its bot 
     expect(f.orcaState().offers).toEqual([]);
     expect(existsSync(`${f.db}.atlas-token`)).toBe(false);
     f.json(["approvals", "resolve", pending.approvalId, "rejected"]);
-    const renewed = f.json(args);
+    const mcpUrl = "http://127.0.0.1:8788/mcp";
+    const renewed = f.json(args, { POD_ATLAS_MCP_URL: mcpUrl });
     expect(renewed.approvalId).not.toBe(pending.approvalId);
+    expect(renewed.mcpUrl).toBe(mcpUrl);
     expect(f.orcaState().offers).toEqual([]);
     f.json(["approvals", "resolve", renewed.approvalId, "approved"]);
 
@@ -97,6 +99,9 @@ test("Atlas deploy waits for approval and owner acceptance, then reuses its bot 
     const token = readFileSync(tokenFile, "utf8");
     expect(f.json(args)).toEqual(active);
     expect(readFileSync(tokenFile, "utf8")).toBe(token);
+    rmSync(tokenFile);
+    expect(f.json(args, offline)).toEqual(active);
+    expect(readFileSync(tokenFile, "utf8")).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(f.json(["status"])).toMatchObject({ atlas: active, projects: [] });
     expect(active).not.toHaveProperty("token");
     expect(f.orcaState()).toMatchObject({ bots: [expect.objectContaining({ id: "bot-1" })], repos: [], runs: [], terminals: [],
@@ -110,7 +115,11 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
   const config = join(f.dir, "gateway.json");
   writeFileSync(config, JSON.stringify({ principals: [] }), { mode: 0o600 });
   const cli = resolve("src/cli.ts");
-  const env = f.cliEnv({ POD_TEST_SHELL: "1", POD_TEST_ATLAS_GATEWAY: "1" });
+  let proxied = 0;
+  const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { proxied++; return new Response("Unexpected proxy request", { status: 502 }); } });
+  const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+  const proxyEnv = { HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl, all_proxy: proxyUrl, NO_PROXY: "", no_proxy: "" };
+  const env = f.cliEnv({ ...proxyEnv, POD_TEST_SHELL: "1", POD_TEST_ATLAS_GATEWAY: "1" });
   delete env.ORCA_AGENT_SESSION_ID;
   const gateway = Bun.spawn([process.execPath, cli, "gateway", "serve", config, "0"], { env, stdout: "pipe", stderr: "inherit" });
   const client = new Client({ name: "test-atlas", version: "1" });
@@ -126,16 +135,17 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
     f.accept("Atlas");
     f.json(args);
 
-    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "atlas", "mcp", f.db] }));
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "atlas", "mcp", f.db], env: proxyEnv }));
     const call = async (name: string, args: Record<string, unknown> = {}) => {
       const result = await client.callTool({ name, arguments: args });
       expect(result.isError).toBe(false);
       return JSON.parse((result.content as { text: string }[])[0]!.text);
     };
     const manifest = Bun.YAML.parse(readFileSync(join(fixtures, "alpha.yaml"), "utf8"));
-    const proposed = await call("pod_propose_project", { manifest });
+    const repoPath = f.prepareRepo("alpha");
+    const proposed = await call("pod_propose_project", { manifest, repoPath });
     f.json(["approvals", "resolve", proposed.approvalId, "approved"]);
-    const input = { id: "alpha", repoPath: f.prepareRepo("alpha") };
+    const input = { id: "alpha" };
     expect((await call("pod_deploy_project", input)).state).toBe("awaiting_owner_acceptance");
     expect(f.orcaState().offers[1]).toMatchObject({ name: "pod-alpha", chatId: "home-bot-1" });
     f.accept("pod-alpha");
@@ -147,8 +157,28 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
     await client.close();
     gateway.kill();
     await gateway.exited;
+    await proxy.stop(true);
     rmSync(f.dir, { recursive: true, force: true });
+    expect(proxied).toBe(0);
   }
+});
+
+test("the Atlas tool refuses a stored endpoint outside the loopback gateway", () => {
+  const f = fixture();
+  try {
+    const args = ["atlas", "deploy"];
+    const { approvalId } = f.json(args);
+    f.json(["approvals", "resolve", approvalId, "approved"]);
+    f.json(args);
+    f.accept("Atlas");
+    f.json(args);
+    const store = new Store(f.db);
+    try { store.db.query("UPDATE atlas_deployment SET mcp_url=?").run("http://example.invalid:8787/mcp"); }
+    finally { store.close(); }
+    const result = f.cli(["atlas", "mcp", f.db]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("loopback");
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
 test("deploys and reapplies an Orca workspace with no terminals or visual layouts", () => {

@@ -1,4 +1,6 @@
 import { resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { orchestratorModel } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
 import { manifestHash, type DeploymentResources, type Project, type Store } from "./store";
 
@@ -56,46 +58,57 @@ function requireActiveCodex(spec: ProjectSpec) {
   if (spec.lifecycle?.desiredState !== "active" || spec.orchestrator?.provider !== "codex") throw new OrcaAdapterError("unsupported", "Deployment requires a Codex orchestrator and desired state active");
 }
 
-export function planProjectProposal(project: Project) {
+export function planProjectProposal(project: Project, repoPath?: string) {
   const spec = specFor(project);
   requireActiveCodex(spec);
-  return { ...deploymentPlan(project, resolveTemplate(spec)), repository: repositoryFor(spec) };
+  orchestratorModel(spec.orchestrator?.model);
+  const plan = deploymentPlan(project, resolveTemplate(spec), repoPath);
+  return { ...plan, path: realpathSync(plan.path), repository: repositoryFor(spec) };
 }
 
-export async function deployProject(store: Store, adapter: Adapter, id: string, options: { dryRun?: boolean; repoPath?: string; offerFromBot?: string } = {}) {
-  const project = requireProject(store, id);
+export async function deployProject(store: Store, adapter: Adapter, target: string | Project, options: { dryRun?: boolean; repoPath?: string; offerFromBot?: string } = {}) {
+  const project = typeof target === "string" ? requireProject(store, target) : target;
+  const { id } = project;
   const spec = specFor(project);
   const resolvedTemplate = resolveTemplate(spec);
   const { does, reports } = resolvedTemplate;
   const plan = deploymentPlan(project, resolvedTemplate, options.repoPath);
-  const { path, template } = plan;
+  const { template } = plan;
   if (options.dryRun) return { ...plan, repository: repositoryFor(spec), dryRun: true };
-  const { run, unchanged } = store.beginDeployment(project);
+  const fromAtlas = options.offerFromBot !== undefined;
+  const { run, unchanged, approvedPath } = store.beginDeployment(project, {
+    requestedPath: !fromAtlas || options.repoPath ? plan.path : undefined, requireApprovedPath: fromAtlas,
+  });
   let resources: DeploymentResources = JSON.parse(run.resources);
   const deployment = { projectId: id, template, unchanged, provisioningRunId: run.id };
   if (unchanged) return { ...deployment, state: run.state, resources };
   try {
     requireActiveCodex(spec);
     const repository = repositoryFor(spec);
+    const model = orchestratorModel(spec.orchestrator?.model);
+    const path = approvedPath ?? plan.path;
     await requireCapabilities(adapter, "provisionProject", "ensureBot");
     let runId = resources.runId;
     if (!resources.repoId || !resources.caller || !runId) {
       const provisioned = await adapter.provisionProject({ projectId: id, repository, path }, progress => {
-        resources = { ...resources, ...progress };
+        resources = { ...resources, ...progress, ...(approvedPath ? { repoPath: path } : {}) };
         store.saveProvisioning(run, resources);
       });
-      resources = { ...resources, ...provisioned };
+      resources = { ...resources, ...provisioned, ...(approvedPath ? { repoPath: path } : {}) };
       runId = provisioned.runId;
       store.saveProvisioning(run, resources);
     }
-    resources.bot = await adapter.ensureBot({
-      name: `pod-${id}`, runId, does, reports, model: spec.orchestrator?.model, offerFromBot: options.offerFromBot,
+    store.assertDeploymentApproval(run);
+    const bot = await adapter.ensureBot({
+      name: `pod-${id}`, runId, does, reports, model, offerFromBot: options.offerFromBot,
       purpose: `Coordinate approved Pod project work in Orca Run ${runId}.`,
     }, resources.bot, bot => {
-      resources.bot = bot;
-      store.saveProvisioning(run, resources);
+      const progress = { ...resources, bot };
+      store.saveProvisioning(run, progress);
+      resources = progress;
     });
-    const state = resources.bot.state === "active" ? "active" : "awaiting_owner_acceptance";
+    resources.bot = bot;
+    const state = bot.state === "active" ? "active" : "awaiting_owner_acceptance";
     store.saveProvisioning(run, resources, state);
     return { ...deployment, state, resources, ...(state === "awaiting_owner_acceptance" ? { message: "awaiting owner acceptance" } : {}) };
   } catch (error) {

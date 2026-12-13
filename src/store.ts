@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
@@ -12,7 +12,7 @@ export type PersistentBot = { name: string } & (
   { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
 );
 export type ProjectBot = PersistentBot & { runId: string };
-export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot };
+export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; repoPath?: string };
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
 type AtlasDeployment = { approvalId: string; state: ProvisioningRun["state"] | "awaiting_approval"; mcpUrl: string; bot: PersistentBot | null; error: string | null };
 type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: number | null };
@@ -70,6 +70,7 @@ export class Store {
       const columns = (table: string) => this.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name);
       if (!columns("messages").includes("attempts")) this.db.exec("ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
       if (!columns("approvals").includes("manifest_hash")) this.db.exec("ALTER TABLE approvals ADD COLUMN manifest_hash TEXT");
+      if (!columns("approvals").includes("repo_path")) this.db.exec("ALTER TABLE approvals ADD COLUMN repo_path TEXT");
       if (!columns("events").includes("envelope_metadata")) this.db.exec("ALTER TABLE events ADD COLUMN envelope_metadata TEXT");
     }).immediate();
   }
@@ -87,12 +88,12 @@ export class Store {
       this.audit("project.register", project.id);
     }).immediate();
   }
-  propose(project: Project) {
+  propose(project: Project, repoPath: string) {
     return this.db.transaction(() => {
       const existing = this.project(project.id);
       if (existing && existing.state !== "draft") throw new Error(`Project ${project.id} is already ${existing.state}`);
       this.register(project);
-      return this.requestApproval(project.id, "deploy");
+      return this.requestApproval(project.id, "deploy", repoPath);
     }).immediate();
   }
   setState(id: string, state: Project["state"]) {
@@ -113,22 +114,34 @@ export class Store {
   provisioningRuns(project: string) {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC`).all(project);
   }
-  beginDeployment(project: Project): { run: ProvisioningRun; unchanged: boolean } {
+  private latestDeployApproval(projectId: string, hash: string) {
+    return this.db.query<{ id: string; state: string; repoPath: string | null }, [string, string]>(`SELECT id, state, repo_path AS repoPath FROM approvals
+      WHERE project_id=? AND action='deploy' AND manifest_hash=? ORDER BY rowid DESC LIMIT 1`).get(projectId, hash);
+  }
+  assertDeploymentApproval(run: ProvisioningRun) {
+    const approval = this.latestDeployApproval(run.projectId, run.manifestHash);
+    if (approval?.id !== run.approvalId || approval.state !== "approved") throw new DeploymentApprovalError(`Deployment approval was superseded or is no longer approved for ${run.projectId}`);
+  }
+  beginDeployment(project: Project, checkout: { requestedPath?: string; requireApprovedPath?: boolean } = {}): { run: ProvisioningRun; unchanged: boolean; approvedPath?: string } {
     const outcome = this.db.transaction(() => {
       const current = this.project(project.id);
       const hash = manifestHash(project.manifest);
-      const approval = this.db.query<{ id: string; state: string }, [string, string]>(`SELECT id, state FROM approvals
-        WHERE project_id=? AND action='deploy' AND manifest_hash=? ORDER BY rowid DESC LIMIT 1`).get(project.id, hash);
+      const approval = this.latestDeployApproval(project.id, hash);
       if (!approval || approval.state !== "approved") {
         this.audit("project.deploy.refused", JSON.stringify({ projectId: project.id, manifestHash: hash, approvalId: approval?.id, state: approval?.state ?? "missing" }));
         return `Deployment requires an approved deploy request for ${project.id} and its current manifest (${approval?.state ?? "missing"})`;
       }
       if (!current || current.manifest !== project.manifest) throw new Error("Manifest changed before deployment started");
       if (current.state === "paused" || current.state === "archived") throw new Error(`Cannot deploy ${current.state} project ${project.id}`);
+      const approvedPath = approval.repoPath ?? undefined;
+      if (checkout.requireApprovedPath && !approvedPath) return "Deployment requires an approved Atlas proposal with a checkout path";
+      if (approvedPath && (realpathSync(approvedPath) !== approvedPath ||
+          (checkout.requestedPath && realpathSync(checkout.requestedPath) !== approvedPath))) return "Deployment checkout differs from the approved plan";
       const latest = this.provisioningRuns(project.id)[0];
       const resources: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
+      if (approvedPath && latest?.manifestHash === hash && resources.repoPath && resources.repoPath !== approvedPath) return "The existing provisioning run used a different checkout";
       if (current.state === "active" && latest?.state === "active" && latest.manifestHash === hash &&
-          resources.bot?.state === "active" && resources.bot.runId === resources.runId) return { run: latest, unchanged: true };
+          resources.bot?.state === "active" && resources.bot.runId === resources.runId) return { run: latest, unchanged: true, approvedPath };
       if (current.state === "provisioning" && latest) {
         try { process.kill(latest.owner, 0); } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ESRCH") {
@@ -148,13 +161,14 @@ export class Store {
       else this.db.query("INSERT INTO provisioning_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(run.id, run.projectId, run.manifestHash, run.approvalId, run.state, run.resources, run.error, run.owner, run.updatedAt);
       this.db.query("UPDATE projects SET state='provisioning' WHERE id=?").run(project.id);
       this.audit("project.deploy.start", run.id);
-      return { run, unchanged: false };
+      return { run, unchanged: false, approvedPath };
     }).immediate();
     if (typeof outcome === "string") throw new DeploymentApprovalError(outcome);
     return outcome;
   }
   saveProvisioning(run: ProvisioningRun, resources: DeploymentResources, state: ProvisioningRun["state"] = "provisioning", error?: string) {
     return this.db.transaction(() => {
+      if (state === "active" || state === "awaiting_owner_acceptance" || (state === "provisioning" && resources.bot?.state === "requesting")) this.assertDeploymentApproval(run);
       const result = this.db.query("UPDATE provisioning_runs SET resources=?, state=?, error=?, updated_at=? WHERE id=? AND state='provisioning'")
         .run(JSON.stringify(resources), state, error ?? null, new Date().toISOString(), run.id);
       if (!result.changes) throw new Error("Provisioning run is no longer in progress");
@@ -182,7 +196,7 @@ export class Store {
         const id = crypto.randomUUID();
         this.db.query("INSERT INTO atlas_approvals VALUES (?, 'pending', ?)").run(id, new Date().toISOString());
         this.db.query(`INSERT INTO atlas_deployment (singleton, approval_id, state, mcp_url) VALUES (1, ?, 'awaiting_approval', ?)
-          ON CONFLICT(singleton) DO UPDATE SET approval_id=excluded.approval_id`).run(id, mcpUrl);
+          ON CONFLICT(singleton) DO UPDATE SET approval_id=excluded.approval_id, mcp_url=excluded.mcp_url`).run(id, mcpUrl);
         this.audit("approval.request", id);
         return this.atlasStatus()!;
       }
@@ -344,12 +358,12 @@ export class Store {
   }
   approvals() { return this.db.query(`SELECT id, project_id AS projectId, action, state, created_at AS createdAt, manifest_hash AS manifestHash FROM approvals
     UNION ALL SELECT id, NULL, 'deploy', state, created_at, NULL FROM atlas_approvals ORDER BY createdAt, id`).all(); }
-  requestApproval(project: string, action: string): string {
+  requestApproval(project: string, action: string, repoPath?: string): string {
     const id = crypto.randomUUID();
     this.db.transaction(() => {
       const record = this.project(project);
       if (!record || record.state === "archived") throw new Error("Project must exist and not be archived");
-      this.db.query("INSERT INTO approvals(id, project_id, action, state, created_at, manifest_hash) VALUES (?, ?, ?, 'pending', ?, ?)").run(id, project, action, new Date().toISOString(), action === "deploy" ? manifestHash(record.manifest) : null);
+      this.db.query("INSERT INTO approvals(id, project_id, action, state, created_at, manifest_hash, repo_path) VALUES (?, ?, ?, 'pending', ?, ?, ?)").run(id, project, action, new Date().toISOString(), action === "deploy" ? manifestHash(record.manifest) : null, repoPath ?? null);
       this.audit("approval.request", id);
     }).immediate();
     return id;

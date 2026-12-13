@@ -55,13 +55,13 @@ Replace `<approval-id>` with the `approvalId` from `pod atlas deploy`. Ask an ex
 
 ### Add a project with Atlas
 
-In Atlas's Home Chat, give Atlas a Project manifest and the absolute path to an existing local checkout of the manifest's GitHub repository. Ask Atlas to propose the project and show you the plan and approval ID. Approve it from your shell.
+In Atlas's Home Chat, give Atlas a Project manifest and the absolute path to an existing local checkout of the manifest's GitHub repository. Ask Atlas to propose the project with that path and show you the plan and approval ID. Approve it from your shell.
 
 ```sh
 pod approvals resolve <approval-id> approved
 ```
 
-Ask Atlas to deploy the project. Accept the project bot card in Atlas's Home Chat, then ask Atlas to repeat the deployment. The project becomes active and appears in Atlas's portfolio status. The latest `deploy` approval for the registered manifest governs deployment. Atlas can request approval through Pod, and the operator resolves it with the CLI.
+Ask Atlas to deploy the project. Pod uses the checkout in the approved plan. Accept the project bot card in Atlas's Home Chat, then ask Atlas to repeat the deployment. The project becomes active and appears in Atlas's portfolio status. The latest `deploy` approval for the registered manifest governs deployment. Atlas can request approval through Pod, and the operator resolves it with the CLI.
 
 ### Add a project from the CLI
 
@@ -174,7 +174,7 @@ Atlas can read `GET /v1/portfolio/status` for one briefing across its project in
 
 The same gateway command also serves stateless Streamable HTTP MCP at `http://127.0.0.1:8787/mcp`. Configure your MCP client to send the same `Authorization: Bearer <token>` header on every request. Requests with an Origin header are accepted only when it exactly matches the gateway's loopback origin; the HTTP Host must also match `127.0.0.1` and its listening port. Requests without an Origin are supported for local non-browser clients.
 
-Both roles can use `pod_list_projects` and `pod_get_project`. Atlas can call `pod_get_portfolio_status`, `pod_propose_project` with a manifest object, and `pod_deploy_project` with a project `id` and optional absolute `repoPath`. The corresponding write endpoints are `POST /v1/projects/propose` with `{"manifest": {...}}` and `POST /v1/projects/<id>/deploy` with `{"repoPath": "..."}`. Deployment runs through the loopback gateway and posts the card in Atlas's Home Chat. Project principals can use `pod_get_inbox`, `pod_send_message`, `pod_ack_message`, `pod_create_dependency`, and `pod_resolve_dependency`. The discovery and project tools retain their `fleet_*` aliases. All tools use the same authorization and policy checks as the gateway endpoints. Do not expose this local bearer-token service to an untrusted network.
+Both roles can use `pod_list_projects` and `pod_get_project`. Atlas can call `pod_get_portfolio_status`, `pod_propose_project` with a manifest object and optional absolute `repoPath`, and `pod_deploy_project` with a project `id`. The corresponding write endpoints are `POST /v1/projects/propose` with `{"manifest": {...}, "repoPath": "..."}` and `POST /v1/projects/<id>/deploy` with `{}` to use the approved path. A discovery Atlas can propose new projects that report to it. A scoped Atlas can propose and deploy existing projects within its configured scope. Deployment runs through the loopback gateway and posts the card in Atlas's Home Chat. Project principals can use `pod_get_inbox`, `pod_send_message`, `pod_ack_message`, `pod_create_dependency`, and `pod_resolve_dependency`. The discovery and project tools retain their `fleet_*` aliases. All tools use the same authorization and policy checks as the gateway endpoints. Do not expose this local bearer-token service to an untrusted network.
 
 ## Local coordination
 

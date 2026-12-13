@@ -58,7 +58,13 @@ test("Atlas storage opens an existing database with project approvals and provis
         CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL);
         CREATE TABLE approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), action TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, manifest_hash TEXT);
         CREATE TABLE provisioning_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), manifest_hash TEXT NOT NULL, approval_id TEXT NOT NULL REFERENCES approvals(id), state TEXT NOT NULL, resources TEXT NOT NULL, error TEXT, owner INTEGER NOT NULL, updated_at TEXT NOT NULL);
-        INSERT INTO projects VALUES ('legacy', 'Legacy', '{}', 'active');`);
+        CREATE TABLE events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, source_id TEXT NOT NULL, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(project_id, source, source_id, occurred_at));
+        CREATE TABLE task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
+        CREATE TABLE worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT);
+        INSERT INTO projects VALUES ('legacy', 'Legacy', '{}', 'active');
+        INSERT INTO events VALUES ('event-legacy', 'legacy', 'github:org/repo', '42', '2026-12-13', '2026-12-13', '{}');
+        INSERT INTO task_refs VALUES ('ref-legacy', 'legacy', 'event-legacy', 'github:org/repo', '42', 'task-legacy');
+        INSERT INTO worker_runs VALUES ('worker-legacy', 'ref-legacy', 'run-legacy', 'dispatch-legacy', 'succeeded', '/checkout', '{"summary":"Done"}');`);
       legacy.query("INSERT INTO approvals VALUES ('approved-legacy', 'legacy', 'deploy', 'approved', ?, ?)").run(timestamp, hash);
       legacy.query("INSERT INTO provisioning_runs VALUES ('run-legacy', 'legacy', ?, 'approved-legacy', 'active', '{}', NULL, 1, ?)").run(hash, timestamp);
     } finally { legacy.close(); }
@@ -72,6 +78,10 @@ test("Atlas storage opens an existing database with project approvals and provis
         expect.objectContaining({ id: approvalId, projectId: null, state: "pending" }),
       ]));
       expect(store.provisioningRuns("legacy")).toEqual([expect.objectContaining({ id: "run-legacy", state: "active", approvalId: "approved-legacy" })]);
+      expect(store.workers("legacy")).toEqual([{
+        id: "worker-legacy", projectId: "legacy", eventId: "event-legacy", source: "github:org/repo", sourceId: "42", taskId: "task-legacy",
+        runId: "run-legacy", dispatchId: "dispatch-legacy", state: "succeeded", worktree: "/checkout", evidence: '{"summary":"Done"}',
+      }]);
       expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }

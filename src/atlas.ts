@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, linkSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import type { OrcaAdapter } from './orca';
@@ -32,18 +32,24 @@ function ensureAtlasToken(database: string) {
   const tokenFile = `${database}.atlas-token`;
   const temporary = `${tokenFile}.${crypto.randomUUID()}`;
   writeFileSync(temporary, randomBytes(32).toString('base64url'), { mode: 0o600, flag: 'wx' });
-  try { renameSync(temporary, tokenFile); }
+  try { linkSync(temporary, tokenFile); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !readAtlasToken(database)) throw error; }
   finally { rmSync(temporary, { force: true }); }
 }
 
-export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discoverCapabilities' | 'ensurePersistentBot' | 'ensureBotTool'>, dryRun: boolean) {
-  const mcpUrl = store.atlasStatus()?.mcpUrl ?? process.env.POD_ATLAS_MCP_URL ?? 'http://127.0.0.1:8787/mcp';
+function loopbackMcpUrl(mcpUrl: string) {
   if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/mcp$/.test(mcpUrl)) throw new Error('POD_ATLAS_MCP_URL must be a loopback Pod MCP endpoint');
   const url = new URL(mcpUrl);
   if (url.port === '0') throw new Error('POD_ATLAS_MCP_URL must use a listening port');
+  return mcpUrl;
+}
+
+export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discoverCapabilities' | 'ensurePersistentBot' | 'ensureBotTool'>, dryRun: boolean) {
+  const mcpUrl = loopbackMcpUrl(process.env.POD_ATLAS_MCP_URL ?? store.atlasStatus()?.mcpUrl ?? 'http://127.0.0.1:8787/mcp');
   if (dryRun) return { name: atlas.name, mcpUrl, actions: ['request deployment approval', 'reconcile persistent bot and owner acceptance', 'configure Pod MCP tool'], dryRun: true };
   if (store.path === ':memory:') throw new Error('Atlas requires a persistent Pod database');
   const deployment = store.beginAtlasDeployment(mcpUrl);
+  if (deployment.state === 'active') ensureAtlasToken(store.path);
   if (deployment.state !== 'provisioning') return deployment;
   let bot = deployment.bot ?? undefined;
   try {
@@ -66,13 +72,14 @@ export async function runAtlasMcp(database: string) {
   const atlas = store.atlasStatus();
   store.close();
   if (atlas?.state !== 'active') throw new Error('Deploy Atlas before starting its Pod MCP tool');
+  const mcpUrl = loopbackMcpUrl(atlas.mcpUrl);
   const token = readAtlasToken(database);
   if (!token) throw new Error('Atlas token is missing');
   const transport = new StdioServerTransport();
   transport.onmessage = async message => {
     try {
-      const response = await fetch(atlas.mcpUrl, {
-        method: 'POST', redirect: 'error', headers: { Authorization: `Bearer ${token}`,
+      const response = await fetch(mcpUrl, {
+        method: 'POST', redirect: 'error', proxy: false, headers: { Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify(message),
       });
       if (!response.ok) throw new Error(`Pod gateway returned HTTP ${response.status}`);
