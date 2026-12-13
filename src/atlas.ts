@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, linkSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import type { ApprovalSigner } from './approvals';
 import type { OrcaAdapter } from './orca';
 import { requireCapabilities } from './orchestrator';
 import { Store } from './store';
@@ -67,11 +68,12 @@ export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discove
   }
 }
 
-export async function runAtlasMcp(database: string) {
-  const store = new Store(database);
-  const atlas = store.atlasStatus();
-  store.close();
-  if (atlas?.state !== 'active') throw new Error('Deploy Atlas before starting its Pod MCP tool');
+export async function runAtlasMcp(database: string, approvalSigner?: ApprovalSigner) {
+  const store = new Store(database, approvalSigner);
+  let atlas: ReturnType<Store['activeAtlas']>;
+  try { atlas = store.activeAtlas(); }
+  finally { store.close(); }
+  if (!atlas) throw new Error('Deploy Atlas before starting its Pod MCP tool');
   const mcpUrl = loopbackMcpUrl(atlas.mcpUrl);
   const token = readAtlasToken(database);
   if (!token) throw new Error('Atlas token is missing');

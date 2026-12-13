@@ -5,6 +5,7 @@ import { readFileSync, statSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import { readAtlasToken } from './atlas';
+import type { ApprovalSigner } from './approvals';
 import { parseManifest } from './core';
 import { OrcaAdapter } from './orca';
 import { deployProject, planProjectProposal } from './orchestrator';
@@ -79,8 +80,9 @@ function portfolioStatus(store: Store, principal: Principal) {
   })();
 }
 
-export function startGateway(configPath: string, port = 0, orca: Parameters<typeof deployProject>[1] = new OrcaAdapter()) {
+export function startGateway(configPath: string, port = 0, orca: Parameters<typeof deployProject>[1] = new OrcaAdapter(), approvalSigner?: ApprovalSigner) {
   const config = loadConfig(configPath);
+  const openStore = () => new Store(undefined, approvalSigner);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
   const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, idleTimeout: 120, async fetch(request) {
     const url = new URL(request.url);
@@ -96,9 +98,9 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
     const matchesToken = (token: string) => { const expected = Buffer.from(token); return candidate.length === expected.length && timingSafeEqual(candidate, expected); };
     let principal = config.principals.find(p => matchesToken(p.token));
     if (!principal && /^[A-Za-z0-9_-]{43}$/.test(supplied)) {
-      const store = new Store();
+      const store = openStore();
       try {
-        const token = store.atlasStatus()?.state === 'active' ? readAtlasToken(store.path) : undefined;
+        const token = store.activeAtlas() ? readAtlasToken(store.path) : undefined;
         if (token && matchesToken(token)) principal = { id: 'atlas', role: 'atlas', discoverProjects: true, projects: [], token };
       } catch { return reply({ error: 'Unauthorized' }, 401); }
       finally { store.close(); }
@@ -138,7 +140,7 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       let project: Project;
       try { project = parseManifest(input.data.manifest); }
       catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid manifest' }, 400); }
-      const store = new Store();
+      const store = openStore();
       try {
         return store.db.transaction(() => {
           const existing = store.project(project.id);
@@ -158,13 +160,13 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       const input = deployInput.safeParse(await request.json().catch(() => undefined));
       if (!input.success) return reply({ error: 'Invalid request' }, 400);
       const id = deployment[1]!;
-      const store = new Store();
+      const store = openStore();
       try {
         const project = store.project(id);
         if (!project) return principal.discoverProjects || !principal.projects.includes(id) ? reply({ error: 'Forbidden' }, 403) : reply({ error: 'Project not found' }, 404);
         if (!projectInScope(project, principal)) return reply({ error: 'Forbidden' }, 403);
-        const atlas = store.atlasStatus();
-        if (atlas?.state !== 'active' || atlas.bot?.state !== 'active') return reply({ error: 'Deploy Atlas before provisioning a project from its chat' }, 409);
+        const atlas = store.activeAtlas();
+        if (!atlas) return reply({ error: 'Deploy Atlas before provisioning a project from its chat' }, 409);
         return reply(await deployProject(store, orca, project, { ...input.data, offerFromBot: atlas.bot.id }));
       } catch (error) {
         return reply({ error: error instanceof Error ? error.message : 'Deployment failed' }, error instanceof DeploymentApprovalError ? 403 : 409);
@@ -176,7 +178,7 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       let data: unknown;
       try { const body = await request.text(); if (body.length > 65536) return reply({ error: 'Request too large' }, 413); data = JSON.parse(body); } catch { return reply({ error: 'Invalid request' }, 400); }
       if (!data || typeof data !== 'object' || !('to' in data) || !('subject' in data) || !('body' in data) || typeof data.to !== 'string' || typeof data.subject !== 'string' || typeof data.body !== 'string' || !data.to || !data.subject || !data.body || 'from' in data) return reply({ error: 'Invalid request' }, 400);
-      const store = new Store();
+      const store = openStore();
       try { return reply({ id: store.send(principal.id, data.to, data.subject, data.body) }, 201); }
       catch { return reply({ error: 'Message rejected' }, 403); }
       finally { store.close(); }
@@ -184,7 +186,7 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
     const ack = /^\/v1\/messages\/([a-f0-9-]+)\/ack$/.exec(url.pathname);
     if (request.method === 'POST' && ack) {
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
-      const store = new Store();
+      const store = openStore();
       try { store.ack(ack[1]!, principal.id); return reply({ acknowledged: ack[1] }); }
       catch { return reply({ error: 'Message not found' }, 404); }
       finally { store.close(); }
@@ -193,7 +195,7 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
       const input = dependencyInput.safeParse(await request.json().catch(() => undefined));
       if (!input.success) return reply({ error: 'Invalid request' }, 400);
-      const store = new Store();
+      const store = openStore();
       try {
         const { id, created } = store.dependency(principal.id, input.data.dependsOn, input.data.description);
         return reply({ id }, created ? 201 : 200);
@@ -204,13 +206,13 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
     if (request.method === 'POST' && resolve) {
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
       const id = resolve[1]!;
-      const store = new Store();
+      const store = openStore();
       try { store.resolveDependency(id, principal.id); return reply({ resolved: id }); }
       catch { return reply({ error: 'Dependency not found' }, 404); }
       finally { store.close(); }
     }
     if (request.method !== 'GET') return reply({ error: 'Not found' }, 404);
-    const store = new Store();
+    const store = openStore();
     try {
       if (url.pathname === '/v1/portfolio/status') {
         return principal.role === 'atlas' ? reply(portfolioStatus(store, principal)) : reply({ error: 'Forbidden' }, 403);

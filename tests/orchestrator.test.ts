@@ -2,9 +2,10 @@ import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { dispatchIssues, deployProject, syncWorkers } from "../src/orchestrator";
 import { OrcaAdapterError, type OrcaAdapter } from "../src/orca";
 import { Store } from "../src/store";
+import { testSigner } from "./fixtures/approval-signer";
 
 function fixture() {
-  const store = new Store(":memory:");
+  const store = new Store(":memory:", testSigner());
   const project = (id: string) => ({ id, name: id, state: "draft" as const, manifest: JSON.stringify({
     spec: {
       lifecycle: { desiredState: "active" },

@@ -9,8 +9,10 @@ import { pollGithubIssues } from "../src/beat";
 import { tick } from "../src/scheduler";
 import { Store } from "../src/store";
 import type { OrcaFixture } from "./fixtures/provisioning/orca";
+import { testSigner } from "./fixtures/approval-signer";
 
 const fixtures = resolve(import.meta.dir, "fixtures/provisioning");
+const testCli = resolve(import.meta.dir, "fixtures/pod-with-test-signer.ts");
 const template = { name: "project-orchestrator", version: "0.1.0" };
 
 function fixture() {
@@ -25,7 +27,7 @@ function fixture() {
     POD_TEST_ORCA: join(fixtures, "orca.ts"), POD_TEST_ORCA_STATE: stateFile, ...env,
   });
   function cli(args: string[], env: Record<string, string> = {}) {
-    const result = spawnSync(process.execPath, [resolve("src/cli.ts"), ...args], {
+    const result = spawnSync(process.execPath, [testCli, ...args], {
       encoding: "utf8",
       env: cliEnv(env),
     });
@@ -114,14 +116,13 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
   const f = fixture();
   const config = join(f.dir, "gateway.json");
   writeFileSync(config, JSON.stringify({ principals: [] }), { mode: 0o600 });
-  const cli = resolve("src/cli.ts");
   let proxied = 0;
   const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch() { proxied++; return new Response("Unexpected proxy request", { status: 502 }); } });
   const proxyUrl = `http://127.0.0.1:${proxy.port}`;
   const proxyEnv = { HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl, all_proxy: proxyUrl, NO_PROXY: "", no_proxy: "" };
   const env = f.cliEnv({ ...proxyEnv, POD_TEST_SHELL: "1", POD_TEST_ATLAS_GATEWAY: "1" });
   delete env.ORCA_AGENT_SESSION_ID;
-  const gateway = Bun.spawn([process.execPath, cli, "gateway", "serve", config, "0"], { env, stdout: "pipe", stderr: "inherit" });
+  const gateway = Bun.spawn([process.execPath, testCli, "gateway", "serve", config, "0"], { env, stdout: "pipe", stderr: "inherit" });
   const client = new Client({ name: "test-atlas", version: "1" });
   try {
     const reader = gateway.stdout.getReader();
@@ -135,7 +136,7 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
     f.accept("Atlas");
     f.json(args);
 
-    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "atlas", "mcp", f.db], env: proxyEnv }));
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [testCli, "atlas", "mcp", f.db], env: proxyEnv }));
     const call = async (name: string, args: Record<string, unknown> = {}) => {
       const result = await client.callTool({ name, arguments: args });
       expect(result.isError).toBe(false);
@@ -166,15 +167,14 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
 test("the Atlas tool refuses a stored endpoint outside the loopback gateway", () => {
   const f = fixture();
   try {
-    const args = ["atlas", "deploy"];
-    const { approvalId } = f.json(args);
-    f.json(["approvals", "resolve", approvalId, "approved"]);
-    f.json(args);
-    f.accept("Atlas");
-    f.json(args);
-    const store = new Store(f.db);
-    try { store.db.query("UPDATE atlas_deployment SET mcp_url=?").run("http://example.invalid:8787/mcp"); }
-    finally { store.close(); }
+    const url = "http://example.invalid:8787/mcp";
+    const store = new Store(f.db, testSigner());
+    try {
+      store.resolveApproval(store.beginAtlasDeployment(url).approvalId, "approved");
+      store.beginAtlasDeployment(url);
+      store.saveAtlasDeployment({ id: "test-atlas", name: "Atlas", state: "active" }, "active");
+    } finally { store.close(); }
+    writeFileSync(`${f.db}.atlas-token`, "x".repeat(43), { mode: 0o600 });
     const result = f.cli(["atlas", "mcp", f.db]);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("loopback");

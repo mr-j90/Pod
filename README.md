@@ -32,6 +32,26 @@ Start the Orca app and check its local runtime.
 pod doctor
 ```
 
+### Set up macOS approval signing
+
+Pod requires a Mac with a Secure Enclave to resolve approvals. From your macOS login session, build the helper with Swift and enroll a key once. Install the helper and enrollment under administrator ownership so a process running as your normal account cannot replace the trusted public key.
+
+```sh
+build_dir=$(mktemp -d)
+swiftc scripts/pod-approval.swift -o "$build_dir/pod-approval"
+"$build_dir/pod-approval" enroll > "$build_dir/approval-key.json"
+sudo install -d -o root -g wheel -m 0755 '/Library/Application Support/Pod'
+sudo install -o root -g wheel -m 0755 "$build_dir/pod-approval" '/Library/Application Support/Pod/pod-approval'
+sudo install -o root -g wheel -m 0644 "$build_dir/approval-key.json" '/Library/Application Support/Pod/approval-key.json'
+sudo -k
+```
+
+Keep the existing enrollment when updating the helper. A replacement key invalidates signatures made with the previous key. The enrollment holds a public key and a device-bound wrapped key reference. The Secure Enclave requires user presence for each signature. `pod approvals resolve` prompts for Touch ID or the login password whether you approve or reject. On a machine without the required macOS facilities, the decision fails and stays pending. [Apple Secure Enclave key protection](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave)
+
+Pod verifies signatures using the root-owned public key. A signature binds the approval ID, project or Atlas, action, manifest hash, decision, and any checkout path or Atlas MCP URL. SQLite stores the decision and signature. The guarantee depends on a trusted Pod runtime and enrollment. A process that controls the macOS UI, knows your password, or has administrator access may obtain consent or replace that trust. A database writer can still delete records, restore old valid decisions, or alter other local state.
+
+Existing active projects continue to poll, dispatch, and report status. Redeploying the same manifest of an already-active project returns the recorded deployment as `unchanged` without requesting approval or calling Orca. A new deployment or a changed manifest requires a signed approval.
+
 ### Deploy Atlas
 
 Start the Pod gateway from a local shell outside Orca so it can provision project coordinators. Use the same `POD_DB` for the gateway, the CLI, and the Orca bot chat. If you already run the gateway, use its config and listening port. For an Atlas-only gateway, create a private config with an empty principals array.
@@ -51,11 +71,11 @@ pod atlas deploy
 pod approvals resolve <approval-id> approved
 ```
 
-Replace `<approval-id>` with the `approvalId` from `pod atlas deploy`. Ask an existing local Orca bot to run `pod atlas deploy` in its chat. Accept the Atlas card there with its proposed name and purpose. Run `pod atlas deploy` again to record Atlas's identity and configure its Pod tool. `pod status` shows Atlas's state and bot identity. Repeating deployment reuses the existing bot and tool. An owner-only file beside the database holds Atlas's gateway token. Atlas discovers deployed Pod projects automatically.
+Replace `<approval-id>` with the `approvalId` from `pod atlas deploy` and confirm the macOS prompt. Ask an existing local Orca bot to run `pod atlas deploy` in its chat. Accept the Atlas card there with its proposed name and purpose. Run `pod atlas deploy` again to record Atlas's identity and configure its Pod tool. `pod status` shows Atlas's state and bot identity. Repeating deployment reuses the existing bot and tool. An owner-only file beside the database holds Atlas's gateway token. Atlas discovers deployed Pod projects automatically.
 
 ### Add a project with Atlas
 
-In Atlas's Home Chat, give Atlas a Project manifest and the absolute path to an existing local checkout of the manifest's GitHub repository. Ask Atlas to propose the project with that path and show you the plan and approval ID. Approve it from your shell.
+In Atlas's Home Chat, give Atlas a Project manifest and the absolute path to an existing local checkout of the manifest's GitHub repository. Ask Atlas to propose the project with that path and show you the plan and approval ID. Approve it from your shell and confirm the macOS prompt.
 
 ```sh
 pod approvals resolve <approval-id> approved

@@ -8,10 +8,8 @@ import { startGateway } from "./gateway";
 import { tick } from "./scheduler";
 import { deployProject, dispatchIssues, listWorkers, syncWorkers } from "./orchestrator";
 import { deployAtlas, runAtlasMcp } from "./atlas";
+import type { ApprovalSigner } from "./approvals";
 
-const args = process.argv.slice(2);
-const json = args.includes("--json");
-const words = args.filter(arg => arg !== "--json");
 const help = `Usage: pod [--help] [--version] [--json] <command>
 
 Commands:
@@ -45,93 +43,99 @@ Commands:
   approvals resolve <id> <approved|rejected>
   audit list
 
-The CLI is a trusted local human interface; it does not authenticate agents.`;
-function output(value: unknown) { process.stdout.write(`${JSON.stringify(value, null, json ? 2 : 2)}\n`); }
-function requireCount(n: number) { if (words.length !== n) throw new Error("Wrong number of arguments; use --help for usage"); }
-function arg(index: number): string { const value = words[index]; if (!value) throw new Error("Missing argument; use --help for usage"); return value; }
-try {
-  if (!words.length || (words.length === 1 && ["--help", "-h"].includes(arg(0)))) process.stdout.write(`${help}\n`);
-  else if (words.length === 1 && ["--version", "-v"].includes(arg(0))) process.stdout.write(`${version}\n`);
-  else if (words[0] === "gateway" && words[1] === "serve") {
-    if (words.length < 3 || words.length > 4) throw new Error("Usage: pod gateway serve <config> [port]");
-    const port = words[3] === undefined ? 8787 : Number(words[3]);
-    const server = startGateway(arg(2), port);
-    output({ listening: `http://127.0.0.1:${server.port}` });
-  }
-  else if (words.length === 2 && words[0] === "orca" && words[1] === "projects") { output(await new OrcaAdapter().listProjects()); }
-  else if (words.length === 1 && words[0] === "doctor") { const adapter = new OrcaAdapter(); output({ ...await adapter.health(), adapter: (await adapter.discoverCapabilities()).adapter }); }
-  else {
-    const command = `${words[0]} ${words[1] ?? ""}`;
-    if (command === "atlas mcp") {
-      requireCount(3);
-      await runAtlasMcp(arg(2));
-    } else if (command === "project plan") {
-      requireCount(3); const project = readManifest(arg(2));
-      output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", "request deployment approval"] });
-    } else {
-      const store = new Store();
-      try {
-        switch (command) {
-          case "atlas deploy": {
-            const dryRun = words[2] === "--dry-run";
-            requireCount(dryRun ? 3 : 2);
-            output(await deployAtlas(store, new OrcaAdapter(), dryRun)); break;
-          }
-          case "project register": { requireCount(3); const project = readManifest(arg(2)); store.register(project); output(store.project(project.id)); break; }
-          case "project deploy": {
-            const dryRun = words[3] === "--dry-run";
-            requireCount(dryRun ? 4 : 3);
-            output(await deployProject(store, new OrcaAdapter(), arg(2), { dryRun })); break;
-          }
-          case "project dispatch": requireCount(3); output(await dispatchIssues(store, new OrcaAdapter(), arg(2))); break;
-          case "workers list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(listWorkers(store, words[2])); break;
-          case "workers sync": if (words.length > 3) throw new Error("Wrong number of arguments"); output(await syncWorkers(store, new OrcaAdapter(), words[2])); break;
-          case "beat tick": requireCount(2); output(await tick(store, { token: process.env.GITHUB_TOKEN })); break;
-          case "beat poll": {
-            requireCount(4);
-            const project = store.project(arg(2));
-            if (!project) throw new Error(`Unknown project: ${arg(2)}`);
-            const manifest: unknown = JSON.parse(project.manifest);
-            const spec = typeof manifest === "object" && manifest !== null && "spec" in manifest ? manifest.spec : undefined;
-            const integrations = typeof spec === "object" && spec !== null && "integrations" in spec ? spec.integrations : undefined;
-            const github = typeof integrations === "object" && integrations !== null && "github" in integrations ? integrations.github : undefined;
-            const repos = typeof github === "object" && github !== null && "repositories" in github ? github.repositories : undefined;
-            if (!Array.isArray(repos) || !repos.includes(arg(3))) throw new Error("Repository is not configured for this project");
-            const parts = arg(3).split("/");
-            if (parts.length !== 2 || !parts[0] || !parts[1]) throw new Error("Repository must be owner/name");
-            if (project.state === "paused" || project.state === "archived") throw new Error("Paused or archived projects cannot be polled");
-            const source = `github:${arg(3)}`;
-            const result = await pollGithubIssues({ owner: parts[0], repo: parts[1], token: process.env.GITHUB_TOKEN, cursor: store.cursor(project.id, source) });
-            store.ingestIssues(project.id, source, result.issues, result.cursor);
-            output({ project: project.id, source, detected: result.issues.length, cursor: result.cursor }); break;
-          }
-          case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
-          case "projects list": requireCount(2); output(store.projects()); break;
-          case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
-          case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
-          case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
-          case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-          case "status ": requireCount(1); output({ atlas: store.atlasStatus(), projects: store.projects(), dependencies: store.dependencies() }); break;
-          case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
-          case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
-          case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;
-          case "messages resolve": requireCount(4); store.finishMessage(arg(2), arg(3), "resolved"); output({ resolved: arg(2) }); break;
-          case "messages fail": requireCount(4); store.finishMessage(arg(2), arg(3), "failed"); output({ failed: arg(2) }); break;
-          case "messages expire": requireCount(4); store.finishMessage(arg(2), arg(3), "expired"); output({ expired: arg(2) }); break;
-          case "messages ack": requireCount(4); store.ack(arg(2), arg(3)); output({ acknowledged: arg(2) }); break;
-          case "dependencies create": { requireCount(5); const { created } = store.dependency(arg(2), arg(3), arg(4)); output({ created }); break; }
-          case "approvals request": requireCount(4); output({ id: store.requestApproval(arg(2), arg(3)) }); break;
-          case "approvals list": requireCount(2); output(store.approvals()); break;
-          case "approvals resolve": { requireCount(4); const decision = arg(3); if (decision !== "approved" && decision !== "rejected") throw new Error("Decision must be approved or rejected"); store.resolveApproval(arg(2), decision); output({ id: arg(2), decision }); break; }
-          case "audit list": requireCount(2); output(store.auditLog()); break;
-          case "dependencies list": requireCount(2); output(store.dependencies()); break;
-          case "dependencies resolve": requireCount(3); store.resolveDependency(arg(2)); output({ resolved: arg(2) }); break;
-          default: throw new Error(`Unknown arguments: ${words.join(" ")}\n\n${help}`);
-        }
-      } finally { store.close(); }
+Approval decisions require macOS user presence.`;
+
+function output(value: unknown) { process.stdout.write(`${JSON.stringify(value, null, 2)}\n`); }
+export async function runCli(args = process.argv.slice(2), approvalSigner?: ApprovalSigner) {
+  const words = args.filter(arg => arg !== "--json");
+  function requireCount(n: number) { if (words.length !== n) throw new Error("Wrong number of arguments; use --help for usage"); }
+  function arg(index: number): string { const value = words[index]; if (!value) throw new Error("Missing argument; use --help for usage"); return value; }
+  try {
+    if (!words.length || (words.length === 1 && ["--help", "-h"].includes(arg(0)))) process.stdout.write(`${help}\n`);
+    else if (words.length === 1 && ["--version", "-v"].includes(arg(0))) process.stdout.write(`${version}\n`);
+    else if (words[0] === "gateway" && words[1] === "serve") {
+      if (words.length < 3 || words.length > 4) throw new Error("Usage: pod gateway serve <config> [port]");
+      const port = words[3] === undefined ? 8787 : Number(words[3]);
+      const server = startGateway(arg(2), port, undefined, approvalSigner);
+      output({ listening: `http://127.0.0.1:${server.port}` });
     }
+    else if (words.length === 2 && words[0] === "orca" && words[1] === "projects") { output(await new OrcaAdapter().listProjects()); }
+    else if (words.length === 1 && words[0] === "doctor") { const adapter = new OrcaAdapter(); output({ ...await adapter.health(), adapter: (await adapter.discoverCapabilities()).adapter }); }
+    else {
+      const command = `${words[0]} ${words[1] ?? ""}`;
+      if (command === "atlas mcp") {
+        requireCount(3);
+        await runAtlasMcp(arg(2), approvalSigner);
+      } else if (command === "project plan") {
+        requireCount(3); const project = readManifest(arg(2));
+        output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", "request deployment approval"] });
+      } else {
+        const store = new Store(undefined, approvalSigner);
+        try {
+          switch (command) {
+            case "atlas deploy": {
+              const dryRun = words[2] === "--dry-run";
+              requireCount(dryRun ? 3 : 2);
+              output(await deployAtlas(store, new OrcaAdapter(), dryRun)); break;
+            }
+            case "project register": { requireCount(3); const project = readManifest(arg(2)); store.register(project); output(store.project(project.id)); break; }
+            case "project deploy": {
+              const dryRun = words[3] === "--dry-run";
+              requireCount(dryRun ? 4 : 3);
+              output(await deployProject(store, new OrcaAdapter(), arg(2), { dryRun })); break;
+            }
+            case "project dispatch": requireCount(3); output(await dispatchIssues(store, new OrcaAdapter(), arg(2))); break;
+            case "workers list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(listWorkers(store, words[2])); break;
+            case "workers sync": if (words.length > 3) throw new Error("Wrong number of arguments"); output(await syncWorkers(store, new OrcaAdapter(), words[2])); break;
+            case "beat tick": requireCount(2); output(await tick(store, { token: process.env.GITHUB_TOKEN })); break;
+            case "beat poll": {
+              requireCount(4);
+              const project = store.project(arg(2));
+              if (!project) throw new Error(`Unknown project: ${arg(2)}`);
+              const manifest: unknown = JSON.parse(project.manifest);
+              const spec = typeof manifest === "object" && manifest !== null && "spec" in manifest ? manifest.spec : undefined;
+              const integrations = typeof spec === "object" && spec !== null && "integrations" in spec ? spec.integrations : undefined;
+              const github = typeof integrations === "object" && integrations !== null && "github" in integrations ? integrations.github : undefined;
+              const repos = typeof github === "object" && github !== null && "repositories" in github ? github.repositories : undefined;
+              if (!Array.isArray(repos) || !repos.includes(arg(3))) throw new Error("Repository is not configured for this project");
+              const parts = arg(3).split("/");
+              if (parts.length !== 2 || !parts[0] || !parts[1]) throw new Error("Repository must be owner/name");
+              if (project.state === "paused" || project.state === "archived") throw new Error("Paused or archived projects cannot be polled");
+              const source = `github:${arg(3)}`;
+              const result = await pollGithubIssues({ owner: parts[0], repo: parts[1], token: process.env.GITHUB_TOKEN, cursor: store.cursor(project.id, source) });
+              store.ingestIssues(project.id, source, result.issues, result.cursor);
+              output({ project: project.id, source, detected: result.issues.length, cursor: result.cursor }); break;
+            }
+            case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
+            case "projects list": requireCount(2); output(store.projects()); break;
+            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
+            case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
+            case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
+            case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
+            case "status ": requireCount(1); output({ atlas: store.atlasStatus(), projects: store.projects(), dependencies: store.dependencies() }); break;
+            case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
+            case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
+            case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;
+            case "messages resolve": requireCount(4); store.finishMessage(arg(2), arg(3), "resolved"); output({ resolved: arg(2) }); break;
+            case "messages fail": requireCount(4); store.finishMessage(arg(2), arg(3), "failed"); output({ failed: arg(2) }); break;
+            case "messages expire": requireCount(4); store.finishMessage(arg(2), arg(3), "expired"); output({ expired: arg(2) }); break;
+            case "messages ack": requireCount(4); store.ack(arg(2), arg(3)); output({ acknowledged: arg(2) }); break;
+            case "dependencies create": { requireCount(5); const { created } = store.dependency(arg(2), arg(3), arg(4)); output({ created }); break; }
+            case "approvals request": requireCount(4); output({ id: store.requestApproval(arg(2), arg(3)) }); break;
+            case "approvals list": requireCount(2); output(store.approvals()); break;
+            case "approvals resolve": { requireCount(4); const decision = arg(3); if (decision !== "approved" && decision !== "rejected") throw new Error("Decision must be approved or rejected"); store.resolveApproval(arg(2), decision); output({ id: arg(2), decision }); break; }
+            case "audit list": requireCount(2); output(store.auditLog()); break;
+            case "dependencies list": requireCount(2); output(store.dependencies()); break;
+            case "dependencies resolve": requireCount(3); store.resolveDependency(arg(2)); output({ resolved: arg(2) }); break;
+            default: throw new Error(`Unknown arguments: ${words.join(" ")}\n\n${help}`);
+          }
+        } finally { store.close(); }
+      }
+    }
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
   }
-} catch (error) {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
 }
+
+if (import.meta.main) await runCli();

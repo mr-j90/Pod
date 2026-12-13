@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { startGateway } from './gateway';
 import { deployProject } from './orchestrator';
 import { manifestHash, Store } from './store';
+import { testSigner } from '../tests/fixtures/approval-signer';
 
 test('Atlas proposes a draft and deploys only the latest CLI-approved manifest', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pod-proposals-')));
@@ -14,7 +15,8 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
   const config = join(dir, 'config.json');
   const alpha = 'a'.repeat(32), atlas = 'b'.repeat(32), scoped = 's'.repeat(32), other = 'o'.repeat(32);
   const manifest = Bun.YAML.parse(readFileSync(resolve('tests/fixtures/provisioning/alpha.yaml'), 'utf8')) as Record<string, unknown>;
-  const store = new Store(database);
+  const signer = testSigner();
+  const store = new Store(database, signer);
   let server: ReturnType<typeof startGateway> | undefined;
   let accepted = false;
   const calls: string[] = [];
@@ -43,7 +45,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     async getExecutionStatus() { throw new Error('Unexpected execution status read'); },
   };
   const cli = (...args: string[]) => {
-    const result = Bun.spawnSync([process.execPath, resolve('src/cli.ts'), ...args], { env: { ...process.env, POD_DB: database } });
+    const result = Bun.spawnSync([process.execPath, resolve('tests/fixtures/pod-with-test-signer.ts'), ...args], { env: { ...process.env, POD_DB: database } });
     expect(result.stderr.toString()).toBe('');
     expect(result.exitCode).toBe(0);
     return JSON.parse(result.stdout.toString());
@@ -60,7 +62,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
       { id: 'scoped', token: scoped, role: 'atlas', projects: ['alpha'] },
       { id: 'other-atlas', token: other, role: 'atlas', projects: [], discoverProjects: true },
     ] }), { mode: 0o600 });
-    server = startGateway(config, 0, adapter);
+    server = startGateway(config, 0, adapter, signer);
     const base = `http://127.0.0.1:${server.port}`;
     const post = (path: string, token: string, body: object) => fetch(`${base}${path}`, {
       method: 'POST', proxy: false, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-03-26' }, body: JSON.stringify(body),
@@ -131,6 +133,13 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     }
     expect(projectApprovals()[0]).toMatchObject({ state: 'pending' });
     await refused('pending');
+    store.db.query("UPDATE approvals SET state='approved' WHERE id=?").run(approvalId);
+    const forged = await post(deployment, atlas, deployInput);
+    expect(forged.status).toBe(403);
+    expect((await forged.json()).error).toContain('approval signature');
+    expect((await tool(atlas, 'pod_deploy_project', { id: 'alpha' })).error).toBe(true);
+    expect(calls).toEqual([]);
+    store.db.query("UPDATE approvals SET state='pending' WHERE id=?").run(approvalId);
     cli('approvals', 'resolve', approvalId, 'rejected');
     await refused('rejected');
 
@@ -186,7 +195,7 @@ test('Atlas discovers newly provisioned projects through the gateway', async () 
   process.env.POD_DB = database;
   const config = join(dir, 'config.json');
   const alpha = 'a'.repeat(32), atlas = 'b'.repeat(32), narrow = 'c'.repeat(32);
-  const store = new Store(database);
+  const store = new Store(database, testSigner());
   const register = (id: string, name: string, reportsTo = 'atlas') => store.register({ id, name, state: 'draft', manifest: JSON.stringify({
     spec: {
       reportsTo,
@@ -298,7 +307,7 @@ test('Atlas receives a consolidated portfolio briefing for its visible projects'
   const atlas = 'a'.repeat(32), scoped = 's'.repeat(32), beta = 'b'.repeat(32);
   const path = '/v1/portfolio/status';
   const toolName = 'pod_get_portfolio_status';
-  const store = new Store(database);
+  const store = new Store(database, testSigner());
   let server: ReturnType<typeof startGateway> | undefined;
   try {
     writeFileSync(config, JSON.stringify({ principals: [

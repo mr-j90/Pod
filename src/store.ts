@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import type { GithubIssue } from "./beat";
+import { approvalPayload, macApprovalSigner, type ApprovalDecision, type ApprovalSigner, type ApprovalSubject } from "./approvals";
 
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
@@ -16,6 +17,7 @@ export type DeploymentResources = { repoId?: string; runId?: string; caller?: st
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
 type AtlasDeployment = { approvalId: string; state: ProvisioningRun["state"] | "awaiting_approval"; mcpUrl: string; bot: PersistentBot | null; error: string | null };
 type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: number | null };
+type ApprovalRow = ApprovalSubject & { state: "pending" | ApprovalDecision; signature: string | null };
 type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
 export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
@@ -38,6 +40,8 @@ function githubIssueV1Metadata(projectId: string, source: string, sourceId: stri
 
 const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS manifestHash, approval_id AS approvalId,
   state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
+const approvalSelect = `SELECT id, project_id AS projectId, action, manifest_hash AS manifestHash, repo_path AS repoPath,
+  NULL AS mcpUrl, state, signature FROM approvals`;
 const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS eventId, t.source, t.source_id AS sourceId,
   t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.state, w.worktree, w.evidence
   FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
@@ -50,7 +54,7 @@ function defaultDatabasePath(): string {
 
 export class Store {
   readonly db: Database;
-  constructor(readonly path = defaultDatabasePath()) {
+  constructor(readonly path = defaultDatabasePath(), private readonly approvalSigner: ApprovalSigner = macApprovalSigner) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;");
@@ -71,6 +75,8 @@ export class Store {
       if (!columns("messages").includes("attempts")) this.db.exec("ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
       if (!columns("approvals").includes("manifest_hash")) this.db.exec("ALTER TABLE approvals ADD COLUMN manifest_hash TEXT");
       if (!columns("approvals").includes("repo_path")) this.db.exec("ALTER TABLE approvals ADD COLUMN repo_path TEXT");
+      if (!columns("approvals").includes("signature")) this.db.exec("ALTER TABLE approvals ADD COLUMN signature TEXT");
+      if (!columns("atlas_approvals").includes("signature")) this.db.exec("ALTER TABLE atlas_approvals ADD COLUMN signature TEXT");
       if (!columns("events").includes("envelope_metadata")) this.db.exec("ALTER TABLE events ADD COLUMN envelope_metadata TEXT");
     }).immediate();
   }
@@ -115,33 +121,47 @@ export class Store {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC`).all(project);
   }
   private latestDeployApproval(projectId: string, hash: string) {
-    return this.db.query<{ id: string; state: string; repoPath: string | null }, [string, string]>(`SELECT id, state, repo_path AS repoPath FROM approvals
+    return this.db.query<ApprovalRow, [string, string]>(`${approvalSelect}
       WHERE project_id=? AND action='deploy' AND manifest_hash=? ORDER BY rowid DESC LIMIT 1`).get(projectId, hash);
+  }
+  private assertApprovalSignature(approval: ApprovalRow, decision: ApprovalDecision) {
+    if (!approval.signature || !this.approvalSigner.verify(approvalPayload(approval, decision), approval.signature)) {
+      throw new DeploymentApprovalError(`Invalid or missing approval signature for ${approval.id}`);
+    }
   }
   assertDeploymentApproval(run: ProvisioningRun) {
     const approval = this.latestDeployApproval(run.projectId, run.manifestHash);
     if (approval?.id !== run.approvalId || approval.state !== "approved") throw new DeploymentApprovalError(`Deployment approval was superseded or is no longer approved for ${run.projectId}`);
+    this.assertApprovalSignature(approval, "approved");
   }
   beginDeployment(project: Project, checkout: { requestedPath?: string; requireApprovedPath?: boolean } = {}): { run: ProvisioningRun; unchanged: boolean; approvedPath?: string } {
     const outcome = this.db.transaction(() => {
       const current = this.project(project.id);
       const hash = manifestHash(project.manifest);
-      const approval = this.latestDeployApproval(project.id, hash);
-      if (!approval || approval.state !== "approved") {
-        this.audit("project.deploy.refused", JSON.stringify({ projectId: project.id, manifestHash: hash, approvalId: approval?.id, state: approval?.state ?? "missing" }));
-        return `Deployment requires an approved deploy request for ${project.id} and its current manifest (${approval?.state ?? "missing"})`;
-      }
       if (!current || current.manifest !== project.manifest) throw new Error("Manifest changed before deployment started");
       if (current.state === "paused" || current.state === "archived") throw new Error(`Cannot deploy ${current.state} project ${project.id}`);
-      const approvedPath = approval.repoPath ?? undefined;
-      if (checkout.requireApprovedPath && !approvedPath) return "Deployment requires an approved Atlas proposal with a checkout path";
-      if (approvedPath && (realpathSync(approvedPath) !== approvedPath ||
-          (checkout.requestedPath && realpathSync(checkout.requestedPath) !== approvedPath))) return "Deployment checkout differs from the approved plan";
       const latest = this.provisioningRuns(project.id)[0];
       const resources: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
-      if (approvedPath && latest?.manifestHash === hash && resources.repoPath && resources.repoPath !== approvedPath) return "The existing provisioning run used a different checkout";
-      if (current.state === "active" && latest?.state === "active" && latest.manifestHash === hash &&
-          resources.bot?.state === "active" && resources.bot.runId === resources.runId) return { run: latest, unchanged: true, approvedPath };
+      if (current.state === "active" && latest?.state === "active" && latest.manifestHash === hash && resources.runId && resources.bot?.state === "active" && resources.bot.runId === resources.runId) {
+        if (resources.repoPath && checkout.requestedPath && realpathSync(checkout.requestedPath) !== resources.repoPath) return "Deployment checkout differs from the approved plan";
+        return { run: latest, unchanged: true, approvedPath: resources.repoPath };
+      }
+      const approval = this.latestDeployApproval(project.id, hash);
+      const refuse = (message: string, state: string) => {
+        this.audit("project.deploy.refused", JSON.stringify({ projectId: project.id, manifestHash: hash, approvalId: approval?.id, state }));
+        return message;
+      };
+      if (!approval || approval.state !== "approved") {
+        const state = approval?.state ?? "missing";
+        return refuse(`Deployment requires an approved deploy request for ${project.id} and its current manifest (${state})`, state);
+      }
+      try { this.assertApprovalSignature(approval, "approved"); }
+      catch (error) { return refuse(error instanceof Error ? error.message : "Approval verification failed", "unverified"); }
+      const approvedPath = approval.repoPath ?? undefined;
+      if (checkout.requireApprovedPath && !approvedPath) return refuse("Deployment requires an approved Atlas proposal with a checkout path", "missing_checkout");
+      if (approvedPath && (realpathSync(approvedPath) !== approvedPath ||
+          (checkout.requestedPath && realpathSync(checkout.requestedPath) !== approvedPath))) return refuse("Deployment checkout differs from the approved plan", "checkout_mismatch");
+      if (approvedPath && latest?.manifestHash === hash && resources.repoPath && resources.repoPath !== approvedPath) return refuse("The existing provisioning run used a different checkout", "checkout_mismatch");
       if (current.state === "provisioning" && latest) {
         try { process.kill(latest.owner, 0); } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ESRCH") {
@@ -188,13 +208,32 @@ export class Store {
     const { approvalId, state, mcpUrl, bot, error } = row;
     return { approvalId, state, mcpUrl, bot: bot === null ? null : JSON.parse(bot), error };
   }
+  private atlasApproval(id: string) {
+    return this.db.query<ApprovalRow, [string]>(`SELECT a.id, NULL AS projectId, 'deploy' AS action, NULL AS manifestHash,
+      NULL AS repoPath, d.mcp_url AS mcpUrl, a.state, a.signature FROM atlas_approvals a
+      JOIN atlas_deployment d ON d.approval_id=a.id WHERE a.id=?`).get(id);
+  }
+  private assertAtlasApproval(id: string) {
+    const approval = this.atlasApproval(id);
+    if (approval?.state !== "approved") throw new DeploymentApprovalError("Atlas requires an approved deployment request");
+    this.assertApprovalSignature(approval, "approved");
+  }
+  activeAtlas() {
+    return this.db.transaction(() => {
+      const atlas = this.atlasStatus();
+      if (atlas?.state !== "active" || atlas.bot?.state !== "active") return null;
+      this.assertAtlasApproval(atlas.approvalId);
+      return { ...atlas, bot: atlas.bot };
+    })();
+  }
   beginAtlasDeployment(mcpUrl: string): AtlasDeployment {
     return this.db.transaction(() => {
       const current = this.atlasRow();
-      const approval = current && this.db.query<{ state: string }, [string]>("SELECT state FROM atlas_approvals WHERE id=?").get(current.approvalId);
+      const approval = current && this.atlasApproval(current.approvalId);
+      if (approval && approval.state !== "pending") this.assertApprovalSignature(approval, approval.state);
       if (!current || approval?.state === "rejected") {
         const id = crypto.randomUUID();
-        this.db.query("INSERT INTO atlas_approvals VALUES (?, 'pending', ?)").run(id, new Date().toISOString());
+        this.db.query("INSERT INTO atlas_approvals (id, state, created_at) VALUES (?, 'pending', ?)").run(id, new Date().toISOString());
         this.db.query(`INSERT INTO atlas_deployment (singleton, approval_id, state, mcp_url) VALUES (1, ?, 'awaiting_approval', ?)
           ON CONFLICT(singleton) DO UPDATE SET approval_id=excluded.approval_id, mcp_url=excluded.mcp_url`).run(id, mcpUrl);
         this.audit("approval.request", id);
@@ -216,6 +255,7 @@ export class Store {
     return this.db.transaction(() => {
       const previous = this.atlasRow();
       if (previous?.state !== "provisioning" || previous.owner !== process.pid) throw new Error("Atlas provisioning is no longer in progress");
+      if (state !== "degraded") this.assertAtlasApproval(previous.approvalId);
       this.db.query("UPDATE atlas_deployment SET bot=?, state=?, error=?, owner=? WHERE singleton=1")
         .run(bot ? JSON.stringify(bot) : null, state, error ?? null, state === "provisioning" ? process.pid : null);
       if (state !== "provisioning") this.audit(`atlas.deploy.${state}`, previous.approvalId);
@@ -368,10 +408,20 @@ export class Store {
     }).immediate();
     return id;
   }
-  resolveApproval(id: string, decision: "approved" | "rejected") {
+  private pendingApproval(id: string) {
+    const approval = this.db.query<ApprovalRow, [string]>(`${approvalSelect} WHERE id=?`).get(id) ?? this.atlasApproval(id);
+    if (approval?.state !== "pending") throw new Error("Pending approval not found");
+    return approval;
+  }
+  resolveApproval(id: string, decision: ApprovalDecision) {
+    const approval = this.pendingApproval(id);
+    const payload = approvalPayload(approval, decision);
+    const signature = this.approvalSigner.sign(payload);
+    this.assertApprovalSignature({ ...approval, signature }, decision);
     this.db.transaction(() => {
-      const result = this.db.query("UPDATE approvals SET state=? WHERE id=? AND state='pending'").run(decision, id);
-      if (!result.changes && !this.db.query("UPDATE atlas_approvals SET state=? WHERE id=? AND state='pending'").run(decision, id).changes) throw new Error("Pending approval not found");
+      if (approvalPayload(this.pendingApproval(id), decision) !== payload) throw new Error("Approval changed during confirmation");
+      const table = approval.projectId === null ? "atlas_approvals" : "approvals";
+      this.db.query(`UPDATE ${table} SET state=?, signature=? WHERE id=?`).run(decision, signature, id);
       this.audit(`approval.${decision}`, id);
     }).immediate();
   }

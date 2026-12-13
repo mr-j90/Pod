@@ -88,10 +88,11 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
     const model = orchestratorModel(spec.orchestrator?.model);
     const path = approvedPath ?? plan.path;
     await requireCapabilities(adapter, "provisionProject", "ensureBot");
+    if (approvedPath && resources.repoPath !== approvedPath) resources = { bot: resources.bot };
     let runId = resources.runId;
     if (!resources.repoId || !resources.caller || !runId) {
       const provisioned = await adapter.provisionProject({ projectId: id, repository, path }, progress => {
-        resources = { ...resources, ...progress, ...(approvedPath ? { repoPath: path } : {}) };
+        resources = { ...resources, ...progress };
         store.saveProvisioning(run, resources);
       });
       resources = { ...resources, ...provisioned, ...(approvedPath ? { repoPath: path } : {}) };

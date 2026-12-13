@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, type Project } from "../src/store";
+import { testSigner } from "./fixtures/approval-signer";
 
 const project = (id: string, allow = true): Project => ({ id, name: id, state: "draft", manifest: JSON.stringify({ spec: { policies: { allowCrossProjectAccess: allow } } }) });
 describe("local coordination", () => {
@@ -34,7 +35,7 @@ describe("local coordination", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   test("issue events are deduplicated with cursor in the same transaction", () => {
-    const store = new Store(":memory:");
+    const store = new Store(":memory:", testSigner());
     store.register(project("one"));
     const issue = { sourceId: "42", updatedAt: "2026-01-01T00:00:00Z" };
     store.ingestIssues("one", "github:org/repo", [issue], issue.updatedAt);
