@@ -8,17 +8,22 @@ import type { GithubIssue } from "./beat";
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
 type Dependency = { id: string; projectId: string; dependsOn: string; description: string; state: "open" | "resolved" };
-export type ProjectBot = { name: string; runId: string } & (
+export type PersistentBot = { name: string } & (
   { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
 );
+export type ProjectBot = PersistentBot & { runId: string };
 export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot };
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
+type AtlasDeployment = { approvalId: string; state: ProvisioningRun["state"] | "awaiting_approval"; mcpUrl: string; bot: PersistentBot | null; error: string | null };
+type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: number | null };
 type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
 export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
 export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null };
 
 export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
+
+export class DeploymentApprovalError extends Error {}
 
 function githubIssueV1Metadata(projectId: string, source: string, sourceId: string, occurredAt: string): GithubIssueEventMetadata {
   const issueIdentity = [projectId, source, sourceId];
@@ -45,7 +50,7 @@ function defaultDatabasePath(): string {
 
 export class Store {
   readonly db: Database;
-  constructor(path = defaultDatabasePath()) {
+  constructor(readonly path = defaultDatabasePath()) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;");
@@ -58,6 +63,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS source_cursors (project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(project_id, source));
       CREATE TABLE IF NOT EXISTS approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), action TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, manifest_hash TEXT);
       CREATE TABLE IF NOT EXISTS provisioning_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), manifest_hash TEXT NOT NULL, approval_id TEXT NOT NULL REFERENCES approvals(id), state TEXT NOT NULL, resources TEXT NOT NULL, error TEXT, owner INTEGER NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS atlas_approvals (id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS atlas_deployment (singleton INTEGER PRIMARY KEY CHECK(singleton=1), approval_id TEXT NOT NULL REFERENCES atlas_approvals(id), state TEXT NOT NULL, mcp_url TEXT NOT NULL, bot TEXT, error TEXT, owner INTEGER);
       CREATE TABLE IF NOT EXISTS task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
       CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT);`);
       const columns = (table: string) => this.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name);
@@ -78,6 +85,14 @@ export class Store {
       this.db.query(`INSERT INTO projects(id, name, manifest, state) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
         name=excluded.name, manifest=excluded.manifest, state=CASE WHEN projects.manifest=excluded.manifest THEN projects.state ELSE 'draft' END`).run(project.id, project.name, project.manifest, project.state);
       this.audit("project.register", project.id);
+    }).immediate();
+  }
+  propose(project: Project) {
+    return this.db.transaction(() => {
+      const existing = this.project(project.id);
+      if (existing && existing.state !== "draft") throw new Error(`Project ${project.id} is already ${existing.state}`);
+      this.register(project);
+      return this.requestApproval(project.id, "deploy");
     }).immediate();
   }
   setState(id: string, state: Project["state"]) {
@@ -135,7 +150,7 @@ export class Store {
       this.audit("project.deploy.start", run.id);
       return { run, unchanged: false };
     }).immediate();
-    if (typeof outcome === "string") throw new Error(outcome);
+    if (typeof outcome === "string") throw new DeploymentApprovalError(outcome);
     return outcome;
   }
   saveProvisioning(run: ProvisioningRun, resources: DeploymentResources, state: ProvisioningRun["state"] = "provisioning", error?: string) {
@@ -148,6 +163,49 @@ export class Store {
         this.audit(`project.deploy.${state}`, run.id);
       }
       return this.provisioningRuns(run.projectId)[0]!;
+    }).immediate();
+  }
+  private atlasRow() {
+    return this.db.query<AtlasRow, []>("SELECT approval_id AS approvalId, state, mcp_url AS mcpUrl, bot, error, owner FROM atlas_deployment WHERE singleton=1").get();
+  }
+  atlasStatus(): AtlasDeployment | null {
+    const row = this.atlasRow();
+    if (!row) return null;
+    const { approvalId, state, mcpUrl, bot, error } = row;
+    return { approvalId, state, mcpUrl, bot: bot === null ? null : JSON.parse(bot), error };
+  }
+  beginAtlasDeployment(mcpUrl: string): AtlasDeployment {
+    return this.db.transaction(() => {
+      const current = this.atlasRow();
+      const approval = current && this.db.query<{ state: string }, [string]>("SELECT state FROM atlas_approvals WHERE id=?").get(current.approvalId);
+      if (!current || approval?.state === "rejected") {
+        const id = crypto.randomUUID();
+        this.db.query("INSERT INTO atlas_approvals VALUES (?, 'pending', ?)").run(id, new Date().toISOString());
+        this.db.query(`INSERT INTO atlas_deployment (singleton, approval_id, state, mcp_url) VALUES (1, ?, 'awaiting_approval', ?)
+          ON CONFLICT(singleton) DO UPDATE SET approval_id=excluded.approval_id`).run(id, mcpUrl);
+        this.audit("approval.request", id);
+        return this.atlasStatus()!;
+      }
+      if (approval?.state !== "approved" || current.state === "active") return this.atlasStatus()!;
+      if (current.state === "provisioning" && current.owner !== null) {
+        try {
+          process.kill(current.owner, 0);
+          throw new Error("Atlas is already provisioning");
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+      }
+      this.db.query("UPDATE atlas_deployment SET state='provisioning', error=NULL, owner=? WHERE singleton=1").run(process.pid);
+      this.audit("atlas.deploy.start", current.approvalId);
+      return this.atlasStatus()!;
+    }).immediate();
+  }
+  saveAtlasDeployment(bot: PersistentBot | undefined, state: ProvisioningRun["state"] = "provisioning", error?: string) {
+    return this.db.transaction(() => {
+      const previous = this.atlasRow();
+      if (previous?.state !== "provisioning" || previous.owner !== process.pid) throw new Error("Atlas provisioning is no longer in progress");
+      this.db.query("UPDATE atlas_deployment SET bot=?, state=?, error=?, owner=? WHERE singleton=1")
+        .run(bot ? JSON.stringify(bot) : null, state, error ?? null, state === "provisioning" ? process.pid : null);
+      if (state !== "provisioning") this.audit(`atlas.deploy.${state}`, previous.approvalId);
+      return this.atlasStatus()!;
     }).immediate();
   }
   messages(project?: string): Message[] {
@@ -284,7 +342,8 @@ export class Store {
       if (result.changes) this.audit(`worker.${state}`, id);
     }).immediate();
   }
-  approvals() { return this.db.query("SELECT id, project_id AS projectId, action, state, created_at AS createdAt, manifest_hash AS manifestHash FROM approvals ORDER BY created_at, id").all(); }
+  approvals() { return this.db.query(`SELECT id, project_id AS projectId, action, state, created_at AS createdAt, manifest_hash AS manifestHash FROM approvals
+    UNION ALL SELECT id, NULL, 'deploy', state, created_at, NULL FROM atlas_approvals ORDER BY createdAt, id`).all(); }
   requestApproval(project: string, action: string): string {
     const id = crypto.randomUUID();
     this.db.transaction(() => {
@@ -298,7 +357,7 @@ export class Store {
   resolveApproval(id: string, decision: "approved" | "rejected") {
     this.db.transaction(() => {
       const result = this.db.query("UPDATE approvals SET state=? WHERE id=? AND state='pending'").run(decision, id);
-      if (!result.changes) throw new Error("Pending approval not found");
+      if (!result.changes && !this.db.query("UPDATE atlas_approvals SET state=? WHERE id=? AND state='pending'").run(decision, id).changes) throw new Error("Pending approval not found");
       this.audit(`approval.${decision}`, id);
     }).immediate();
   }

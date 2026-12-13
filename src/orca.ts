@@ -3,12 +3,12 @@ import { promisify } from 'node:util';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
-import type { DeploymentResources, ProjectBot, WorkerRun } from './store';
+import type { DeploymentResources, PersistentBot, ProjectBot, WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
 export type OrcaStatusRunner = () => Promise<string>;
-export type OrcaCommandRunner = (args: readonly string[]) => Promise<string>;
+export type OrcaCommandRunner = (args: readonly string[], chatId?: string) => Promise<string>;
 export type OrcaOperation = 'provisionProject' | 'ensureBot' | 'invokeBot' | 'ensureTask' | 'dispatchWorker' | 'ensureAutomation' | 'getExecutionStatus' | 'cancelExecution';
 
 export class OrcaAdapterError extends Error {
@@ -32,8 +32,9 @@ async function defaultRunner(): Promise<string> {
   return stdout;
 }
 
-async function defaultCommandRunner(args: readonly string[]): Promise<string> {
-  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca'), [...args], { timeout: 70_000, maxBuffer: 8 * 1024 * 1024 });
+async function defaultCommandRunner(args: readonly string[], chatId?: string): Promise<string> {
+  const env = chatId ? { ...process.env, ORCA_AGENT_SESSION_ID: chatId } : process.env;
+  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca'), [...args], { env, timeout: 70_000, maxBuffer: 8 * 1024 * 1024 });
   return stdout;
 }
 
@@ -52,8 +53,8 @@ export interface OrcaNativeReceipt { ok: true; result: Record<string, unknown> }
 export interface OrcaProject { id: string; name: string }
 export type ProjectResources = Required<Pick<DeploymentResources, 'repoId' | 'runId' | 'caller'>>;
 export type ProvisionInput = { projectId: string; repository: string; path: string };
-type BotOffer = { name: string; purpose: string; runId: string; does: string; reports: string; model?: string };
-type BotResult = Extract<ProjectBot, { state: 'active' | 'awaiting_owner_acceptance' }>;
+type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
+type BotResult = Exclude<PersistentBot, { state: 'requesting' }>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
 export const workerReport = '.pod-worker-result.json';
 
@@ -81,9 +82,9 @@ function field(value: Record<string, unknown>, key: string): string {
   return value[key];
 }
 
-async function commandResult(runner: OrcaCommandRunner, args: string[]): Promise<Record<string, unknown>> {
+async function commandResult(runner: OrcaCommandRunner, args: string[], chatId?: string): Promise<Record<string, unknown>> {
   let output: string;
-  try { output = await runner([...args, '--environment', 'local', '--json']); } catch (error) {
+  try { output = await runner([...args, '--environment', 'local', '--json'], chatId); } catch (error) {
     const stdout = (error as { stdout?: unknown }).stdout;
     if (typeof stdout !== 'string' || !stdout.trim()) throw new OrcaAdapterError('unavailable', `Orca ${args.slice(0, 2).join(' ')} failed without a receipt; inspect Orca before retrying`);
     output = stdout;
@@ -205,17 +206,23 @@ export class OrcaAdapter {
 
   private command(...args: string[]) { return commandResult(this.execute, args); }
 
-  async ensureBot(input: BotOffer, previous: ProjectBot | undefined, save: (bot?: ProjectBot) => void): Promise<BotResult> {
-    const { name, purpose, runId } = input;
+  async ensureBot(input: BotOffer & { runId: string }, previous: ProjectBot | undefined, save: (bot?: ProjectBot) => void): Promise<BotResult & { runId: string }> {
+    const { name, runId } = input;
     if (previous && (previous.name !== name || previous.runId !== runId)) throw new Error(`The Orca bot for ${name} is already linked to Run ${previous.runId}`);
+    const bot = await this.ensurePersistentBot(input, previous, progress => save(progress && { ...progress, runId }));
+    return { ...bot, runId };
+  }
+
+  async ensurePersistentBot(input: BotOffer, previous: PersistentBot | undefined, save: (bot?: PersistentBot) => void): Promise<BotResult> {
+    const { name, purpose } = input;
     const active = async (): Promise<Extract<BotResult, { state: 'active' }> | undefined> => {
       const roster = rows((await this.command('bot', 'list')).bots, 'bots');
       const matches = roster.filter(bot => bot.server === undefined && (previous?.state === 'active'
         ? bot.id === previous.id : field(bot, 'name').toLowerCase() === name.toLowerCase()));
       if (matches.length > 1 || (matches[0] && previous?.state !== 'active' && matches[0].specialty !== purpose)) {
-        throw new Error(`Orca bot name ${name} is already in use without the expected link to Run ${runId}`);
+        throw new Error(`Orca bot name ${name} is already in use with a different purpose`);
       }
-      if (matches[0]) return { name, runId, state: 'active', id: field(matches[0], 'id') };
+      if (matches[0]) return { name, state: 'active', id: field(matches[0], 'id') };
     };
     const existing = await active();
     if (existing) return existing;
@@ -226,10 +233,11 @@ export class OrcaAdapter {
     const args = ['bot', 'create', '--offer', '--name', required(name, 'bot name'), '--purpose', required(purpose, 'bot purpose'),
       '--agent', 'codex', '--does', input.does, '--reports', input.reports];
     if (input.model !== undefined) args.push('--model', required(input.model, 'bot model'));
+    const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
     // The CLI gives the card no replay token. Save the request before submitting it.
-    save({ name, runId, state: 'requesting' });
+    save({ name, state: 'requesting' });
     let result: Record<string, unknown>;
-    try { result = await this.command(...args); } catch (error) {
+    try { result = await commandResult(this.execute, args, chatId); } catch (error) {
       if (error instanceof OrcaAdapterError && (error.code === 'unsupported' || error.receiptCode === 'invalid_argument' ||
           error.message.endsWith("Run this from a bot's chat.") || error.message.endsWith('Run this from your chat in Orca.'))) save();
       throw error;
@@ -241,7 +249,26 @@ export class OrcaAdapter {
       throw new OrcaAdapterError('unavailable', field(result, 'message'));
     }
     if (result.offered !== true) throw new OrcaAdapterError('invalid_response', 'Orca returned no bot offer outcome');
-    return { name, runId, state: 'awaiting_owner_acceptance', receipt: field(result, 'message') };
+    return { name, state: 'awaiting_owner_acceptance', receipt: field(result, 'message') };
+  }
+
+  private async homeChat(botId: string) {
+    // Run provisioning uses the shell's native caller. Only the card uses the owner's Atlas chat.
+    const listing = await this.command('bot', 'chats', '--bot', required(botId, 'Atlas bot ID'));
+    const homes = rows(listing.chats, 'Atlas chats').filter(chat => chat.home === true && !chat.closed && (chat.homeOf ?? 'owner') === 'owner');
+    if (homes.length !== 1) throw new Error('Open Atlas’s Home Chat in Orca before deploying a project');
+    return required(field(homes[0]!, 'id'), 'Atlas chat ID');
+  }
+
+  async ensureBotTool(botId: string, name: string, argv: string[]) {
+    const tools = rows((await this.command('bot', 'tools', '--bot', botId)).own, 'bot tools');
+    const tool = tools.find(tool => tool.name === name);
+    if (tool) {
+      if (tool.detail !== argv.join(' ')) throw new Error(`Orca bot tool ${name} already has a different configuration`);
+      return;
+    }
+    const source = argv.map(arg => /^[A-Za-z0-9_./:-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+    await this.command('bot', 'tools', 'add', source, '--name', name, '--bot', botId);
   }
 
   async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void): Promise<ProjectResources> {

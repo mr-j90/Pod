@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { pollGithubIssues } from "../src/beat";
 import { tick } from "../src/scheduler";
 import { Store } from "../src/store";
@@ -18,13 +20,14 @@ function fixture() {
   const orcaState = (): OrcaFixture => JSON.parse(readFileSync(stateFile, "utf8"));
   saveOrca({ repos: [], terminals: [], runs: [], offers: [], bots: [] });
   writeFileSync(orca, '#!/bin/sh\nexec "$POD_TEST_BUN" "$POD_TEST_ORCA" "$@"\n', { mode: 0o700 });
+  const cliEnv = (env: Record<string, string> = {}) => ({
+    ...process.env, POD_DB: db, ORCA_CLI_COMMAND: orca, POD_TEST_BUN: process.execPath,
+    POD_TEST_ORCA: join(fixtures, "orca.ts"), POD_TEST_ORCA_STATE: stateFile, ...env,
+  });
   function cli(args: string[], env: Record<string, string> = {}) {
     const result = spawnSync(process.execPath, [resolve("src/cli.ts"), ...args], {
       encoding: "utf8",
-      env: {
-        ...process.env, POD_DB: db, ORCA_CLI_COMMAND: orca, POD_TEST_BUN: process.execPath,
-        POD_TEST_ORCA: join(fixtures, "orca.ts"), POD_TEST_ORCA_STATE: stateFile, ...env,
-      },
+      env: cliEnv(env),
     });
     if (result.error) throw result.error;
     return result;
@@ -34,11 +37,15 @@ function fixture() {
     if (result.status !== 0) throw new Error(result.stderr || `pod exited with ${result.status}`);
     return JSON.parse(result.stdout);
   }
-  function registerAndApprove(id: string, manifest = join(fixtures, `${id}.yaml`)) {
+  function prepareRepo(id: string) {
     const path = join(dir, id);
     mkdirSync(path);
     execFileSync("git", ["init", "-q", path]);
     execFileSync("git", ["-C", path, "remote", "add", "origin", `https://github.com/fixtures/${id}.git`]);
+    return path;
+  }
+  function registerAndApprove(id: string, manifest = join(fixtures, `${id}.yaml`)) {
+    prepareRepo(id);
     expect(json(["project", "register", manifest])).toMatchObject({ id, state: "draft" });
     const { id: approval } = json(["approvals", "request", id, "deploy"]);
     json(["approvals", "resolve", approval, "approved"]);
@@ -52,21 +59,24 @@ function fixture() {
     state.bots.push({ id: `bot-${state.bots.length + 1}`, name, specialty: offer.purpose });
     saveOrca(state);
   }
-  return { dir, db, registerAndApprove, cli, json, deploymentArgs, deploymentEnv, accept, orcaState, saveOrca };
+  return { dir, db, cliEnv, prepareRepo, registerAndApprove, cli, json, deploymentArgs, deploymentEnv, accept, orcaState, saveOrca };
 }
 
 test("Atlas deploy waits for approval and owner acceptance, then reuses its bot and MCP tool", () => {
   const f = fixture();
   try {
     const args = ["atlas", "deploy"];
-    expect(f.json([...args, "--dry-run"])).toMatchObject({ dryRun: true, mcpUrl: "http://127.0.0.1:8787/mcp" });
+    const offline = { ORCA_CLI_COMMAND: join(f.dir, "missing-orca") };
+    expect(f.json([...args, "--dry-run"], offline)).toMatchObject({ dryRun: true, mcpUrl: "http://127.0.0.1:8787/mcp" });
     expect(f.json(["approvals", "list"])).toEqual([]);
     expect(f.json(["status"]).atlas).toBeNull();
-    const pending = f.json(args);
-    expect(pending).toMatchObject({ state: "awaiting_approval", approvalId: expect.any(String) });
-    expect(f.json(args)).toEqual(pending);
+    const pending = f.json(args, offline);
+    expect(pending.state).toBe("awaiting_approval");
+    expect(typeof pending.approvalId).toBe("string");
+    expect(f.json(args, offline)).toEqual(pending);
     expect(f.json(["approvals", "list"])).toEqual([expect.objectContaining({ id: pending.approvalId, projectId: null, action: "deploy", state: "pending" })]);
     expect(f.orcaState().offers).toEqual([]);
+    expect(existsSync(`${f.db}.atlas-token`)).toBe(false);
     f.json(["approvals", "resolve", pending.approvalId, "rejected"]);
     const renewed = f.json(args);
     expect(renewed.approvalId).not.toBe(pending.approvalId);
@@ -82,13 +92,63 @@ test("Atlas deploy waits for approval and owner acceptance, then reuses its bot 
     f.accept("Atlas");
     const active = f.json(args);
     expect(active).toMatchObject({ state: "active", bot: { id: "bot-1", name: "Atlas", state: "active" } });
+    const tokenFile = `${f.db}.atlas-token`;
+    expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
+    const token = readFileSync(tokenFile, "utf8");
     expect(f.json(args)).toEqual(active);
+    expect(readFileSync(tokenFile, "utf8")).toBe(token);
     expect(f.json(["status"])).toMatchObject({ atlas: active, projects: [] });
     expect(active).not.toHaveProperty("token");
     expect(f.orcaState()).toMatchObject({ bots: [expect.objectContaining({ id: "bot-1" })], repos: [], runs: [], terminals: [],
       tools: [{ botId: "bot-1", name: "pod", source: expect.stringContaining("atlas mcp") }] });
     expect(f.orcaState().offers).toHaveLength(1);
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("the installed Atlas tool reaches the gateway and posts the project offer in Atlas's Home Chat", async () => {
+  const f = fixture();
+  const config = join(f.dir, "gateway.json");
+  writeFileSync(config, JSON.stringify({ principals: [] }), { mode: 0o600 });
+  const cli = resolve("src/cli.ts");
+  const env = f.cliEnv({ POD_TEST_SHELL: "1", POD_TEST_ATLAS_GATEWAY: "1" });
+  delete env.ORCA_AGENT_SESSION_ID;
+  const gateway = Bun.spawn([process.execPath, cli, "gateway", "serve", config, "0"], { env, stdout: "pipe", stderr: "inherit" });
+  const client = new Client({ name: "test-atlas", version: "1" });
+  try {
+    const reader = gateway.stdout.getReader();
+    const { value } = await reader.read();
+    reader.releaseLock();
+    const { listening } = JSON.parse(new TextDecoder().decode(value));
+    const args = ["atlas", "deploy"];
+    const { approvalId } = f.json(args, { POD_ATLAS_MCP_URL: `${listening}/mcp` });
+    f.json(["approvals", "resolve", approvalId, "approved"]);
+    f.json(args);
+    f.accept("Atlas");
+    f.json(args);
+
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "atlas", "mcp", f.db] }));
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError).toBe(false);
+      return JSON.parse((result.content as { text: string }[])[0]!.text);
+    };
+    const manifest = Bun.YAML.parse(readFileSync(join(fixtures, "alpha.yaml"), "utf8"));
+    const proposed = await call("pod_propose_project", { manifest });
+    f.json(["approvals", "resolve", proposed.approvalId, "approved"]);
+    const input = { id: "alpha", repoPath: f.prepareRepo("alpha") };
+    expect((await call("pod_deploy_project", input)).state).toBe("awaiting_owner_acceptance");
+    expect(f.orcaState().offers[1]).toMatchObject({ name: "pod-alpha", chatId: "home-bot-1" });
+    f.accept("pod-alpha");
+    expect((await call("pod_deploy_project", input)).state).toBe("active");
+    expect((await call("pod_get_portfolio_status")).projects).toEqual([
+      { id: "alpha", name: "Alpha", state: "active", bot: { id: "bot-2", state: "active" }, workerStatus: {} },
+    ]);
+  } finally {
+    await client.close();
+    gateway.kill();
+    await gateway.exited;
+    rmSync(f.dir, { recursive: true, force: true });
+  }
 });
 
 test("deploys and reapplies an Orca workspace with no terminals or visual layouts", () => {

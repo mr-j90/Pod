@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 
-type Offer = { name: string; purpose: string };
+type Offer = { name: string; purpose: string; chatId?: string };
 type Bot = { id: string; name: string; specialty: string };
 
 export type OrcaFixture = {
@@ -71,6 +71,13 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     break;
   }
   case "bot list": reply({ bots: state.bots, unreachable: [] }); break;
+  case "bot chats": {
+    const bot = state.bots.find(bot => bot.id === flag("--bot"));
+    if (!bot) throw new Error("Expected the persistent Atlas bot ID");
+    reply({ bot: bot.name, chats: [{ id: "another-home", home: true, homeOf: "another-owner" },
+      { id: `home-${bot.id}`, home: true, homeOf: "owner" }, { id: "another-chat", home: false }] });
+    break;
+  }
   case "bot tools": {
     const botId = flag("--bot");
     if (!state.bots.some(bot => bot.id === botId)) throw new Error(`Unexpected bot ${botId}`);
@@ -85,12 +92,13 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
   }
   case "bot create": {
     if (!args.includes("--offer") || flag("--agent") !== "codex") throw new Error("Expected a Codex bot offer");
-    if (process.env.POD_TEST_SHELL) {
+    const chatId = process.env.POD_TEST_ATLAS_GATEWAY ? process.env.ORCA_AGENT_SESSION_ID : undefined;
+    if (process.env.POD_TEST_SHELL && chatId !== "home-bot-1") {
       reject("invalid_argument", "Run this from a bot's chat.");
       break;
     }
     const name = flag("--name"), purpose = flag("--purpose");
-    state.offers.push({ name, purpose });
+    state.offers.push({ name, purpose, chatId });
     if (process.env.POD_TEST_LOST_RECEIPT) process.exitCode = 1;
     else reply({ offered: true, message: `Your owner now sees a card proposing ${name}.` });
     break;

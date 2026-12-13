@@ -3,18 +3,25 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod';
 import { readFileSync, statSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
-import { manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
+import { isAbsolute } from 'node:path';
+import { readAtlasToken } from './atlas';
+import { parseManifest } from './core';
+import { OrcaAdapter } from './orca';
+import { deployProject, planProjectProposal } from './orchestrator';
+import { DeploymentApprovalError, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
 type Config = { principals: Principal[] };
 type ProjectSummary = Pick<Project, 'id' | 'name' | 'state'> & { bot?: Pick<Extract<ProjectBot, { state: 'active' }>, 'id' | 'state'> };
 const dependencyInput = z.strictObject({ dependsOn: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), description: z.string().min(1) });
+const proposalInput = z.strictObject({ manifest: z.record(z.string(), z.unknown()) });
+const deployInput = z.strictObject({ repoPath: z.string().max(4096).refine(path => isAbsolute(path) && !path.includes('\0'), 'Expected an absolute checkout path').optional() });
 
 function loadConfig(path: string): Config {
   const info = statSync(path);
   if (!info.isFile() || (info.mode & 0o077) !== 0 || (typeof process.getuid === 'function' && info.uid !== process.getuid())) throw new Error('Gateway config must be an owner-only file owned by the current user');
   const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
-  if (!value || typeof value !== 'object' || !('principals' in value) || !Array.isArray(value.principals) || value.principals.length === 0) throw new Error('Gateway config requires principals');
+  if (!value || typeof value !== 'object' || !('principals' in value) || !Array.isArray(value.principals)) throw new Error('Gateway config requires a principals array');
   const ids = new Set<string>(), tokens = new Set<string>();
   const principals: Principal[] = value.principals.map((item: unknown) => {
     if (!item || typeof item !== 'object' || !('id' in item) || !('token' in item) || !('role' in item) || !('projects' in item) || typeof item.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.id) || typeof item.token !== 'string' || !/^[A-Za-z0-9_-]{32,}$/.test(item.token) || (item.role !== 'project' && item.role !== 'atlas') || !Array.isArray(item.projects) || !item.projects.every((x: unknown) => typeof x === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x))) throw new Error('Invalid gateway principal');
@@ -68,10 +75,10 @@ function portfolioStatus(store: Store, principal: Principal) {
   })();
 }
 
-export function startGateway(configPath: string, port = 0) {
+export function startGateway(configPath: string, port = 0, orca: Parameters<typeof deployProject>[1] = new OrcaAdapter()) {
   const config = loadConfig(configPath);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
-  const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, async fetch(request) {
+  const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, idleTimeout: 120, async fetch(request) {
     const url = new URL(request.url);
     const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
     const host = `127.0.0.1:${server.port}`;
@@ -82,7 +89,16 @@ export function startGateway(configPath: string, port = 0) {
     const authorization = request.headers.get('authorization') ?? '';
     const supplied = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
     const candidate = Buffer.from(supplied);
-    const principal = config.principals.find(p => { const expected = Buffer.from(p.token); return candidate.length === expected.length && timingSafeEqual(candidate, expected); });
+    const matchesToken = (token: string) => { const expected = Buffer.from(token); return candidate.length === expected.length && timingSafeEqual(candidate, expected); };
+    let principal = config.principals.find(p => matchesToken(p.token));
+    if (!principal && /^[A-Za-z0-9_-]{43}$/.test(supplied)) {
+      const store = new Store();
+      try {
+        const token = store.atlasStatus()?.state === 'active' ? readAtlasToken(store.path) : undefined;
+        if (token && matchesToken(token)) principal = { id: 'atlas', role: 'atlas', discoverProjects: true, projects: [], token };
+      } catch { return reply({ error: 'Unauthorized' }, 401); }
+      finally { store.close(); }
+    }
     if (!principal) return reply({ error: 'Unauthorized' }, 401);
     if (url.pathname === '/mcp') {
       const mcp = new McpServer({ name: 'pod', version: '0.1.0' });
@@ -104,10 +120,42 @@ export function startGateway(configPath: string, port = 0) {
       }
       if (principal.role === 'atlas') {
         mcp.registerTool('pod_get_portfolio_status', { description: 'Brief Atlas on visible projects and their open dependencies', inputSchema: {} }, () => call('/v1/portfolio/status'));
+        mcp.registerTool('pod_propose_project', { description: 'Register a draft Project manifest and request human deployment approval', inputSchema: proposalInput }, data => call('/v1/projects/propose', 'POST', data));
+        mcp.registerTool('pod_deploy_project', { description: 'Provision a project after the CLI approves its current manifest. Repeat after owner acceptance in Atlas’s Home Chat.', inputSchema: deployInput.extend({ id: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/) }) }, ({ id, ...data }) => call(`/v1/projects/${id}/deploy`, 'POST', data));
       }
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       await mcp.connect(transport);
       return transport.handleRequest(request);
+    }
+    if (request.method === 'POST' && url.pathname === '/v1/projects/propose') {
+      if (principal.role !== 'atlas') return reply({ error: 'Forbidden' }, 403);
+      const input = proposalInput.safeParse(await request.json().catch(() => undefined));
+      if (!input.success) return reply({ error: 'Invalid request' }, 400);
+      let project: Project, plan: ReturnType<typeof planProjectProposal>;
+      try { project = parseManifest(input.data.manifest); plan = planProjectProposal(project); }
+      catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid manifest' }, 400); }
+      const store = new Store();
+      try {
+        const approvalId = store.propose(project);
+        return reply({ project: projectSummary(project), plan, approvalId }, 201);
+      } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Proposal rejected' }, 409); }
+      finally { store.close(); }
+    }
+    const deployment = /^\/v1\/projects\/([a-z0-9]+(?:-[a-z0-9]+)*)\/deploy$/.exec(url.pathname);
+    if (request.method === 'POST' && deployment) {
+      if (principal.role !== 'atlas') return reply({ error: 'Forbidden' }, 403);
+      const input = deployInput.safeParse(await request.json().catch(() => undefined));
+      if (!input.success) return reply({ error: 'Invalid request' }, 400);
+      const id = deployment[1]!;
+      const store = new Store();
+      try {
+        if (!store.project(id)) return reply({ error: 'Project not found' }, 404);
+        const atlas = store.atlasStatus();
+        if (atlas?.state !== 'active' || atlas.bot?.state !== 'active') return reply({ error: 'Deploy Atlas before provisioning a project from its chat' }, 409);
+        return reply(await deployProject(store, orca, id, { ...input.data, offerFromBot: atlas.bot.id }));
+      } catch (error) {
+        return reply({ error: error instanceof Error ? error.message : 'Deployment failed' }, error instanceof DeploymentApprovalError ? 403 : 409);
+      } finally { store.close(); }
     }
     if (request.method === 'POST' && url.pathname === '/v1/messages') {
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);

@@ -7,6 +7,7 @@ import { OrcaAdapter } from "./orca";
 import { startGateway } from "./gateway";
 import { tick } from "./scheduler";
 import { deployProject, dispatchIssues, listWorkers, syncWorkers } from "./orchestrator";
+import { deployAtlas, runAtlasMcp } from "./atlas";
 
 const args = process.argv.slice(2);
 const json = args.includes("--json");
@@ -14,6 +15,7 @@ const words = args.filter(arg => arg !== "--json");
 const help = `Usage: pod [--help] [--version] [--json] <command>
 
 Commands:
+  atlas deploy [--dry-run]         Provision the approved Atlas bot in local Orca
   project plan <manifest>          Validate and preview a project manifest
   project register <manifest>      Register a draft project (no deployment)
   project deploy <id> [--dry-run]  Provision an approved project in local Orca
@@ -60,13 +62,21 @@ try {
   else if (words.length === 1 && words[0] === "doctor") { const adapter = new OrcaAdapter(); output({ ...await adapter.health(), adapter: (await adapter.discoverCapabilities()).adapter }); }
   else {
     const command = `${words[0]} ${words[1] ?? ""}`;
-    if (command === "project plan") {
+    if (command === "atlas mcp") {
+      requireCount(3);
+      await runAtlasMcp(arg(2));
+    } else if (command === "project plan") {
       requireCount(3); const project = readManifest(arg(2));
       output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", "request deployment approval"] });
     } else {
       const store = new Store();
       try {
         switch (command) {
+          case "atlas deploy": {
+            const dryRun = words[2] === "--dry-run";
+            requireCount(dryRun ? 3 : 2);
+            output(await deployAtlas(store, new OrcaAdapter(), dryRun)); break;
+          }
           case "project register": { requireCount(3); const project = readManifest(arg(2)); store.register(project); output(store.project(project.id)); break; }
           case "project deploy": {
             const dryRun = words[3] === "--dry-run";
@@ -101,7 +111,7 @@ try {
           case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
           case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
           case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-          case "status ": requireCount(1); output({ projects: store.projects(), dependencies: store.dependencies() }); break;
+          case "status ": requireCount(1); output({ atlas: store.atlasStatus(), projects: store.projects(), dependencies: store.dependencies() }); break;
           case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
           case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
           case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;

@@ -29,8 +29,9 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
       expect(input).toMatchObject({ projectId: 'alpha', repository: 'fixtures/alpha', path: dir });
       return { repoId: 'repo-alpha', runId: 'run-alpha', caller: 'coordinator-alpha' };
     },
-    async ensureBot({ name, runId }, prior) {
+    async ensureBot({ name, runId, offerFromBot }, prior) {
       calls.push('bot');
+      expect(offerFromBot).toBe('atlas-bot');
       if (accepted) {
         expect(prior?.state).toBe('awaiting_owner_acceptance');
         return { name, runId, id: 'bot-alpha', state: 'active' };
@@ -48,6 +49,11 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     return JSON.parse(result.stdout.toString());
   };
   try {
+    const atlasUrl = 'http://127.0.0.1:8787/mcp';
+    store.resolveApproval(store.beginAtlasDeployment(atlasUrl).approvalId, 'approved');
+    store.beginAtlasDeployment(atlasUrl);
+    store.saveAtlasDeployment({ name: 'Atlas', id: 'atlas-bot', state: 'active' }, 'active');
+    const projectApprovals = () => store.approvals().filter(row => (row as { projectId: string | null }).projectId === 'alpha');
     writeFileSync(config, JSON.stringify({ principals: [
       { id: 'alpha', token: alpha, role: 'project', projects: ['alpha'] },
       { id: 'atlas', token: atlas, role: 'atlas', projects: [], discoverProjects: true },
@@ -79,14 +85,14 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     }
     expect((await post(proposal, atlas, { manifest: {} })).status).toBe(400);
     expect(store.projects()).toEqual([]);
-    expect(store.approvals()).toEqual([]);
+    expect(projectApprovals()).toEqual([]);
 
     const proposed = await tool(atlas, 'pod_propose_project', { manifest });
     expect(proposed.error).toBe(false);
     const { approvalId } = proposed.body;
     const hash = manifestHash(store.project('alpha')!.manifest);
     expect(proposed.body).toMatchObject({ project: { id: 'alpha', state: 'draft' }, plan: { projectId: 'alpha', manifestHash: hash, repository: 'fixtures/alpha' }, approvalId: expect.any(String) });
-    expect(store.approvals()).toEqual([expect.objectContaining({ id: approvalId, projectId: 'alpha', action: 'deploy', state: 'pending', manifestHash: hash })]);
+    expect(projectApprovals()).toEqual([expect.objectContaining({ id: approvalId, projectId: 'alpha', action: 'deploy', state: 'pending', manifestHash: hash })]);
     const refused = async (state: string) => {
       const response = await post(deployment, atlas, deployInput);
       expect(response.status).toBe(403);
@@ -100,7 +106,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
       expect((await list(token)).filter((name: string) => name.includes('approval'))).toEqual([]);
       expect((await tool(token, 'pod_resolve_approval', { id: approvalId, decision: 'approved' })).error).toBe(true);
     }
-    expect(store.approvals()[0]).toMatchObject({ state: 'pending' });
+    expect(projectApprovals()[0]).toMatchObject({ state: 'pending' });
     await refused('pending');
     cli('approvals', 'resolve', approvalId, 'rejected');
     await refused('rejected');

@@ -10,7 +10,9 @@ function string(value: unknown, name: string): string {
   return value;
 }
 export function readManifest(path: string): Project {
-  const parsed: unknown = Bun.YAML.parse(readFileSync(path, "utf8"));
+  return parseManifest(Bun.YAML.parse(readFileSync(path, "utf8")));
+}
+export function parseManifest(parsed: unknown): Project {
   const root = object(parsed, "manifest"), metadata = object(root.metadata, "metadata"), spec = object(root.spec, "spec");
   if ((root.apiVersion !== "pod/v1alpha1" && root.apiVersion !== "fleet/v1alpha1") || root.kind !== "Project") throw new Error("Expected apiVersion pod/v1alpha1 (or legacy fleet/v1alpha1) and kind Project");
   const id = string(metadata.id, "metadata.id"), name = string(metadata.name, "metadata.name");

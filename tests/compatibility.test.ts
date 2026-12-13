@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
-import { Store } from "../src/store";
+import { manifestHash, Store } from "../src/store";
 import { readManifest } from "../src/core";
 
 test("database selection preserves legacy data and honors explicit configuration", () => {
@@ -43,6 +43,37 @@ test("new and legacy manifest versions are accepted", () => {
       writeFileSync(path, manifest.replace(/(?:pod|fleet)\/v1alpha1/, version));
       expect(readManifest(path).id).toBeTruthy();
     }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("Atlas storage opens an existing database with project approvals and provisioning intact", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pod-atlas-migration-"));
+  const path = join(dir, "state.sqlite");
+  const hash = manifestHash("{}");
+  const timestamp = "2026-12-13T12:00:00.000Z";
+  try {
+    const legacy = new Database(path);
+    try {
+      legacy.exec(`PRAGMA foreign_keys = ON;
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL);
+        CREATE TABLE approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), action TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, manifest_hash TEXT);
+        CREATE TABLE provisioning_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), manifest_hash TEXT NOT NULL, approval_id TEXT NOT NULL REFERENCES approvals(id), state TEXT NOT NULL, resources TEXT NOT NULL, error TEXT, owner INTEGER NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO projects VALUES ('legacy', 'Legacy', '{}', 'active');`);
+      legacy.query("INSERT INTO approvals VALUES ('approved-legacy', 'legacy', 'deploy', 'approved', ?, ?)").run(timestamp, hash);
+      legacy.query("INSERT INTO provisioning_runs VALUES ('run-legacy', 'legacy', ?, 'approved-legacy', 'active', '{}', NULL, 1, ?)").run(hash, timestamp);
+    } finally { legacy.close(); }
+    const store = new Store(path);
+    try {
+      expect(store.atlasStatus()).toBeNull();
+      const { approvalId } = store.beginAtlasDeployment("http://127.0.0.1:8787/mcp");
+      expect(store.approvals()).toHaveLength(2);
+      expect(store.approvals()).toEqual(expect.arrayContaining([
+        { id: "approved-legacy", projectId: "legacy", action: "deploy", state: "approved", createdAt: timestamp, manifestHash: hash },
+        expect.objectContaining({ id: approvalId, projectId: null, state: "pending" }),
+      ]));
+      expect(store.provisioningRuns("legacy")).toEqual([expect.objectContaining({ id: "run-legacy", state: "active", approvalId: "approved-legacy" })]);
+      expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

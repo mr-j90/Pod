@@ -42,25 +42,40 @@ function requireProject(store: Store, id: string) {
   return project;
 }
 
-async function requireCapabilities(adapter: Adapter, ...operations: Exclude<keyof Adapter, "discoverCapabilities">[]) {
+export async function requireCapabilities(adapter: Pick<Adapter, "discoverCapabilities">, ...operations: Exclude<keyof Adapter, "discoverCapabilities">[]) {
   const { adapter: support } = await adapter.discoverCapabilities();
   for (const operation of operations) if (!support[operation]) throw new OrcaAdapterError("unsupported", `Orca runtime does not support ${operation}`);
 }
 
-export async function deployProject(store: Store, adapter: Adapter, id: string, options: { dryRun?: boolean; repoPath?: string } = {}) {
+function deploymentPlan(project: Project, { name, version }: typeof projectOrchestratorTemplate, repoPath?: string) {
+  const path = resolve(repoPath ?? process.env.POD_ORCA_REPO_PATH ?? process.cwd());
+  return { projectId: project.id, manifestHash: manifestHash(project.manifest), path, template: { name, version }, actions: ["discover Orca capabilities", "register Git checkout", "reconcile project coordinator and Run", "reconcile persistent bot and owner acceptance", "activate project"] };
+}
+
+function requireActiveCodex(spec: ProjectSpec) {
+  if (spec.lifecycle?.desiredState !== "active" || spec.orchestrator?.provider !== "codex") throw new OrcaAdapterError("unsupported", "Deployment requires a Codex orchestrator and desired state active");
+}
+
+export function planProjectProposal(project: Project) {
+  const spec = specFor(project);
+  requireActiveCodex(spec);
+  return { ...deploymentPlan(project, resolveTemplate(spec)), repository: repositoryFor(spec) };
+}
+
+export async function deployProject(store: Store, adapter: Adapter, id: string, options: { dryRun?: boolean; repoPath?: string; offerFromBot?: string } = {}) {
   const project = requireProject(store, id);
   const spec = specFor(project);
-  const { name, version, does, reports } = resolveTemplate(spec);
-  const template = { name, version };
-  const path = resolve(options.repoPath ?? process.env.POD_ORCA_REPO_PATH ?? process.cwd());
-  const plan = { projectId: id, manifestHash: manifestHash(project.manifest), path, template, actions: ["discover Orca capabilities", "register Git checkout", "reconcile project coordinator and Run", "reconcile persistent bot and owner acceptance", "activate project"] };
+  const resolvedTemplate = resolveTemplate(spec);
+  const { does, reports } = resolvedTemplate;
+  const plan = deploymentPlan(project, resolvedTemplate, options.repoPath);
+  const { path, template } = plan;
   if (options.dryRun) return { ...plan, repository: repositoryFor(spec), dryRun: true };
   const { run, unchanged } = store.beginDeployment(project);
   let resources: DeploymentResources = JSON.parse(run.resources);
   const deployment = { projectId: id, template, unchanged, provisioningRunId: run.id };
   if (unchanged) return { ...deployment, state: run.state, resources };
   try {
-    if (spec.lifecycle?.desiredState !== "active" || spec.orchestrator?.provider !== "codex") throw new OrcaAdapterError("unsupported", "Deployment requires a Codex orchestrator and desired state active");
+    requireActiveCodex(spec);
     const repository = repositoryFor(spec);
     await requireCapabilities(adapter, "provisionProject", "ensureBot");
     let runId = resources.runId;
@@ -74,7 +89,7 @@ export async function deployProject(store: Store, adapter: Adapter, id: string, 
       store.saveProvisioning(run, resources);
     }
     resources.bot = await adapter.ensureBot({
-      name: `pod-${id}`, runId, does, reports, model: spec.orchestrator.model,
+      name: `pod-${id}`, runId, does, reports, model: spec.orchestrator?.model, offerFromBot: options.offerFromBot,
       purpose: `Coordinate approved Pod project work in Orca Run ${runId}.`,
     }, resources.bot, bot => {
       resources.bot = bot;
