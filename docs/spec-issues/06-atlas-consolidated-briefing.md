@@ -8,11 +8,11 @@ Closes POC criterion 6. Give Atlas one readable portfolio briefing with project 
 
 ## Scope
 
-Add a portfolio briefing operation under the existing authenticated gateway, available to Atlas. Use the discovery scope and existing project, worker and dependency records. Return one concise entry per visible project with lifecycle state and relevant worker status, plus open dependencies between visible projects. Use a deterministic format suitable for Atlas to present.
+Add a portfolio briefing operation under the existing authenticated gateway, available to Atlas. Use the discovery scope and project, worker and dependency records. Return one concise entry per visible project with lifecycle state, persistent Orca bot identity and state, and relevant worker status. Include open dependencies between visible projects. Use a deterministic format suitable for Atlas to present.
 
 ## Acceptance criteria
 
-- An authorized Atlas request produces one briefing covering two enrolled projects, their lifecycle and worker status, and an open dependency between them. Resolving that dependency removes it from the open list on the next request.
+- An authorized Atlas request produces one briefing covering two enrolled projects, their lifecycle, bot identity and state, worker status, and an open dependency between them. Resolving that dependency removes it from the open list on the next request.
 - Project credentials cannot invoke the Atlas briefing. The briefing excludes out-of-scope projects and dependencies that would reveal them.
 - An automated gateway integration test seeds two visible projects, an out-of-scope project, worker status and open and resolved dependencies. It asserts that one Atlas response contains the expected summaries and blocker and observes the scope rules.
 

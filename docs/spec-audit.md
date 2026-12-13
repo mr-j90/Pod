@@ -137,7 +137,7 @@ Update `SPEC.md` to record the actual Bun stack, current layout and supported CL
 | Order | Criteria | Draft and title | GitHub issue | Dependencies |
 | --- | --- | --- | --- | --- |
 | 1 | 2, 11 | [02-reusable-project-provisioning.md](spec-issues/02-reusable-project-provisioning.md) · `[spec] Provision projects from one versioned template` | [#5](https://github.com/mr-j90/Pod/issues/5) | None. |
-| 2 | 1 | [01-atlas-project-discovery.md](spec-issues/01-atlas-project-discovery.md) · `[spec] Let Atlas discover newly provisioned projects` | [#4](https://github.com/mr-j90/Pod/issues/4) | #5 for the live portfolio check only. |
+| 2 | 1 | [01-atlas-project-discovery.md](spec-issues/01-atlas-project-discovery.md) · `[spec] Let Atlas discover newly provisioned projects` | [#4](https://github.com/mr-j90/Pod/issues/4) | #5 supplies persisted bot identities and the live deployments. |
 | 3 | 3 | [03-normalized-beat-events.md](spec-issues/03-normalized-beat-events.md) · `[spec] Emit the normalized event envelope for GitHub issues` | [#6](https://github.com/mr-j90/Pod/issues/6) | None. |
 | 4 | 5 | [05-project-dependency-exchange.md](spec-issues/05-project-dependency-exchange.md) · `[spec] Let project identities resolve a cross-project dependency` | [#7](https://github.com/mr-j90/Pod/issues/7) | None. |
 | 5 | 6 | [06-atlas-consolidated-briefing.md](spec-issues/06-atlas-consolidated-briefing.md) · `[spec] Produce a consolidated briefing for Atlas` | [#8](https://github.com/mr-j90/Pod/issues/8) | #4 supplies the authorized portfolio. |
@@ -146,4 +146,4 @@ Update `SPEC.md` to record the actual Bun stack, current layout and supported CL
 
 Criteria 2 and 11 share the template resolver, approval and deployment path. A third-project test extends the same workflow, so both acceptance checks belong in #5.
 
-The live provisioning check needs an owner to nominate the second and third GitHub repositories and approve each manifest. The draft uses a coordinator terminal and native Run as the POC orchestrator identity, consistent with the shipped deployment path. If the POC must also require a persistent Orca bot, that changes the acceptance scope and introduces the app's owner-acceptance step documented in `SPEC.md:129`.
+The owner confirmed that the POC requires a persistent Orca bot as each project's orchestrator identity. The live provisioning check needs the second and third GitHub repositories, approval for each manifest, and owner acceptance of the bot creation requests in the Orca app. Each deployed bot must link to its project's Run. Issue #5 covers resuming deployment after acceptance. Atlas discovers and reports each enrolled project's bot identity and state in #4 and #8. `SPEC.md:129`.
