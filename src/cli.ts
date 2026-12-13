@@ -109,7 +109,7 @@ try {
           case "messages fail": requireCount(4); store.finishMessage(arg(2), arg(3), "failed"); output({ failed: arg(2) }); break;
           case "messages expire": requireCount(4); store.finishMessage(arg(2), arg(3), "expired"); output({ expired: arg(2) }); break;
           case "messages ack": requireCount(4); store.ack(arg(2), arg(3)); output({ acknowledged: arg(2) }); break;
-          case "dependencies create": requireCount(5); output(store.dependency(arg(2), arg(3), arg(4))); break;
+          case "dependencies create": { requireCount(5); const { created } = store.dependency(arg(2), arg(3), arg(4)); output({ created }); break; }
           case "approvals request": requireCount(4); output({ id: store.requestApproval(arg(2), arg(3)) }); break;
           case "approvals list": requireCount(2); output(store.approvals()); break;
           case "approvals resolve": { requireCount(4); const decision = arg(3); if (decision !== "approved" && decision !== "rejected") throw new Error("Decision must be approved or rejected"); store.resolveApproval(arg(2), decision); output({ id: arg(2), decision }); break; }

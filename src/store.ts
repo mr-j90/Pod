@@ -161,17 +161,27 @@ export class Store {
     })();
   }
   dependency(project: string, dependsOn: string, description: string) {
-    if (project === dependsOn) throw new Error("A project cannot depend on itself");
-    const id = crypto.randomUUID();
     return this.db.transaction(() => {
-    const a = this.project(project), b = this.project(dependsOn);
-    if (!a || !b) throw new Error("Both dependency projects must be registered");
-    if (a.state === "archived" || b.state === "archived") throw new Error("Archived projects cannot create dependencies");
-    if (!crossProjectAllowed(a.manifest) || !crossProjectAllowed(b.manifest)) throw new Error("Cross-project dependencies are forbidden by project policy");
-      const result = this.db.query("INSERT OR IGNORE INTO dependencies VALUES (?, ?, ?, ?, 'open')").run(id, project, dependsOn, description);
-      if (result.changes) this.audit("dependency.create", `${project}:${dependsOn}`);
-      return { created: result.changes > 0 };
+      this.assertDependencyAllowed(project, dependsOn);
+      const id = crypto.randomUUID();
+      const result = this.db.query(`INSERT INTO dependencies VALUES (?, ?, ?, ?, 'open')
+        ON CONFLICT(project_id, depends_on, description) DO NOTHING`).run(id, project, dependsOn, description);
+      if (result.changes) {
+        this.audit("dependency.create", `${project}:${dependsOn}`);
+        return { id, created: true };
+      }
+      const existing = this.db.query<{ id: string }, [string, string, string]>(
+        "SELECT id FROM dependencies WHERE project_id=? AND depends_on=? AND description=?"
+      ).get(project, dependsOn, description)!;
+      return { id: existing.id, created: false };
     }).immediate();
+  }
+  private assertDependencyAllowed(project: string, dependsOn: string) {
+    if (project === dependsOn) throw new Error("A project cannot depend on itself");
+    const requester = this.project(project), provider = this.project(dependsOn);
+    if (!requester || !provider) throw new Error("Both dependency projects must be registered");
+    if (requester.state === "archived" || provider.state === "archived") throw new Error("Archived projects cannot create dependencies");
+    if (!crossProjectAllowed(requester.manifest) || !crossProjectAllowed(provider.manifest)) throw new Error("Cross-project dependencies are forbidden by project policy");
   }
   dependencies() { return this.db.query("SELECT id, project_id AS projectId, depends_on AS dependsOn, description, state FROM dependencies ORDER BY project_id, depends_on").all(); }
   cursor(project: string, source: string): string | undefined {
@@ -253,12 +263,19 @@ export class Store {
     }).immediate();
   }
   auditLog() { return this.db.query("SELECT id, timestamp, action, detail FROM audit_log ORDER BY id").all(); }
-  resolveDependency(id: string) {
+  resolveDependency(id: string, provider?: string) {
     this.db.transaction(() => {
+      if (provider !== undefined) {
+        const dependency = this.db.query<{ projectId: string }, [string, string]>(
+          "SELECT project_id AS projectId FROM dependencies WHERE id=? AND depends_on=? AND state='open'"
+        ).get(id, provider);
+        if (!dependency) throw new Error("Open dependency not found");
+        this.assertDependencyAllowed(dependency.projectId, provider);
+      }
       const result = this.db.query("UPDATE dependencies SET state='resolved' WHERE id=? AND state='open'").run(id);
       if (!result.changes) throw new Error("Open dependency not found");
       this.audit("dependency.resolve", id);
-    })();
+    }).immediate();
   }
 }
 function crossProjectAllowed(manifest: string): boolean {

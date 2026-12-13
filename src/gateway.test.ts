@@ -66,6 +66,105 @@ test('gateway authenticates and confines project and inbox reads', async () => {
   }
 });
 
+test('projects exchange durable messages and resolve a dependency under scoped identities', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pod-dependency-'));
+  const previous = process.env.POD_DB;
+  const database = join(dir, 'pod.sqlite');
+  process.env.POD_DB = database;
+  const config = join(dir, 'config.json');
+  const alpha = 'a'.repeat(32), beta = 'b'.repeat(32), gamma = 'g'.repeat(32), closed = 'c'.repeat(32), atlas = 't'.repeat(32);
+  let server: ReturnType<typeof startGateway> | undefined;
+  try {
+    writeFileSync(config, JSON.stringify({ principals: [
+      { id: 'alpha', token: alpha, role: 'project', projects: ['alpha'] },
+      { id: 'beta', token: beta, role: 'project', projects: ['beta'] },
+      { id: 'gamma', token: gamma, role: 'project', projects: ['gamma'] },
+      { id: 'closed', token: closed, role: 'project', projects: ['closed'] },
+      { id: 'atlas', token: atlas, role: 'atlas', projects: ['alpha', 'beta'] },
+    ] }), { mode: 0o600 });
+    const register = (id: string, allowCrossProjectAccess: boolean) => {
+      const store = new Store(database);
+      try {
+        const manifest = JSON.stringify({ spec: { policies: { allowCrossProjectAccess } } });
+        store.register({ id, name: id, manifest, state: 'draft' });
+      } finally { store.close(); }
+    };
+    for (const id of ['alpha', 'beta', 'gamma']) register(id, true);
+    register('closed', false);
+
+    server = startGateway(config);
+    const request = (path: string, token: string, options: RequestInit = {}) => {
+      const headers = new Headers(options.headers);
+      headers.set('Authorization', `Bearer ${token}`);
+      return fetch(`http://127.0.0.1:${server!.port}${path}`, { ...options, headers });
+    };
+    const post = (path: string, token: string, body?: unknown) => request(path, token, { method: 'POST', body: body === undefined ? undefined : JSON.stringify(body) });
+    const tool = async (token: string, name: string, args: object) => {
+      const response = await request('/mcp', token, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-03-26' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      });
+      return (await response.json()).result;
+    };
+
+    const dependency = { dependsOn: 'beta', description: 'Publish the schema' };
+    const created = await post('/v1/dependencies', alpha, dependency);
+    expect(created.status).toBe(201);
+    const { id } = await created.json();
+    expect(id).toEqual(expect.any(String));
+    const retried = await tool(alpha, 'pod_create_dependency', dependency);
+    expect(retried.isError).toBe(false);
+    expect(JSON.parse(retried.content[0].text)).toEqual({ id });
+
+    const requestMessage = { subject: `Dependency ${id}`, body: dependency.description };
+    const sent = await post('/v1/messages', alpha, { to: 'beta', ...requestMessage });
+    expect(sent.status).toBe(201);
+    const sentMessage = await sent.json();
+    await server.stop(true);
+    server = startGateway(config);
+
+    const inbox = await request('/v1/agents/beta/inbox', beta);
+    expect(await inbox.json()).toEqual([expect.objectContaining({ id: sentMessage.id, from: 'alpha', to: 'beta', state: 'pending', ...requestMessage })]);
+    expect((await post(`/v1/messages/${sentMessage.id}/ack`, beta)).status).toBe(200);
+    const replyMessage = { subject: requestMessage.subject, body: 'Schema published' };
+    const replied = await post('/v1/messages', beta, { to: 'alpha', ...replyMessage });
+    expect(replied.status).toBe(201);
+    const reply = await replied.json();
+
+    const resolve = `/v1/dependencies/${id}/resolve`;
+    expect((await post(resolve, gamma)).status).toBe(404);
+    expect((await post(resolve, alpha)).status).toBe(404);
+    expect((await post(resolve, atlas)).status).toBe(403);
+    expect((await post('/v1/dependencies', atlas, dependency)).status).toBe(403);
+    expect((await post('/v1/dependencies', gamma, { projectId: 'alpha', ...dependency })).status).toBe(400);
+    expect((await post('/v1/dependencies', alpha, { ...dependency, dependsOn: 'closed' })).status).toBe(403);
+    expect((await post('/v1/dependencies', closed, dependency)).status).toBe(403);
+    register('alpha', false);
+    expect((await post(resolve, beta)).status).toBe(404);
+    register('alpha', true);
+
+    const resolved = await tool(beta, 'pod_resolve_dependency', { id });
+    expect(resolved.isError).toBe(false);
+    expect(JSON.parse(resolved.content[0].text)).toEqual({ resolved: id });
+    const alphaInbox = await request('/v1/agents/alpha/inbox', alpha);
+    expect(await alphaInbox.json()).toEqual([expect.objectContaining({ id: reply.id, from: 'beta', to: 'alpha', state: 'pending', ...replyMessage })]);
+
+    const persisted = new Store(database);
+    try {
+      expect(persisted.dependencies()).toEqual([{ id, projectId: 'alpha', state: 'resolved', ...dependency }]);
+      expect(persisted.messages('alpha')).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: sentMessage.id, state: 'acknowledged' }),
+        expect.objectContaining({ id: reply.id, state: 'pending', ...replyMessage }),
+      ]));
+    } finally { persisted.close(); }
+  } finally {
+    await server?.stop(true);
+    if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('gateway refuses unsafe and ambiguous principal configuration', () => {
   const dir = mkdtempSync(join(tmpdir(), 'pod-config-'));
   const path = join(dir, 'config.json');

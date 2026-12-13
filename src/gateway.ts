@@ -7,6 +7,7 @@ import { Store } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[] };
 type Config = { principals: Principal[] };
+const dependencyInput = z.strictObject({ dependsOn: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), description: z.string().min(1) });
 
 function loadConfig(path: string): Config {
   const info = statSync(path);
@@ -54,6 +55,8 @@ export function startGateway(configPath: string, port = 0) {
           mcp.registerTool(`${prefix}_get_inbox`, { description: 'Read your project inbox', inputSchema: {} }, () => call(`/v1/agents/${principal.id}/inbox`));
           mcp.registerTool(`${prefix}_send_message`, { description: 'Send a message from your project', inputSchema: { to: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), subject: z.string().min(1).max(4096), body: z.string().min(1).max(60000) } }, data => call('/v1/messages', 'POST', data));
           mcp.registerTool(`${prefix}_ack_message`, { description: 'Acknowledge a message received by your project', inputSchema: { id: z.string().uuid() } }, ({ id }) => call(`/v1/messages/${id}/ack`, 'POST'));
+          mcp.registerTool(`${prefix}_create_dependency`, { description: 'Create a dependency from your project', inputSchema: dependencyInput }, data => call('/v1/dependencies', 'POST', data));
+          mcp.registerTool(`${prefix}_resolve_dependency`, { description: 'Resolve a dependency on your project', inputSchema: { id: z.string().uuid() } }, ({ id }) => call(`/v1/dependencies/${id}/resolve`, 'POST'));
         }
       }
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
@@ -77,6 +80,26 @@ export function startGateway(configPath: string, port = 0) {
       const store = new Store();
       try { store.ack(ack[1]!, principal.id); return reply({ acknowledged: ack[1] }); }
       catch { return reply({ error: 'Message not found' }, 404); }
+      finally { store.close(); }
+    }
+    if (request.method === 'POST' && url.pathname === '/v1/dependencies') {
+      if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
+      const input = dependencyInput.safeParse(await request.json().catch(() => undefined));
+      if (!input.success) return reply({ error: 'Invalid request' }, 400);
+      const store = new Store();
+      try {
+        const { id, created } = store.dependency(principal.id, input.data.dependsOn, input.data.description);
+        return reply({ id }, created ? 201 : 200);
+      } catch { return reply({ error: 'Dependency rejected' }, 403); }
+      finally { store.close(); }
+    }
+    const resolve = /^\/v1\/dependencies\/([a-f0-9-]+)\/resolve$/.exec(url.pathname);
+    if (request.method === 'POST' && resolve) {
+      if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
+      const id = resolve[1]!;
+      const store = new Store();
+      try { store.resolveDependency(id, principal.id); return reply({ resolved: id }); }
+      catch { return reply({ error: 'Dependency not found' }, 404); }
       finally { store.close(); }
     }
     if (request.method !== 'GET') return reply({ error: 'Not found' }, 404);
