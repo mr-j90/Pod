@@ -3,7 +3,99 @@ import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startGateway } from './gateway';
+import { deployProject } from './orchestrator';
 import { Store } from './store';
+
+test.skip('Atlas discovers newly provisioned projects through the gateway (red-test-AC-1, red-test-AC-2, red-test-AC-3)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pod-discovery-'));
+  const previous = process.env.POD_DB;
+  const database = join(dir, 'pod.sqlite');
+  process.env.POD_DB = database;
+  const config = join(dir, 'config.json');
+  const alpha = 'a'.repeat(32), atlas = 'b'.repeat(32), narrow = 'c'.repeat(32);
+  const store = new Store(database);
+  const register = (id: string, name: string, reportsTo = 'atlas') => store.register({ id, name, state: 'draft', manifest: JSON.stringify({
+    spec: {
+      reportsTo,
+      lifecycle: { desiredState: 'active' },
+      orchestrator: { template: 'project-orchestrator', version: '0.1.0', provider: 'codex' },
+      integrations: { github: { repositories: [`example/${id}`] } },
+    },
+  }) });
+  let acceptBeta = false;
+  const adapter: Parameters<typeof deployProject>[1] = {
+    async discoverCapabilities() {
+      return {
+        adapter: {
+          health: true, discoverCapabilities: true, listProjects: true, provisionProject: true, ensureBot: true,
+          invokeBot: false, ensureTask: false, dispatchWorker: false, ensureAutomation: false, getExecutionStatus: false, cancelExecution: false,
+        },
+        runtimeCapabilities: [], appVersion: undefined,
+      };
+    },
+    async provisionProject({ projectId }) { return { repoId: `repo-${projectId}`, runId: `run-${projectId}`, caller: `coordinator-${projectId}` }; },
+    async ensureBot({ name, runId }) {
+      if (name === 'pod-beta' && !acceptBeta) return { name, runId, state: 'awaiting_owner_acceptance', receipt: 'beta-offer' };
+      return { name, runId, id: `bot-${name}`, state: 'active' };
+    },
+    async ensureTask() { throw new Error('Unexpected task creation'); },
+    async dispatchWorker() { throw new Error('Unexpected worker dispatch'); },
+    async getExecutionStatus() { throw new Error('Unexpected execution status read'); },
+  };
+  let server: ReturnType<typeof startGateway> | undefined;
+  try {
+    writeFileSync(config, JSON.stringify({ principals: [
+      { id: 'alpha', token: alpha, role: 'project', projects: ['alpha'] },
+      { id: 'atlas', token: atlas, role: 'atlas', projects: ['alpha'], discoverProjects: true },
+      { id: 'narrow-atlas', token: narrow, role: 'atlas', projects: ['alpha'] },
+    ] }), { mode: 0o600 });
+    server = startGateway(config);
+    const base = `http://127.0.0.1:${server.port}`;
+    const list = async (token: string) => {
+      const response = await fetch(`${base}/mcp`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-03-26' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'pod_list_projects', arguments: {} } }),
+      });
+      expect(response.status).toBe(200);
+      const { result } = await response.json();
+      expect(result.isError).toBe(false);
+      return JSON.parse(result.content[0].text);
+    };
+
+    register('alpha', 'Alpha');
+    register('beta', 'Beta');
+    register('draft', 'Draft');
+    register('elsewhere', 'Elsewhere', 'another-atlas');
+    for (const id of ['alpha', 'beta', 'elsewhere']) store.resolveApproval(store.requestApproval(id, 'deploy'), 'approved');
+    await deployProject(store, adapter, 'alpha');
+    await deployProject(store, adapter, 'elsewhere');
+    const first = { id: 'alpha', name: 'Alpha', state: 'active', bot: { id: 'bot-pod-alpha', state: 'active' } };
+    expect(await list(atlas)).toEqual([first]);
+    expect(await deployProject(store, adapter, 'beta')).toMatchObject({ state: 'awaiting_owner_acceptance' });
+    expect(await list(atlas)).toEqual([first]);
+
+    acceptBeta = true;
+    await deployProject(store, adapter, 'beta');
+    const second = { id: 'beta', name: 'Beta', state: 'active', bot: { id: 'bot-pod-beta', state: 'active' } };
+    expect(await list(atlas)).toEqual([first, second]);
+    expect(await list(alpha)).toEqual([{ id: 'alpha', name: 'Alpha', state: 'active' }]);
+    expect(await list(narrow)).toEqual([{ id: 'alpha', name: 'Alpha', state: 'active' }]);
+    expect((await fetch(`${base}/v1/projects/beta`, { headers: { Authorization: `Bearer ${alpha}` } })).status).toBe(403);
+
+    store.setState('alpha', 'paused');
+    const pausedInventory = [{ ...first, state: 'paused' }, second];
+    expect(await list(atlas)).toEqual(pausedInventory);
+    const response = await fetch(`${base}/v1/projects`, { headers: { Authorization: `Bearer ${atlas}` } });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(pausedInventory);
+  } finally {
+    await server?.stop(true);
+    store.close();
+    if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('gateway authenticates and confines project and inbox reads', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pod-gateway-'));
