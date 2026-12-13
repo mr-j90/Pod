@@ -10,6 +10,7 @@ export type OrcaFixture = {
   runs: { id: string; objective: string; coordinator_handle: string }[];
   offers: Offer[];
   bots: Bot[];
+  terminalListsWithoutLayouts?: number;
 };
 
 const args = process.argv.slice(2);
@@ -37,9 +38,16 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     break;
   }
   case "terminal list": {
+    if (!args.includes("--include-visual-layouts")) throw new Error("Expected terminal layout data to be requested");
     const terminals = state.terminals.filter(terminal => terminal.worktree === flag("--worktree"));
+    const listing = { terminals, topologyRevisions: {}, totalCount: terminals.length, truncated: false };
+    if (state.terminalListsWithoutLayouts) {
+      state.terminalListsWithoutLayouts--;
+      reply(listing);
+      break;
+    }
     const visualLayouts = terminals.map(terminal => ({ root: { tabs: [{ tabId: terminal.tabId, title: terminal.title }] } }));
-    reply({ terminals, visualLayouts });
+    reply(terminals.length ? { ...listing, visualLayouts } : listing);
     break;
   }
   case "terminal create": {
@@ -57,7 +65,8 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     }
     const run = { id: `run-${state.runs.length + 1}`, objective: flag("--objective"), coordinator_handle: flag("--from") };
     state.runs.push(run);
-    reply({ run });
+    if (process.env.POD_TEST_LOST_RUN_RECEIPT) process.exitCode = 1;
+    else reply({ run });
     break;
   }
   case "bot list": reply({ bots: state.bots, unreachable: [] }); break;

@@ -52,8 +52,41 @@ function fixture() {
     state.bots.push({ id: `bot-${state.bots.length + 1}`, name, specialty: offer.purpose });
     saveOrca(state);
   }
-  return { dir, db, registerAndApprove, cli, json, deploymentArgs, deploymentEnv, accept, orcaState };
+  return { dir, db, registerAndApprove, cli, json, deploymentArgs, deploymentEnv, accept, orcaState, saveOrca };
 }
+
+test("deploys and reapplies an Orca workspace with no terminals or visual layouts", () => {
+  const f = fixture();
+  try {
+    f.registerAndApprove("alpha");
+    const args = [...f.deploymentArgs("alpha"), "--json"];
+    const shell = f.deploymentEnv("alpha", { POD_TEST_SHELL: "1" });
+    const interrupted = f.cli(args, { ...shell, POD_TEST_LOST_RUN_RECEIPT: "1" });
+    expect(interrupted.stderr).toContain("Orca orchestration run-create failed without a receipt");
+    const provisioned = f.orcaState();
+    expect(provisioned.terminals).toEqual([expect.objectContaining({ handle: "terminal-1", title: "Pod: alpha" })]);
+    expect(provisioned.runs).toEqual([expect.objectContaining({ id: "run-1", coordinator_handle: "terminal-1" })]);
+
+    f.saveOrca({ ...provisioned, terminalListsWithoutLayouts: 10 });
+    expect(f.cli(args, shell).stderr).toContain("Orca returned no terminal layouts");
+    expect(f.orcaState()).toMatchObject({ terminals: provisioned.terminals, runs: provisioned.runs });
+
+    f.saveOrca({ ...provisioned, terminalListsWithoutLayouts: 1 });
+    expect(f.cli(args, shell).stderr).toContain("Run this from a bot's chat.");
+    const deploy = () => f.json(args, f.deploymentEnv("alpha"));
+    const pending = deploy();
+    expect(pending).toMatchObject({ state: "awaiting_owner_acceptance", resources: { caller: "terminal-1", runId: "run-1" } });
+    f.accept(pending.resources.bot.name);
+    const active = deploy();
+    expect(active).toMatchObject({
+      provisioningRunId: pending.provisioningRunId, state: "active",
+      resources: { caller: "terminal-1", runId: "run-1", bot: { id: "bot-1", state: "active", runId: "run-1" } },
+    });
+    expect(deploy()).toEqual({ ...active, unchanged: true });
+    expect(f.orcaState()).toMatchObject({ terminals: provisioned.terminals, runs: provisioned.runs });
+    expect(f.orcaState().offers).toHaveLength(1);
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
 
 test("three approved manifests share a template and retain independent Orca and Beat resources", async () => {
   const f = fixture();
