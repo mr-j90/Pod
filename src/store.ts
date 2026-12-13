@@ -7,6 +7,7 @@ import type { GithubIssue } from "./beat";
 
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
+type Dependency = { id: string; projectId: string; dependsOn: string; description: string; state: "open" | "resolved" };
 export type ProjectBot = { name: string; runId: string } & (
   { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
 );
@@ -210,7 +211,7 @@ export class Store {
     if (requester.state === "archived" || provider.state === "archived") throw new Error("Archived projects cannot create dependencies");
     if (!crossProjectAllowed(requester.manifest) || !crossProjectAllowed(provider.manifest)) throw new Error("Cross-project dependencies are forbidden by project policy");
   }
-  dependencies() { return this.db.query("SELECT id, project_id AS projectId, depends_on AS dependsOn, description, state FROM dependencies ORDER BY project_id, depends_on").all(); }
+  dependencies() { return this.db.query<Dependency, []>("SELECT id, project_id AS projectId, depends_on AS dependsOn, description, state FROM dependencies ORDER BY project_id, depends_on, description").all(); }
   cursor(project: string, source: string): string | undefined {
     const row = this.db.query("SELECT cursor FROM source_cursors WHERE project_id=? AND source=?").get(project, source);
     if (typeof row === "object" && row !== null && "cursor" in row && typeof row.cursor === "string") return row.cursor;
