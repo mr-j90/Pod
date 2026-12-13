@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
-import { validateGitCheckout, type Checkout } from './checkout';
-import { orchestratorModel } from './core';
+import { codexCheckoutRoots, validateGitCheckout, type Checkout } from './checkout';
+import { maxBotNameLength, orchestratorModel } from './core';
 import type { DeploymentResources, PersistentBot, ProjectBot, WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
@@ -54,7 +54,7 @@ export interface OrcaNativeConfig {
 export interface OrcaNativeReceipt { ok: true; result: Record<string, unknown> }
 export interface OrcaProject { id: string; name: string }
 export type ProjectResources = Required<Pick<DeploymentResources, 'repoId' | 'runId' | 'caller'>>;
-export type ProvisionInput = Checkout & { projectId: string; repository: string };
+export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string };
 type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
 type BotResult = Exclude<PersistentBot, { state: 'requesting' }>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
@@ -237,7 +237,7 @@ export class OrcaAdapter {
     if (previous?.state === 'awaiting_owner_acceptance') return previous;
     if (previous?.state === 'requesting') throw new Error(`Orca bot offer outcome is unknown for ${name}. Inspect the Orca chat for its card.`);
 
-    const args = ['bot', 'create', '--offer', '--name', required(name, 'bot name'), '--purpose', required(purpose, 'bot purpose'),
+    const args = ['bot', 'create', '--offer', '--name', required(name, 'bot name', maxBotNameLength), '--purpose', required(purpose, 'bot purpose'),
       '--agent', 'codex', '--does', input.does, '--reports', input.reports];
     const model = orchestratorModel(input.model);
     if (model !== undefined) args.push('--model', model);
@@ -286,7 +286,7 @@ export class OrcaAdapter {
   }
 
   async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void, beforeMutation: () => void): Promise<ProjectResources> {
-    const { projectId, repository, path } = input;
+    const { projectId, repository, path, checkoutKey } = input;
     validateGitCheckout(input, repository);
     const mutate = (...args: string[]) => { beforeMutation(); return this.command(...args); };
     const matches = rows((await this.command('repo', 'list')).repos, 'repos').filter(repo => repo.path === path || (record(repo.gitRemoteIdentity) && repo.gitRemoteIdentity.canonicalKey === `github.com/${repository.toLowerCase()}`));
@@ -295,7 +295,8 @@ export class OrcaAdapter {
     const repoId = field(repo, 'id');
     save({ repoId });
     const worktree = `id:${repoId}::${path}`;
-    const title = `Pod: ${projectId}`;
+    const suffix = checkoutKey ? ` [${checkoutKey}]` : '';
+    const title = `Pod: ${projectId}${suffix}`;
     const listTerminals = async () => {
       const listing = await this.command('terminal', 'list', '--worktree', worktree, '--include-visual-layouts');
       if (listing.truncated === true) throw new Error('Orca coordinator terminal listing was truncated');
@@ -312,7 +313,7 @@ export class OrcaAdapter {
     const terminal = coordinators[0] ?? entity((await mutate('terminal', 'create', '--worktree', worktree, '--title', title)).terminal, 'terminal');
     const caller = field(terminal, 'handle');
     save({ repoId, caller });
-    const objective = `Pod project ${projectId} (${repository.toLowerCase()})`;
+    const objective = `Pod project ${projectId} (${repository.toLowerCase()})${suffix}`;
     const runs = [];
     let cursor: string | undefined;
     do {
@@ -343,12 +344,7 @@ export class OrcaAdapter {
       return rows(JSON.parse(stdout), 'Codex MCP servers');
     };
     try {
-      const { stdout } = await execFileAsync('git', ['-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 5000 });
-      const repositoryRoot = dirname(stdout.trim());
-      const roots = [...new Set([path, repositoryRoot])];
-      for (const root of roots) {
-        if (await lstat(resolve(root, '.codex'), { throwIfNoEntry: false })) throw new Error('Pod workers require a checkout without project-level Codex configuration');
-      }
+      const roots = codexCheckoutRoots(path);
       codexArgs.push('-c', `projects={${roots.map(root => `${JSON.stringify(root)}={trust_level="trusted"}`).join(',')}}`);
       const validatedModel = orchestratorModel(model);
       if (validatedModel !== undefined) codexArgs.push('--model', validatedModel);

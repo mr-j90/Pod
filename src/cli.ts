@@ -7,7 +7,7 @@ import { OrcaAdapter } from "./orca";
 import { startGateway } from "./gateway";
 import { tick } from "./scheduler";
 import { deployProject, dispatchIssues, listWorkers, syncWorkers } from "./orchestrator";
-import { deployAtlas, runAtlasMcp } from "./atlas";
+import { atlasStatus, deployAtlas, runAtlasMcp } from "./atlas";
 import { resolveCheckout } from "./checkout";
 import type { ApprovalSigner } from "./approvals";
 
@@ -113,7 +113,7 @@ export async function runCli(args = process.argv.slice(2), approvalSigner?: Appr
             case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
             case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
             case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-            case "status ": requireCount(1); output({ atlas: store.atlasStatus(), projects: store.projects(), dependencies: store.dependencies() }); break;
+            case "status ": requireCount(1); output({ atlas: await atlasStatus(store), projects: store.projects(), dependencies: store.dependencies() }); break;
             case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
             case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
             case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;

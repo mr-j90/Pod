@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { resolveCheckout, validateGitCheckout } from "./checkout";
-import { issueTitlePrefix, orchestratorModel, pollingIntervalSeconds, workerConcurrency } from "./core";
+import { issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, workerConcurrency } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
 import { manifestHash, type DeploymentResources, type Project, type Store } from "./store";
 
@@ -63,11 +63,12 @@ function deploymentSettings(spec: ProjectSpec) {
   requireActiveCodex(spec);
   issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
   workerConcurrency(spec.execution?.maxConcurrentWorkers);
-  if (spec.beat?.enabled || spec.beat?.pollingInterval !== undefined) pollingIntervalSeconds(spec.beat.pollingInterval);
+  if (spec.beat?.enabled || spec.beat?.pollingInterval !== undefined) nextBeatPollAt(spec.beat.pollingInterval);
   return { repository: repositoryFor(spec), model: orchestratorModel(spec.orchestrator?.model) };
 }
 
 export function planProjectProposal(project: Project, repoPath?: string) {
+  projectId(project.id);
   const spec = specFor(project);
   const { repository } = deploymentSettings(spec);
   const plan = deploymentPlan(project, resolveTemplate(spec), repoPath);
@@ -95,11 +96,13 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   try {
     const { repository, model } = deploymentSettings(spec);
     const { path } = approvedCheckout;
+    const { checkoutKey } = resources;
+    const name = projectBotName(id, checkoutKey);
     await requireCapabilities(adapter, "provisionProject", "ensureBot");
-    if (resources.repoPath !== path) resources = { bot: resources.bot };
+    if (resources.repoPath !== path) resources = { bot: resources.bot, checkoutKey };
     let runId = resources.runId;
     if (!resources.repoId || !resources.caller || !runId) {
-      const provisioned = await adapter.provisionProject({ projectId: id, repository, ...approvedCheckout }, progress => {
+      const provisioned = await adapter.provisionProject({ projectId: id, repository, checkoutKey, ...approvedCheckout }, progress => {
         resources = { ...resources, ...progress };
         store.saveProvisioning(run, resources);
       }, beforeMutation);
@@ -109,7 +112,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
     }
     beforeMutation();
     const bot = await adapter.ensureBot({
-      name: `pod-${id}`, runId, does, reports, model, offerFromBot: options.offerFromBot,
+      name, runId, does, reports, model, offerFromBot: options.offerFromBot,
       purpose: `Coordinate approved Pod project work in Orca Run ${runId}.`,
     }, resources.bot, bot => {
       const progress = { ...resources, bot };

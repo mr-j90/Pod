@@ -1,5 +1,5 @@
 import { pollGithubIssues } from "./beat";
-import { pollingIntervalSeconds } from "./core";
+import { nextBeatPollAt } from "./core";
 import { Store } from "./store";
 
 type Poller = typeof pollGithubIssues;
@@ -14,7 +14,7 @@ export async function tick(store: Store, options: { now?: Date; poll?: Poller; t
     const spec = record(record(manifest).spec), beat = record(spec.beat), github = record(record(spec.integrations).github);
     if (beat.enabled !== true || !Array.isArray(github.repositories)) continue;
     let nextAt: string;
-    try { nextAt = new Date(now.getTime() + pollingIntervalSeconds(beat.pollingInterval) * 1000).toISOString(); }
+    try { nextAt = nextBeatPollAt(beat.pollingInterval, now); }
     catch { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid polling interval" }); continue; }
     for (const repo of github.repositories) {
       if (typeof repo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid repository" }); continue; }

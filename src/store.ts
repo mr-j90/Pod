@@ -14,7 +14,7 @@ export type PersistentBot = { name: string } & (
   { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
 );
 export type ProjectBot = PersistentBot & { runId: string };
-export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; repoPath?: string };
+export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; repoPath?: string; checkoutKey?: string };
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
 type AtlasDeployment = { approvalId: string; state: ProvisioningRun["state"] | "awaiting_approval"; mcpUrl: string; bot: PersistentBot | null; error: string | null };
 type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: number | null };
@@ -148,12 +148,16 @@ export class Store {
       if (!current || current.manifest !== project.manifest) throw new Error("Manifest changed before deployment started");
       if (current.state === "paused" || current.state === "archived") throw new Error(`Cannot deploy ${current.state} project ${project.id}`);
       const latest = this.provisioningRuns(project.id)[0];
+      const approval = this.latestDeployApproval(project.id, hash);
+      const priorApproval = latest && approval && latest.approvalId !== approval.id
+        ? this.db.query<ApprovalRow, [string]>(`${approvalSelect} WHERE id=?`).get(latest.approvalId) : null;
+      const replacement = priorApproval?.checkoutIdentity && approval?.checkoutIdentity &&
+        priorApproval.repoPath === approval.repoPath && priorApproval.checkoutIdentity !== approval.checkoutIdentity;
       const resources: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
-      if (current.state === "active" && latest?.state === "active" && latest.manifestHash === hash && resources.runId && resources.bot?.state === "active" && resources.bot.runId === resources.runId) {
+      if (!replacement && current.state === "active" && latest?.state === "active" && latest.manifestHash === hash && resources.runId && resources.bot?.state === "active" && resources.bot.runId === resources.runId) {
         if (resources.repoPath && requestedPath && realpathSync(requestedPath) !== resources.repoPath) return "Deployment checkout differs from the approved checkout";
         return { run: latest, unchanged: true as const };
       }
-      const approval = this.latestDeployApproval(project.id, hash);
       const refuse = (message: string, state: string) => {
         this.audit("project.deploy.refused", JSON.stringify({ projectId: project.id, manifestHash: hash, approvalId: approval?.id, state }));
         return message;
@@ -176,10 +180,11 @@ export class Store {
         }
         if (this.provisioningRuns(project.id)[0]?.state === "provisioning") throw new Error(`Project ${project.id} is already provisioning`);
       }
-      const resume = latest?.manifestHash === hash;
+      const resume = !replacement && latest?.manifestHash === hash;
+      const checkoutKey = replacement ? manifestHash(JSON.stringify([project.id, approvedCheckout])).slice(0, 16) : resources.checkoutKey;
       const run: ProvisioningRun = {
         id: resume ? latest.id : crypto.randomUUID(), projectId: project.id, manifestHash: hash, approvalId: approval.id,
-        state: "provisioning", resources: resume ? latest.resources : JSON.stringify({ bot: resources.bot }),
+        state: "provisioning", resources: resume ? latest.resources : JSON.stringify({ checkoutKey, bot: replacement ? undefined : resources.bot }),
         error: null, owner: process.pid, updatedAt: new Date().toISOString(),
       };
       if (resume) this.db.query("UPDATE provisioning_runs SET approval_id=?, state=?, error=NULL, owner=?, updated_at=? WHERE id=?")

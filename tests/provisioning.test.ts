@@ -81,6 +81,36 @@ test("CLI deploy approvals show and bind the original checkout across working di
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
+test("a signed replacement at the same checkout path activates with its own Orca Run", () => {
+  const f = fixture();
+  try {
+    f.registerAndApprove("alpha");
+    const args = f.deploymentArgs("alpha");
+    const fromShell = f.deploymentEnv("alpha", { POD_TEST_SHELL: "1" });
+    const deploy = () => f.json(args, f.deploymentEnv("alpha"));
+    expect(f.cli(args, fromShell).stderr).toContain("Run this from a bot's chat.");
+    const first = deploy();
+    f.accept(first.resources.bot.name);
+    expect(deploy()).toMatchObject({ state: "active", resources: { runId: "run-1" } });
+
+    renameSync(join(f.dir, "alpha"), join(f.dir, "old-alpha"));
+    const newCheckout = f.prepareRepo("alpha");
+    const { id } = f.json(["approvals", "request", "alpha", "deploy"], { POD_ORCA_REPO_PATH: newCheckout });
+    f.json(["approvals", "resolve", id, "approved"]);
+    expect(f.cli(args, fromShell).stderr).toContain("Run this from a bot's chat.");
+    const waiting = deploy();
+    expect(waiting).toMatchObject({ state: "awaiting_owner_acceptance", resources: { runId: "run-2", caller: "terminal-2" } });
+    expect(waiting.resources.bot.name).not.toBe(first.resources.bot.name);
+    expect(deploy()).toEqual(waiting);
+    f.accept(waiting.resources.bot.name);
+    const updated = deploy();
+    expect(updated).toMatchObject({ state: "active", resources: { runId: "run-2", bot: { state: "active", runId: "run-2" } } });
+    expect(deploy()).toEqual({ ...updated, unchanged: true });
+    expect(f.orcaState().runs.map(run => run.id)).toEqual(["run-1", "run-2"]);
+    expect(f.orcaState().offers).toHaveLength(2);
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
 test("the fake signer CLI requires an explicit temporary database and the fake Orca executable", () => {
   const f = fixture();
   try {
@@ -96,7 +126,7 @@ test("the fake signer CLI requires an explicit temporary database and the fake O
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test("Atlas deploy waits for approval and owner acceptance, then reuses its bot and MCP tool", () => {
+test("Atlas deploy and status report an unreachable gateway and retain the deployed bot", async () => {
   const f = fixture();
   try {
     const args = ["atlas", "deploy"];
@@ -112,7 +142,9 @@ test("Atlas deploy waits for approval and owner acceptance, then reuses its bot 
     expect(f.orcaState().offers).toEqual([]);
     expect(existsSync(`${f.db}.atlas-token`)).toBe(false);
     f.json(["approvals", "resolve", pending.approvalId, "rejected"]);
-    const mcpUrl = "http://127.0.0.1:8788/mcp";
+    const temporary = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+    const mcpUrl = `http://127.0.0.1:${temporary.port}/mcp`;
+    await temporary.stop(true);
     const renewed = f.json(args, { POD_ATLAS_MCP_URL: mcpUrl });
     expect(renewed.approvalId).not.toBe(pending.approvalId);
     expect(renewed.mcpUrl).toBe(mcpUrl);
@@ -126,18 +158,18 @@ test("Atlas deploy waits for approval and owner acceptance, then reuses its bot 
     expect(f.json(["status"]).atlas).toEqual(waiting);
     expect(f.orcaState().offers).toHaveLength(1);
     f.accept("Atlas");
-    const active = f.json(args);
-    expect(active).toMatchObject({ state: "active", bot: { id: "bot-1", name: "Atlas", state: "active" } });
+    const offlineAtlas = f.json(args);
+    expect(offlineAtlas).toMatchObject({ state: "degraded", error: expect.stringContaining("gateway"), bot: { id: "bot-1", name: "Atlas", state: "active" } });
     const tokenFile = `${f.db}.atlas-token`;
     expect(statSync(tokenFile).mode & 0o777).toBe(0o600);
     const token = readFileSync(tokenFile, "utf8");
-    expect(f.json(args)).toEqual(active);
+    expect(f.json(args)).toEqual(offlineAtlas);
     expect(readFileSync(tokenFile, "utf8")).toBe(token);
     rmSync(tokenFile);
-    expect(f.json(args, offline)).toEqual(active);
+    expect(f.json(args, offline)).toEqual(offlineAtlas);
     expect(readFileSync(tokenFile, "utf8")).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    expect(f.json(["status"])).toMatchObject({ atlas: active, projects: [] });
-    expect(active).not.toHaveProperty("token");
+    expect(f.json(["status"])).toMatchObject({ atlas: offlineAtlas, projects: [] });
+    expect(offlineAtlas).not.toHaveProperty("token");
     expect(f.orcaState()).toMatchObject({ bots: [expect.objectContaining({ id: "bot-1" })], repos: [], runs: [], terminals: [],
       tools: [{ botId: "bot-1", name: "pod", source: expect.stringContaining("atlas mcp") }] });
     expect(f.orcaState().offers).toHaveLength(1);
@@ -161,12 +193,14 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
     const { value } = await reader.read();
     reader.releaseLock();
     const { listening } = JSON.parse(new TextDecoder().decode(value));
+    expect((await fetch(`${listening}/v1/atlas/health`, { proxy: false })).status).toBe(401);
     const args = ["atlas", "deploy"];
     const { approvalId } = f.json(args, { POD_ATLAS_MCP_URL: `${listening}/mcp` });
     f.json(["approvals", "resolve", approvalId, "approved"]);
     f.json(args);
     f.accept("Atlas");
-    f.json(args);
+    expect(f.json(args)).toMatchObject({ state: "active" });
+    expect(f.json(["status"])).toMatchObject({ atlas: { state: "active" } });
 
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [testCli, "atlas", "mcp", f.db], env: { ...proxyEnv, TMPDIR: tmpdir(), POD_DB: f.db, ORCA_CLI_COMMAND: join(fixtures, "orca.ts") } }));
     const call = async (name: string, args: Record<string, unknown> = {}) => {

@@ -106,6 +106,7 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       finally { store.close(); }
     }
     if (!principal) return reply({ error: 'Unauthorized' }, 401);
+    if (request.method === 'GET' && url.pathname === '/v1/atlas/health') return principal.role === 'atlas' ? reply({ ok: true }) : reply({ error: 'Forbidden' }, 403);
     if (url.pathname === '/mcp') {
       const mcp = new McpServer({ name: 'pod', version: '0.1.0' });
       // Tool calls return through the same authenticated HTTP handler as direct clients.

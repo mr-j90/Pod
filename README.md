@@ -71,7 +71,7 @@ pod atlas deploy
 pod approvals resolve <approval-id> approved
 ```
 
-Replace `<approval-id>` with the `approvalId` from `pod atlas deploy` and confirm the macOS prompt. Ask an existing local Orca bot to run `pod atlas deploy` in its chat. Accept the Atlas card there with its proposed name and purpose. Run `pod atlas deploy` again to record Atlas's identity and configure its Pod tool. `pod status` shows Atlas's state and bot identity. Repeating deployment reuses the existing bot and tool. An owner-only file beside the database holds Atlas's gateway token. Atlas discovers deployed Pod projects automatically.
+Replace `<approval-id>` with the `approvalId` from `pod atlas deploy` and confirm the macOS prompt. Ask an existing local Orca bot to run `pod atlas deploy` in its chat. Accept the Atlas card there with its proposed name and purpose. Run `pod atlas deploy` again to record Atlas's identity and configure its Pod tool. `pod status` shows Atlas's state and bot identity. Both commands report Atlas as degraded if the gateway fails its authenticated health check. Repeating deployment reuses the existing bot and tool. An owner-only file beside the database holds Atlas's gateway token. Atlas discovers deployed Pod projects automatically.
 
 ### Add a project with Atlas
 
@@ -107,7 +107,7 @@ pod project deploy my-project --dry-run
 pod approvals request my-project deploy
 ```
 
-Replace `APPROVAL_ID` with the `id` returned by the approval request. Review the returned `repoPath`. Pod deploys from that checkout even when the deploy command runs from another directory. Request a fresh approval if you move or replace the checkout.
+Replace `APPROVAL_ID` with the `id` returned by the approval request. Review the returned `repoPath`. Pod deploys from that checkout even when the deploy command runs from another directory. Request a fresh approval if you move or replace the checkout. A replacement at the same path gets its own Orca Run and bot card.
 
 ```sh
 pod approvals resolve APPROVAL_ID approved

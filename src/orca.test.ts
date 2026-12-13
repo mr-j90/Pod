@@ -4,6 +4,23 @@ import { OrcaAdapter, OrcaAdapterError } from './orca';
 const status = JSON.stringify({ ok: true, result: { app: { running: true }, runtime: { state: 'ready', reachable: true, appVersion: '1.4.308', capabilities: ['bots.create.v1'] } } });
 
 describe('Orca adapter', () => {
+  test.each([false, true])('checks the bot roster immediately after a receiptless exit when bot exists=%s', async exists => {
+    const calls: string[] = [];
+    const input = { name: 'Atlas', purpose: 'Portfolio', does: 'Coordinate', reports: 'Report' };
+    const saves: unknown[] = [];
+    const adapter = new OrcaAdapter(async () => status, undefined, undefined, async args => {
+      const command = args.slice(0, 2).join(' ');
+      calls.push(command);
+      if (command === 'bot create') throw Object.assign(new Error('offer exited'), { code: 1, stdout: '' });
+      const bots = exists && calls.length === 3 ? [{ id: 'atlas-id', name: input.name, specialty: input.purpose }] : [];
+      return JSON.stringify({ ok: true, result: { bots } });
+    });
+    const result = adapter.ensurePersistentBot(input, undefined, bot => saves.push(bot));
+    if (exists) await expect(result).resolves.toEqual({ id: 'atlas-id', name: 'Atlas', state: 'active' });
+    else await expect(result).rejects.toThrow('failed without a receipt');
+    expect(calls).toEqual(['bot list', 'bot create', 'bot list']);
+    expect(saves).toEqual(exists ? [{ name: 'Atlas', state: 'requesting' }] : [{ name: 'Atlas', state: 'requesting' }, undefined]);
+  });
   test('a bot offer whose command could not start can be retried without a receipt', async () => {
     const calls: string[] = [];
     const adapter = new OrcaAdapter(async () => status, undefined, undefined, async args => {

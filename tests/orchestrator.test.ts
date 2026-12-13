@@ -1,5 +1,5 @@
 import { expect, setSystemTime, spyOn, test } from "bun:test";
-import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseManifest } from "../src/core";
@@ -170,20 +170,26 @@ test.each([
   ["empty issue title prefix", "github", "issueTitlePrefix", " ", /issueTitlePrefix/],
   ["Beat interval", "beat", "pollingInterval", "soon", /polling interval/i],
   ["zero Beat interval", "beat", "pollingInterval", "0m", /polling interval/i],
+  ["Beat interval beyond the scheduler date range", "beat", "pollingInterval", "8640000000000s", /polling interval/i],
+  ["project ID too long for the bot name", "metadata", "id", "p".repeat(509), /metadata\.id/],
   ["concurrency bound", "execution", "maxConcurrentWorkers", Number.MAX_SAFE_INTEGER + 1, /concurrency|ConcurrentWorkers/],
   ["zero concurrency", "execution", "maxConcurrentWorkers", 0, /concurrency|ConcurrentWorkers/],
   ["checkout file", "checkout", "file", null, /checkout directory/i],
   ["non-Git checkout directory", "checkout", "directory", null, /git checkout/i],
+  ["project-level Codex configuration", "checkout", "codex", null, /project-level Codex configuration/],
 ] as const)("a proposal rejects invalid %s", (_, section, key, value, diagnostic) => {
   const dir = mkdtempSync(join(tmpdir(), "pod-validation-"));
   try {
-    const manifest = Bun.YAML.parse(readFileSync(join(import.meta.dir, "fixtures/provisioning/alpha.yaml"), "utf8")) as { spec: Record<string, Record<string, unknown>> };
+    const manifest = Bun.YAML.parse(readFileSync(join(import.meta.dir, "fixtures/provisioning/alpha.yaml"), "utf8")) as { metadata: Record<string, unknown>; spec: Record<string, Record<string, unknown>> };
     let checkout = prepareCheckout(join(dir, "repo"), "fixtures/alpha");
     if (section === "checkout") {
-      checkout = key === "directory" ? dir : join(dir, "file");
-      if (key === "file") writeFileSync(checkout, "fixture");
+      if (key === "codex") mkdirSync(join(checkout, ".codex"));
+      else {
+        checkout = key === "directory" ? dir : join(dir, "file");
+        if (key === "file") writeFileSync(checkout, "fixture");
+      }
     } else {
-      const target = section === "github" ? manifest.spec.integrations!.github as Record<string, unknown> : manifest.spec[section]!;
+      const target = section === "metadata" ? manifest.metadata : section === "github" ? manifest.spec.integrations!.github as Record<string, unknown> : manifest.spec[section]!;
       target[key] = value;
     }
     expect(() => planProjectProposal(parseManifest(manifest), checkout)).toThrow(diagnostic);

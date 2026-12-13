@@ -45,12 +45,31 @@ function loopbackMcpUrl(mcpUrl: string) {
   return mcpUrl;
 }
 
+export async function atlasStatus(store: Store) {
+  const recorded = store.atlasStatus();
+  if (recorded?.state !== 'active') return recorded;
+  const degraded = (error: string) => ({ ...recorded, state: 'degraded' as const, error });
+  try {
+    const active = store.activeAtlas();
+    if (!active) return degraded('Atlas deployment could not be verified');
+    const token = readAtlasToken(store.path);
+    if (!token) return degraded('Atlas gateway token is missing');
+    const url = new URL('/v1/atlas/health', loopbackMcpUrl(active.mcpUrl));
+    const response = await fetch(url, { proxy: false, redirect: 'error', signal: AbortSignal.timeout(1000), headers: { Authorization: `Bearer ${token}` } });
+    if (!response.ok) return degraded(`Atlas gateway health check failed (HTTP ${response.status})`);
+    return (await response.json())?.ok === true ? active : degraded('Atlas gateway returned an invalid health response');
+  } catch { return degraded('Atlas gateway is unreachable or its configuration could not be verified'); }
+}
+
 export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discoverCapabilities' | 'ensurePersistentBot' | 'ensureBotTool'>, dryRun: boolean) {
   const mcpUrl = loopbackMcpUrl(process.env.POD_ATLAS_MCP_URL ?? store.atlasStatus()?.mcpUrl ?? 'http://127.0.0.1:8787/mcp');
   if (dryRun) return { name: atlas.name, mcpUrl, actions: ['request deployment approval', 'reconcile persistent bot and owner acceptance', 'configure Pod MCP tool'], dryRun: true };
   if (store.path === ':memory:') throw new Error('Atlas requires a persistent Pod database');
   const deployment = store.beginAtlasDeployment(mcpUrl);
-  if (deployment.state === 'active') ensureAtlasToken(store.path);
+  if (deployment.state === 'active') {
+    ensureAtlasToken(store.path);
+    return atlasStatus(store);
+  }
   if (deployment.state !== 'provisioning') return deployment;
   let bot = deployment.bot ?? undefined;
   try {
@@ -62,7 +81,8 @@ export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discove
       ensureAtlasToken(store.path);
       await orca.ensureBotTool(accepted.id, 'pod', [process.execPath, resolve(import.meta.dir, 'cli.ts'), 'atlas', 'mcp', resolve(store.path)], () => store.saveAtlasDeployment(accepted));
     }
-    return store.saveAtlasDeployment(bot, bot.state);
+    const saved = store.saveAtlasDeployment(bot, bot.state);
+    return saved.state === 'active' ? atlasStatus(store) : saved;
   } catch (error) {
     store.saveAtlasDeployment(bot, 'degraded', error instanceof Error ? error.message : String(error));
     throw error;
