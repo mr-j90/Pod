@@ -22,6 +22,69 @@ The example has a placeholder repository and credential reference. Registration 
 
 Commands return JSON, and `--json` is accepted. Errors go to standard error and return a nonzero exit code. Use `--help` for the command list. The package also declares `pod` as an executable when installed with Bun.
 
+## Managing your projects
+
+After installing dependencies, run `bun link` from the Pod repository root. Bun links `pod` into its global bin directory, which must be on your `PATH`. If you skip linking, run `bun run src/cli.ts` in place of `pod` from the Pod checkout.
+
+Start the Orca app and check its local runtime.
+
+```sh
+pod doctor
+```
+
+### Add a project
+
+Copy `projects/pod.yaml` to a new manifest such as `projects/my-project.yaml`. Edit these fields.
+
+- `metadata.id` is the project identifier, such as `my-project`. Use that ID in the commands below.
+- `metadata.name` is the project display name.
+- `spec.integrations.github.repositories` contains exactly one `owner/repo` entry.
+- `spec.integrations.github.issueTitlePrefix` is the prefix that marks issues for dispatch.
+- `spec.execution.maxConcurrentWorkers` is a positive integer that caps concurrent workers for the project.
+
+Validate and register the manifest from the Pod checkout.
+
+```sh
+pod project plan projects/my-project.yaml
+pod project register projects/my-project.yaml
+```
+
+Run deployment commands from the root of the project's local checkout, or set `POD_ORCA_REPO_PATH` to that checkout. Set the variable if you use the unlinked CLI from the Pod checkout.
+
+```sh
+pod project deploy my-project --dry-run
+pod approvals request my-project deploy
+```
+
+Replace `APPROVAL_ID` with the `id` returned by the approval request.
+
+```sh
+pod approvals resolve APPROVAL_ID approved
+pod project deploy my-project
+```
+
+Accept the bot creation card in the Orca app, then run `pod project deploy my-project` again to activate the project. For checkout requirements and where the card appears, see [Deploy a project to Orca](#deploy-a-project-to-orca).
+
+### Run the day-to-day workflow
+
+Install the Codex CLI and authenticate the GitHub CLI with access to the project's repository. Open a GitHub issue whose title starts with the configured prefix, then run the following commands.
+
+```sh
+GITHUB_TOKEN="$(gh auth token)" pod beat tick
+pod project dispatch my-project
+pod workers sync
+pod workers list my-project
+```
+
+`beat tick` polls due sources for active projects. Run `pod workers sync` again after workers finish to collect their results. A human reviews and publishes the worker changes. Use `pod status` for all projects or `pod project status my-project` for one project.
+
+### Current limits
+
+- Polling, dispatch, and worker sync run when invoked. A scheduler such as cron can invoke them.
+- A deployed project supports one GitHub repository and Codex workers only.
+- Dispatch skips issues whose titles lack the configured prefix.
+- The gateway, a running Atlas agent, and cross-project messaging are optional. The manifest still requires `spec.reportsTo: atlas`.
+
 ## Deploy a project to Orca
 
 Start the local Orca runtime and use `pod doctor` to check available operations. Deployment supports `project-orchestrator@0.1.0` with Codex, one GitHub repository, and desired state `active`. Set `POD_ORCA_REPO_PATH` to an existing local checkout of that repository, or run the commands from the checkout root. The checkout's configured `origin` must use a canonical `github.com` URL.
