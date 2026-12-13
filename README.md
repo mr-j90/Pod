@@ -72,7 +72,7 @@ The generated token is in the private config file. Send it as `Authorization: Be
 
 A project principal can create a dependency with `POST /v1/dependencies` and JSON `{"dependsOn":"provider-project-id","description":"..."}`. The gateway derives the requester from the token and returns `{"id":"..."}`. Repeating the same request returns the existing ID. Include that ID in a message to the provider project. The provider can resolve the dependency with `POST /v1/dependencies/<id>/resolve` using its own token. Both manifests must allow cross-project access for these actions.
 
-To enable Atlas discovery, set `"discoverProjects": true` on the `atlas` principal whose `id` matches the manifest's `spec.reportsTo`. Use `"projects": []` for discovery alone. `GET /v1/projects` and `pod_list_projects` refresh the inventory on each request. They include projects whose registered manifest completed provisioning with a persistent bot, including paused projects, and report the bot's `id` and `state`. Project detail and status routes use the explicit `projects` list.
+To enable Atlas discovery, set `"discoverProjects": true` on the `atlas` principal whose `id` matches the manifest's `spec.reportsTo`. Use `"projects": []` for discovery alone. `GET /v1/projects` and `pod_list_projects` refresh the inventory on each request. They include projects whose registered manifest completed provisioning with a persistent bot, including paused projects, and report the bot's `id` and `state`. Project detail and status reads, including `pod_get_project`, use the same scope and summaries.
 
 ## MCP
 

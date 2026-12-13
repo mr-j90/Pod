@@ -127,8 +127,13 @@ export function startGateway(configPath: string, port = 0) {
       if (url.pathname === '/v1/projects') return reply(projectInventory(store, principal));
       const project = /^\/v1\/projects\/([a-z0-9-]+)(?:\/status)?$/.exec(url.pathname);
       if (project) {
-        if (!principal.projects.includes(project[1]!)) return reply({ error: 'Forbidden' }, 403);
-        const item = store.project(project[1]!);
+        const id = project[1]!;
+        if (principal.discoverProjects) {
+          const summary = projectInventory(store, principal).find(item => item.id === id);
+          return summary ? reply(summary) : reply({ error: 'Forbidden' }, 403);
+        }
+        if (!principal.projects.includes(id)) return reply({ error: 'Forbidden' }, 403);
+        const item = store.project(id);
         return item ? reply(projectSummary(item)) : reply({ error: 'Not found' }, 404);
       }
       const inbox = /^\/v1\/agents\/([a-z0-9-]+)\/inbox$/.exec(url.pathname);

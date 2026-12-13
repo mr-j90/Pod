@@ -46,19 +46,23 @@ test('Atlas discovers newly provisioned projects through the gateway', async () 
   try {
     writeFileSync(config, JSON.stringify({ principals: [
       { id: 'alpha', token: alpha, role: 'project', projects: ['alpha'] },
-      { id: 'atlas', token: atlas, role: 'atlas', projects: ['alpha'], discoverProjects: true },
+      { id: 'atlas', token: atlas, role: 'atlas', projects: [], discoverProjects: true },
       { id: 'narrow-atlas', token: narrow, role: 'atlas', projects: ['alpha'] },
     ] }), { mode: 0o600 });
     server = startGateway(config);
     const base = `http://127.0.0.1:${server.port}`;
-    const list = async (token: string) => {
+    const get = (path: string, token = atlas) => fetch(`${base}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+    const callTool = async (token: string, name: string, args: object = {}) => {
       const response = await fetch(`${base}/mcp`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-03-26' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'pod_list_projects', arguments: {} } }),
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
       });
       expect(response.status).toBe(200);
-      const { result } = await response.json();
+      return (await response.json()).result;
+    };
+    const list = async (token: string) => {
+      const result = await callTool(token, 'pod_list_projects');
       expect(result.isError).toBe(false);
       return JSON.parse(result.content[0].text);
     };
@@ -74,19 +78,34 @@ test('Atlas discovers newly provisioned projects through the gateway', async () 
     expect(await list(atlas)).toEqual([first]);
     expect(await deployProject(store, adapter, 'beta')).toMatchObject({ state: 'awaiting_owner_acceptance' });
     expect(await list(atlas)).toEqual([first]);
+    expect((await get('/v1/projects/beta')).status).toBe(403);
 
     acceptBeta = true;
     await deployProject(store, adapter, 'beta');
     const second = { id: 'beta', name: 'Beta', state: 'active', bot: { id: 'bot-pod-beta', state: 'active' } };
     expect(await list(atlas)).toEqual([first, second]);
+    for (const path of ['/v1/projects/beta', '/v1/projects/beta/status']) {
+      const response = await get(path);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(second);
+    }
+    const detail = await callTool(atlas, 'pod_get_project', { id: 'beta' });
+    expect(detail.isError).toBe(false);
+    expect(JSON.parse(detail.content[0].text)).toEqual(second);
+    for (const id of ['draft', 'elsewhere']) {
+      expect((await get(`/v1/projects/${id}`)).status).toBe(403);
+      expect((await get(`/v1/projects/${id}/status`)).status).toBe(403);
+      expect((await callTool(atlas, 'pod_get_project', { id })).isError).toBe(true);
+    }
     expect(await list(alpha)).toEqual([{ id: 'alpha', name: 'Alpha', state: 'active' }]);
     expect(await list(narrow)).toEqual([{ id: 'alpha', name: 'Alpha', state: 'active' }]);
-    expect((await fetch(`${base}/v1/projects/beta`, { headers: { Authorization: `Bearer ${alpha}` } })).status).toBe(403);
+    expect((await get('/v1/projects/beta', alpha)).status).toBe(403);
+    expect((await get('/v1/projects/beta', narrow)).status).toBe(403);
 
     store.setState('alpha', 'paused');
     const pausedInventory = [{ ...first, state: 'paused' }, second];
     expect(await list(atlas)).toEqual(pausedInventory);
-    const response = await fetch(`${base}/v1/projects`, { headers: { Authorization: `Bearer ${atlas}` } });
+    const response = await get('/v1/projects');
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual(pausedInventory);
   } finally {
