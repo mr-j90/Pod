@@ -122,7 +122,7 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
     if ((latest.get(event.sourceId)?.occurredAt ?? "") < event.occurredAt) latest.set(event.sourceId, event);
   }
   for (const event of latest.values()) {
-    const issue = JSON.parse(event.payload);
+    const issue = event.payload;
     if (issue.state !== "open" || !Number.isSafeInteger(issue.number) || issue.number < 1 || typeof issue.title !== "string" || (prefix && !issue.title.startsWith(prefix))) continue;
     const reservation = store.reserveWorker(project, event, resources.runId, limit);
     if (!reservation) continue;

@@ -1,6 +1,54 @@
 import { expect, test } from "bun:test";
+import { pollGithubIssues } from "../src/beat";
 import { Store } from "../src/store";
 import { tick } from "../src/scheduler";
+
+test("Beat persists the GitHub issue envelope and deduplicates repeated updates", async () => {
+  const store = new Store(":memory:");
+  const projectId = "one", source = "github:org/repo";
+  store.register({ id: projectId, name: "One", state: "active", manifest: JSON.stringify({ spec: { beat: { enabled: true, pollingInterval: "5m" }, integrations: { github: { repositories: ["org/repo"] } } } }) });
+  const issue = {
+    id: 42, number: 7, title: "Example", body: "Issue details", state: "open",
+    html_url: "https://github.com/org/repo/issues/7", updated_at: "2026-01-01T00:00:00Z",
+  };
+  const requests: URL[] = [];
+  const poll: typeof pollGithubIssues = options => pollGithubIssues({ ...options, fetch: async url => {
+    requests.push(url);
+    return Response.json([issue]);
+  } });
+
+  try {
+    expect(await tick(store, { now: new Date("2026-01-01T00:05:00Z"), poll })).toEqual([{ projectId, source, status: "polled" }]);
+    const occurredAt = "2026-01-01T00:00:00.000Z";
+    const payload = { sourceId: "42", number: 7, title: "Example", body: "Issue details", state: "open", url: issue.html_url, updatedAt: occurredAt };
+    const events = store.events(projectId);
+    expect(events).toEqual([{
+      id: expect.any(String), version: 1, type: "github.issue", source, projectId, sourceId: "42",
+      occurredAt, receivedAt: expect.any(String), correlationId: JSON.stringify([projectId, source, "42"]),
+      deduplicationKey: JSON.stringify([projectId, source, "42", occurredAt]), priority: "normal", payload,
+    }]);
+    const [first] = events;
+    expect(new Date(first.receivedAt).toISOString()).toBe(first.receivedAt);
+    expect(requests[0]?.pathname).toBe("/repos/org/repo/issues");
+
+    expect(await tick(store, { now: new Date("2026-01-01T00:10:00Z"), poll })).toEqual([{ projectId, source, status: "polled" }]);
+    expect(requests[1]?.searchParams.get("since")).toBe("2025-12-31T23:59:59.000Z");
+    expect(store.events(projectId)).toEqual([first]);
+
+    issue.state = "closed";
+    issue.updated_at = "2026-01-01T00:11:00Z";
+    const updatedAt = "2026-01-01T00:11:00.000Z";
+    expect(await tick(store, { now: new Date("2026-01-01T00:15:00Z"), poll })).toEqual([{ projectId, source, status: "polled" }]);
+    const updatedEvents = store.events(projectId);
+    expect(updatedEvents).toContainEqual(first);
+    expect(updatedEvents.filter(event => event.id !== first.id)).toEqual([{
+      ...first, id: expect.any(String), occurredAt: updatedAt, receivedAt: expect.any(String),
+      deduplicationKey: JSON.stringify([projectId, source, "42", updatedAt]),
+      payload: { ...payload, state: "closed", updatedAt },
+    }]);
+    expect(store.cursor(projectId, source)).toBe(updatedAt);
+  } finally { store.close(); }
+});
 
 test("tick isolates failures, skips paused projects and catches up only when due", async () => {
   const store = new Store(":memory:");

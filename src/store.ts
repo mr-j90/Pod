@@ -3,6 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
+import type { GithubIssue } from "./beat";
 
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
@@ -11,10 +12,23 @@ export type ProjectBot = { name: string; runId: string } & (
 );
 export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot };
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
-export type StoredEvent = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string };
+type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
+type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
+export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
 export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null };
 
 export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
+
+function githubIssueV1Metadata(projectId: string, source: string, sourceId: string, occurredAt: string): GithubIssueEventMetadata {
+  const issueIdentity = [projectId, source, sourceId];
+  return {
+    version: 1,
+    type: "github.issue",
+    correlationId: JSON.stringify(issueIdentity),
+    deduplicationKey: JSON.stringify([...issueIdentity, occurredAt]),
+    priority: "normal",
+  };
+}
 
 const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS manifestHash, approval_id AS approvalId,
   state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
@@ -48,6 +62,7 @@ export class Store {
       const columns = (table: string) => this.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name);
       if (!columns("messages").includes("attempts")) this.db.exec("ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
       if (!columns("approvals").includes("manifest_hash")) this.db.exec("ALTER TABLE approvals ADD COLUMN manifest_hash TEXT");
+      if (!columns("events").includes("envelope_metadata")) this.db.exec("ALTER TABLE events ADD COLUMN envelope_metadata TEXT");
     }).immediate();
   }
   close() { this.db.close(); }
@@ -206,15 +221,27 @@ export class Store {
       const record = this.project(project);
       if (!record) throw new Error(`Unknown project: ${project}`);
       if (record.state === "paused" || record.state === "archived") throw new Error("Paused or archived projects cannot ingest events");
-      for (const issue of issues) this.db.query("INSERT OR IGNORE INTO events VALUES (?, ?, ?, ?, ?, ?, ?)").run(crypto.randomUUID(), project, source, issue.sourceId, issue.updatedAt, new Date().toISOString(), JSON.stringify(issue));
+      const insert = this.db.query(`INSERT OR IGNORE INTO events
+        (id, project_id, source, source_id, occurred_at, received_at, payload, envelope_metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const issue of issues) {
+        const metadata = githubIssueV1Metadata(project, source, issue.sourceId, issue.updatedAt);
+        insert.run(crypto.randomUUID(), project, source, issue.sourceId, issue.updatedAt, new Date().toISOString(), JSON.stringify(issue), JSON.stringify(metadata));
+      }
       if (cursor) this.db.query("INSERT INTO source_cursors VALUES (?, ?, ?) ON CONFLICT(project_id, source) DO UPDATE SET cursor=MAX(source_cursors.cursor, excluded.cursor)").run(project, source, cursor);
       this.audit("events.ingest", `${project}:${source}:${issues.length}`);
     })();
   }
-  events(project?: string) {
-    const sql = "SELECT id, project_id AS projectId, source, source_id AS sourceId, occurred_at AS occurredAt, received_at AS receivedAt, payload FROM events";
+  events(project?: string): StoredEvent[] {
+    const sql = `SELECT id, project_id AS projectId, source, source_id AS sourceId, occurred_at AS occurredAt,
+      received_at AS receivedAt, payload, envelope_metadata AS envelopeMetadata FROM events`;
     const order = "ORDER BY received_at, rowid";
-    return project ? this.db.query<StoredEvent, [string]>(`${sql} WHERE project_id=? ${order}`).all(project) : this.db.query<StoredEvent, []>(`${sql} ${order}`).all();
+    const rows = project ? this.db.query<EventRow, [string]>(`${sql} WHERE project_id=? ${order}`).all(project) : this.db.query<EventRow, []>(`${sql} ${order}`).all();
+    return rows.map(({ payload, envelopeMetadata, ...event }) => {
+      const metadata: GithubIssueEventMetadata = envelopeMetadata === null
+        ? githubIssueV1Metadata(event.projectId, event.source, event.sourceId, event.occurredAt)
+        : JSON.parse(envelopeMetadata);
+      return { ...event, ...metadata, payload: JSON.parse(payload) };
+    });
   }
   workers(project?: string): WorkerRun[] {
     return project ? this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE t.project_id=? ORDER BY w.rowid`).all(project) : this.db.query<WorkerRun, []>(`${workerSelect} ORDER BY w.rowid`).all();
