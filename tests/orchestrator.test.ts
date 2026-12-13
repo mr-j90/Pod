@@ -8,7 +8,7 @@ function fixture() {
   const project = (id: string) => ({ id, name: id, state: "draft" as const, manifest: JSON.stringify({
     spec: {
       lifecycle: { desiredState: "active" },
-      orchestrator: { provider: "codex" },
+      orchestrator: { template: "project-orchestrator", version: "0.1.0", provider: "codex" },
       integrations: { github: { repositories: ["example/repo"], issueTitlePrefix: "[pod]" } },
       execution: { maxConcurrentWorkers: 1 },
     },
@@ -18,16 +18,17 @@ function fixture() {
   const calls: string[] = [];
   const tasks: { title: string; spec: string }[] = [];
   let finished = false;
-  const adapter: Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensureTask" | "dispatchWorker" | "getExecutionStatus"> = {
+  const adapter: Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensureBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus"> = {
     async discoverCapabilities() {
       calls.push("discover");
-      return { adapter: { health: true, discoverCapabilities: true, listProjects: true, provisionProject: true, ensureBot: false, invokeBot: false, ensureTask: true, dispatchWorker: true, ensureAutomation: false, getExecutionStatus: true, cancelExecution: false }, runtimeCapabilities: [], appVersion: undefined };
+      return { adapter: { health: true, discoverCapabilities: true, listProjects: true, provisionProject: true, ensureBot: true, invokeBot: false, ensureTask: true, dispatchWorker: true, ensureAutomation: false, getExecutionStatus: true, cancelExecution: false }, runtimeCapabilities: [], appVersion: undefined };
     },
     async provisionProject(_, save) {
       calls.push("provision");
       save({ repoId: "repo" });
       return { repoId: "repo", runId: "run", caller: "coordinator" };
     },
+    async ensureBot({ name, runId }) { calls.push("bot"); return { name, runId, id: "bot", state: "active" }; },
     async ensureTask(_, input) { calls.push("task"); tasks.push(input); return `task-${tasks.length}`; },
     async dispatchWorker(_, taskId) { calls.push("dispatch"); return { dispatchId: `dispatch-${taskId}`, worktree: "/worker" }; },
     async getExecutionStatus() {
@@ -84,7 +85,7 @@ test("successful redeploy is idempotent and active only after reconciliation", a
     const first = await deploy();
     expect(first).toMatchObject({ state: "active", unchanged: false });
     expect(await deploy()).toEqual({ ...first, unchanged: true });
-    expect(calls).toEqual(["discover", "provision"]);
+    expect(calls).toEqual(["discover", "provision", "bot"]);
     expect(store.provisioningRuns("a")).toHaveLength(1);
   } finally { store.close(); }
 });

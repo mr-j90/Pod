@@ -4,10 +4,13 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 
-export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "active" | "paused" | "degraded" | "archived" };
+export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
-export type DeploymentResources = { repoId?: string; runId?: string; caller?: string };
-export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string; state: "provisioning" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
+export type ProjectBot = { name: string; runId: string } & (
+  { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
+);
+export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot };
+export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
 export type StoredEvent = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string };
 export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null };
 
@@ -92,7 +95,9 @@ export class Store {
       if (!current || current.manifest !== project.manifest) throw new Error("Manifest changed before deployment started");
       if (current.state === "paused" || current.state === "archived") throw new Error(`Cannot deploy ${current.state} project ${project.id}`);
       const latest = this.provisioningRuns(project.id)[0];
-      if (current.state === "active" && latest?.state === "active" && latest.manifestHash === hash) return { run: latest, unchanged: true };
+      const resources: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
+      if (current.state === "active" && latest?.state === "active" && latest.manifestHash === hash &&
+          resources.bot?.state === "active" && resources.bot.runId === resources.runId) return { run: latest, unchanged: true };
       if (current.state === "provisioning" && latest) {
         try { process.kill(latest.owner, 0); } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ESRCH") {
@@ -101,8 +106,15 @@ export class Store {
         }
         if (this.provisioningRuns(project.id)[0]?.state === "provisioning") throw new Error(`Project ${project.id} is already provisioning`);
       }
-      const run: ProvisioningRun = { id: crypto.randomUUID(), projectId: project.id, manifestHash: hash, approvalId: approval.id, state: "provisioning", resources: "{}", error: null, owner: process.pid, updatedAt: new Date().toISOString() };
-      this.db.query("INSERT INTO provisioning_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(run.id, run.projectId, run.manifestHash, run.approvalId, run.state, run.resources, run.error, run.owner, run.updatedAt);
+      const resume = latest?.manifestHash === hash;
+      const run: ProvisioningRun = {
+        id: resume ? latest.id : crypto.randomUUID(), projectId: project.id, manifestHash: hash, approvalId: approval.id,
+        state: "provisioning", resources: resume ? latest.resources : JSON.stringify({ bot: resources.bot }),
+        error: null, owner: process.pid, updatedAt: new Date().toISOString(),
+      };
+      if (resume) this.db.query("UPDATE provisioning_runs SET approval_id=?, state=?, error=NULL, owner=?, updated_at=? WHERE id=?")
+        .run(run.approvalId, run.state, run.owner, run.updatedAt, run.id);
+      else this.db.query("INSERT INTO provisioning_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(run.id, run.projectId, run.manifestHash, run.approvalId, run.state, run.resources, run.error, run.owner, run.updatedAt);
       this.db.query("UPDATE projects SET state='provisioning' WHERE id=?").run(project.id);
       this.audit("project.deploy.start", run.id);
       return { run, unchanged: false };

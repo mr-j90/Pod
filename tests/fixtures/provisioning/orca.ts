@@ -1,0 +1,78 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+
+type Offer = { name: string; purpose: string };
+type Bot = { id: string; name: string; specialty: string };
+
+export type OrcaFixture = {
+  repos: { id: string; path: string }[];
+  terminals: { handle: string; tabId: string; title: string; worktree: string }[];
+  runs: { id: string; objective: string; coordinator_handle: string }[];
+  offers: Offer[];
+  bots: Bot[];
+};
+
+const args = process.argv.slice(2);
+const flag = (name: string) => args[args.indexOf(name) + 1];
+const file = process.env.POD_TEST_ORCA_STATE!;
+const state: OrcaFixture = JSON.parse(readFileSync(file, "utf8"));
+const reply = (result: object) => console.log(JSON.stringify({ ok: true, result }));
+const reject = (code: string, message: string) => {
+  console.log(JSON.stringify({ ok: false, error: { code, message } }));
+  process.exitCode = 1;
+};
+if (flag("--environment") !== "local" || !args.includes("--json")) throw new Error("Expected a local JSON Orca command");
+switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
+  case "status": {
+    const capabilities = ["orchestration.contract.v1", "project-host-setup.v1", "bots.create.v1"];
+    if (!process.env.POD_TEST_UNSUPPORTED) capabilities.push("bots.create-offer-agent.v1", "bots.create-offer-launch.v1");
+    reply({ app: { running: true }, runtime: { state: "ready", reachable: true, capabilities } });
+    break;
+  }
+  case "repo list": reply({ repos: state.repos }); break;
+  case "repo add": {
+    const path = flag("--path"), repo = { id: `repo-${basename(path)}`, path };
+    state.repos.push(repo);
+    reply({ repo });
+    break;
+  }
+  case "terminal list": {
+    const terminals = state.terminals.filter(terminal => terminal.worktree === flag("--worktree"));
+    const visualLayouts = terminals.map(terminal => ({ root: { tabs: [{ tabId: terminal.tabId, title: terminal.title }] } }));
+    reply({ terminals, visualLayouts });
+    break;
+  }
+  case "terminal create": {
+    const n = state.terminals.length + 1;
+    const terminal = { handle: `terminal-${n}`, tabId: `tab-${n}`, title: flag("--title"), worktree: flag("--worktree") };
+    state.terminals.push(terminal);
+    reply({ terminal });
+    break;
+  }
+  case "orchestration run-list": reply({ runs: state.runs }); break;
+  case "orchestration run-create": {
+    if (!process.env.POD_TEST_SHELL) {
+      reject("consumer_fenced", "This session cannot create a Run for another caller.");
+      break;
+    }
+    const run = { id: `run-${state.runs.length + 1}`, objective: flag("--objective"), coordinator_handle: flag("--from") };
+    state.runs.push(run);
+    reply({ run });
+    break;
+  }
+  case "bot list": reply({ bots: state.bots, unreachable: [] }); break;
+  case "bot create": {
+    if (!args.includes("--offer") || flag("--agent") !== "codex") throw new Error("Expected a Codex bot offer");
+    if (process.env.POD_TEST_SHELL) {
+      reject("invalid_argument", "Run this from a bot's chat.");
+      break;
+    }
+    const name = flag("--name"), purpose = flag("--purpose");
+    state.offers.push({ name, purpose });
+    if (process.env.POD_TEST_LOST_RECEIPT) process.exitCode = 1;
+    else reply({ offered: true, message: `Your owner now sees a card proposing ${name}.` });
+    break;
+  }
+  default: throw new Error(`Unexpected Orca command: ${args.join(" ")}`);
+}
+writeFileSync(file, JSON.stringify(state));

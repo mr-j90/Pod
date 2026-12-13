@@ -2,16 +2,31 @@ import { resolve } from "node:path";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
 import { manifestHash, type DeploymentResources, type Project, type Store } from "./store";
 
-type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
+type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensureBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
 
 type ProjectSpec = {
   lifecycle?: { desiredState?: string };
-  orchestrator?: { provider?: string; model?: string };
+  orchestrator?: { template?: string; version?: string; provider?: string; model?: string };
   integrations?: { github?: { repositories?: string[]; issueTitlePrefix?: string } };
   execution?: { maxConcurrentWorkers?: number };
 };
 
 function specFor(project: Project): ProjectSpec { return JSON.parse(project.manifest).spec ?? {}; }
+
+const projectOrchestratorTemplate = {
+  name: "project-orchestrator",
+  version: "0.1.0",
+  does: "Coordinate approved project work in the linked Orca Run and review worker results.",
+  reports: "Report project status and escalations to Atlas.",
+};
+
+function resolveTemplate(spec: ProjectSpec) {
+  const { template, version } = spec.orchestrator ?? {};
+  if (template !== projectOrchestratorTemplate.name || version !== projectOrchestratorTemplate.version) {
+    throw new OrcaAdapterError("unsupported", `Unknown orchestrator template ${template ?? "(missing)"}@${version ?? "(missing)"}`);
+  }
+  return projectOrchestratorTemplate;
+}
 
 function repositoryFor(spec: ProjectSpec): string {
   const repositories = spec.integrations?.github?.repositories;
@@ -27,7 +42,7 @@ function requireProject(store: Store, id: string) {
   return project;
 }
 
-async function requireCapabilities(adapter: Adapter, ...operations: ("provisionProject" | "ensureTask" | "dispatchWorker" | "getExecutionStatus")[]) {
+async function requireCapabilities(adapter: Adapter, ...operations: Exclude<keyof Adapter, "discoverCapabilities">[]) {
   const { adapter: support } = await adapter.discoverCapabilities();
   for (const operation of operations) if (!support[operation]) throw new OrcaAdapterError("unsupported", `Orca runtime does not support ${operation}`);
 }
@@ -35,22 +50,39 @@ async function requireCapabilities(adapter: Adapter, ...operations: ("provisionP
 export async function deployProject(store: Store, adapter: Adapter, id: string, options: { dryRun?: boolean; repoPath?: string } = {}) {
   const project = requireProject(store, id);
   const spec = specFor(project);
+  const { name, version, does, reports } = resolveTemplate(spec);
+  const template = { name, version };
   const path = resolve(options.repoPath ?? process.env.POD_ORCA_REPO_PATH ?? process.cwd());
-  const plan = { projectId: id, manifestHash: manifestHash(project.manifest), path, actions: ["discover Orca capabilities", "register Git checkout", "reconcile project coordinator and Run", "activate project"] };
+  const plan = { projectId: id, manifestHash: manifestHash(project.manifest), path, template, actions: ["discover Orca capabilities", "register Git checkout", "reconcile project coordinator and Run", "reconcile persistent bot and owner acceptance", "activate project"] };
   if (options.dryRun) return { ...plan, repository: repositoryFor(spec), dryRun: true };
   const { run, unchanged } = store.beginDeployment(project);
-  if (unchanged) return { projectId: id, state: run.state, unchanged, provisioningRunId: run.id, resources: JSON.parse(run.resources) };
-  let resources: DeploymentResources = {};
+  let resources: DeploymentResources = JSON.parse(run.resources);
+  const deployment = { projectId: id, template, unchanged, provisioningRunId: run.id };
+  if (unchanged) return { ...deployment, state: run.state, resources };
   try {
     if (spec.lifecycle?.desiredState !== "active" || spec.orchestrator?.provider !== "codex") throw new OrcaAdapterError("unsupported", "Deployment requires a Codex orchestrator and desired state active");
     const repository = repositoryFor(spec);
-    await requireCapabilities(adapter, "provisionProject");
-    resources = await adapter.provisionProject({ projectId: id, repository, path }, progress => {
-      resources = { ...resources, ...progress };
+    await requireCapabilities(adapter, "provisionProject", "ensureBot");
+    let runId = resources.runId;
+    if (!resources.repoId || !resources.caller || !runId) {
+      const provisioned = await adapter.provisionProject({ projectId: id, repository, path }, progress => {
+        resources = { ...resources, ...progress };
+        store.saveProvisioning(run, resources);
+      });
+      resources = { ...resources, ...provisioned };
+      runId = provisioned.runId;
+      store.saveProvisioning(run, resources);
+    }
+    resources.bot = await adapter.ensureBot({
+      name: `pod-${id}`, runId, does, reports, model: spec.orchestrator.model,
+      purpose: `Coordinate approved Pod project work in Orca Run ${runId}.`,
+    }, resources.bot, bot => {
+      resources.bot = bot;
       store.saveProvisioning(run, resources);
     });
-    store.saveProvisioning(run, resources, "active");
-    return { projectId: id, state: "active", unchanged, provisioningRunId: run.id, resources };
+    const state = resources.bot.state === "active" ? "active" : "awaiting_owner_acceptance";
+    store.saveProvisioning(run, resources, state);
+    return { ...deployment, state, resources, ...(state === "awaiting_owner_acceptance" ? { message: "awaiting owner acceptance" } : {}) };
   } catch (error) {
     store.saveProvisioning(run, resources, "degraded", error instanceof Error ? error.message : String(error));
     throw error;

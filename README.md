@@ -24,7 +24,7 @@ Commands return JSON, and `--json` is accepted. Errors go to standard error and 
 
 ## Deploy a project to Orca
 
-Start the local Orca runtime and use `pod doctor` to check available operations. Deployment currently supports a Codex project with one GitHub repository and desired state `active`. Set `POD_ORCA_REPO_PATH` to an existing local checkout of that repository, or run the commands from the checkout root. The checkout's configured `origin` must use a canonical `github.com` URL.
+Start the local Orca runtime and use `pod doctor` to check available operations. Deployment supports `project-orchestrator@0.1.0` with Codex, one GitHub repository, and desired state `active`. Set `POD_ORCA_REPO_PATH` to an existing local checkout of that repository, or run the commands from the checkout root. The checkout's configured `origin` must use a canonical `github.com` URL.
 
 ```sh
 pod project register projects/pod.yaml
@@ -35,7 +35,11 @@ pod project deploy pod --json
 pod project status pod
 ```
 
-The most recent `deploy` request for the project and exact manifest must be approved. A dry run shows the plan without requiring approval or calling Orca. Refused deployments return a nonzero exit code and write an audit entry. Deployment registers the local checkout in Orca and reconciles a coordinator terminal and orchestration Run. `project status` shows partial provisioning progress and any failure. Repeating a successful deployment for the same manifest returns the existing resources. `pod orca projects` lists durable Orca projects.
+The most recent `deploy` request for the project and exact manifest must be approved. A dry run shows the resolved template and plan without requiring approval or calling Orca. Refused deployments return a nonzero exit code and write an audit entry.
+
+Run the initial deployment from a local shell to register the checkout and provision its coordinator terminal and native Run. If Orca asks to run from a bot's chat, repeat the deploy command in an existing local Orca bot chat using the same Pod database. Orca posts a creation card there and Pod reports `awaiting owner acceptance`. Accept the card in the Orca app with its proposed name and purpose, then repeat the deploy command to record the persistent bot ID and activate the project. The bot's purpose identifies its Run.
+
+`project status` shows the saved offer or bot and its Run link, plus any provisioning error. Repeating a deployment for the same manifest reuses its pending offer or active resources. If Orca's offer receipt goes missing, inspect the chat for the card before continuing. A redeploy can still discover the accepted bot. `pod orca projects` lists durable Orca projects.
 
 ## Process GitHub issues
 

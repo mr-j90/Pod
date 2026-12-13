@@ -1,0 +1,191 @@
+import { expect, test } from "bun:test";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pollGithubIssues } from "../src/beat";
+import { tick } from "../src/scheduler";
+import { Store } from "../src/store";
+import type { OrcaFixture } from "./fixtures/provisioning/orca";
+
+const fixtures = resolve(import.meta.dir, "fixtures/provisioning");
+const template = { name: "project-orchestrator", version: "0.1.0" };
+
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), "pod-provisioning-"));
+  const db = join(dir, "pod.sqlite"), stateFile = join(dir, "orca.json"), orca = join(dir, "orca");
+  const saveOrca = (state: OrcaFixture) => writeFileSync(stateFile, JSON.stringify(state));
+  const orcaState = (): OrcaFixture => JSON.parse(readFileSync(stateFile, "utf8"));
+  saveOrca({ repos: [], terminals: [], runs: [], offers: [], bots: [] });
+  writeFileSync(orca, '#!/bin/sh\nexec "$POD_TEST_BUN" "$POD_TEST_ORCA" "$@"\n', { mode: 0o700 });
+  function cli(args: string[], env: Record<string, string> = {}) {
+    const result = spawnSync(process.execPath, [resolve("src/cli.ts"), ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env, POD_DB: db, ORCA_CLI_COMMAND: orca, POD_TEST_BUN: process.execPath,
+        POD_TEST_ORCA: join(fixtures, "orca.ts"), POD_TEST_ORCA_STATE: stateFile, ...env,
+      },
+    });
+    if (result.error) throw result.error;
+    return result;
+  }
+  function json(args: string[], env?: Record<string, string>) {
+    const result = cli(args, env);
+    if (result.status !== 0) throw new Error(result.stderr || `pod exited with ${result.status}`);
+    return JSON.parse(result.stdout);
+  }
+  function registerAndApprove(id: string, manifest = join(fixtures, `${id}.yaml`)) {
+    const path = join(dir, id);
+    mkdirSync(path);
+    execFileSync("git", ["init", "-q", path]);
+    execFileSync("git", ["-C", path, "remote", "add", "origin", `https://github.com/fixtures/${id}.git`]);
+    expect(json(["project", "register", manifest])).toMatchObject({ id, state: "draft" });
+    const { id: approval } = json(["approvals", "request", id, "deploy"]);
+    json(["approvals", "resolve", approval, "approved"]);
+  }
+  const deploymentArgs = (id: string) => ["project", "deploy", id];
+  const deploymentEnv = (id: string, extra: Record<string, string> = {}) => ({ POD_ORCA_REPO_PATH: join(dir, id), ...extra });
+  function accept(name: string) {
+    const state = orcaState();
+    const offer = state.offers.find(offer => offer.name === name);
+    if (!offer) throw new Error(`No offer for ${name}`);
+    state.bots.push({ id: `bot-${state.bots.length + 1}`, name, specialty: offer.purpose });
+    saveOrca(state);
+  }
+  return { dir, db, registerAndApprove, cli, json, deploymentArgs, deploymentEnv, accept, orcaState };
+}
+
+test("three approved manifests share a template and retain independent Orca and Beat resources", async () => {
+  const f = fixture();
+  const deploy = (id: string) => f.json(f.deploymentArgs(id), f.deploymentEnv(id));
+  const status = (id: string) => f.json(["project", "status", id]);
+  const cursorByRepo = {
+    alpha: "2026-12-13T11:30:00.000Z",
+    beta: "2026-12-13T11:35:00.000Z",
+    gamma: "2026-12-13T11:40:00.000Z",
+  };
+  const requests: { repo: string; cursor?: string }[] = [];
+  const poll: typeof pollGithubIssues = options => pollGithubIssues({
+    ...options,
+    fetch: async url => {
+      const [, , owner, repo] = url.pathname.split("/");
+      const updated_at = cursorByRepo[repo as keyof typeof cursorByRepo];
+      if (owner !== "fixtures" || !updated_at) throw new Error(`Unknown fixture source ${url.pathname}`);
+      requests.push({ repo, cursor: options.cursor });
+      return Response.json([{ id: 1, number: 1, title: repo, state: "open", html_url: `https://github.com/fixtures/${repo}/issues/1`, updated_at }]);
+    },
+  });
+  const runBeat = async (time: string) => {
+    const store = new Store(f.db);
+    try {
+      return (await tick(store, { now: new Date(time), poll })).map(({ projectId, source, status }) => [projectId, source, status]);
+    } finally { store.close(); }
+  };
+  function prepare(id: string) {
+    f.registerAndApprove(id);
+    const fromShell = f.cli(f.deploymentArgs(id), f.deploymentEnv(id, { POD_TEST_SHELL: "1" }));
+    expect(fromShell.status).toBe(1);
+    expect(fromShell.stderr).toContain("Run this from a bot's chat.");
+  }
+  function activate(id: string, pending = deploy(id)) {
+    expect(pending).toMatchObject({ state: "awaiting_owner_acceptance", template, message: "awaiting owner acceptance" });
+    expect(status(id)).toMatchObject({
+      state: "awaiting_owner_acceptance",
+      provisioning: [{ id: pending.provisioningRunId, state: pending.state, resources: pending.resources }],
+    });
+    f.accept(pending.resources.bot.name);
+    const active = deploy(id);
+    expect(active).toMatchObject({
+      provisioningRunId: pending.provisioningRunId, state: "active", template,
+      resources: { runId: pending.resources.runId, bot: { state: "active", runId: pending.resources.runId } },
+    });
+    expect(status(id)).toMatchObject({ state: "active", provisioning: [{ resources: active.resources }] });
+    expect(deploy(id)).toEqual({ ...active, unchanged: true });
+    return active;
+  }
+  try {
+    prepare("alpha");
+    expect(f.orcaState().offers).toEqual([]);
+    const pending = deploy("alpha");
+    expect(pending).toMatchObject({
+      state: "awaiting_owner_acceptance",
+      resources: { repoId: "repo-alpha", caller: "terminal-1", runId: "run-1", bot: { state: "awaiting_owner_acceptance", runId: "run-1" } },
+    });
+    expect(await runBeat("2026-12-13T12:00:00Z")).toEqual([]);
+    expect(deploy("alpha")).toEqual(pending);
+    expect(f.orcaState().offers).toHaveLength(1);
+    const alpha = activate("alpha", pending);
+    prepare("beta");
+    const beta = activate("beta");
+    expect(await runBeat("2026-12-13T12:00:00Z")).toEqual([
+      ["alpha", "github:fixtures/alpha", "polled"],
+      ["beta", "github:fixtures/beta", "polled"],
+    ]);
+
+    prepare("gamma");
+    const gamma = activate("gamma");
+    expect(status("alpha").provisioning[0].resources).toEqual(alpha.resources);
+    expect(status("beta").provisioning[0].resources).toEqual(beta.resources);
+    expect(await runBeat("2026-12-13T12:00:30Z")).toEqual([["gamma", "github:fixtures/gamma", "polled"]]);
+    expect(await runBeat("2026-12-13T12:01:00Z")).toEqual([["alpha", "github:fixtures/alpha", "polled"]]);
+    expect(await runBeat("2026-12-13T12:05:00Z")).toEqual([
+      ["alpha", "github:fixtures/alpha", "polled"],
+      ["beta", "github:fixtures/beta", "polled"],
+    ]);
+    expect(await runBeat("2026-12-13T12:10:30Z")).toEqual([
+      ["alpha", "github:fixtures/alpha", "polled"],
+      ["beta", "github:fixtures/beta", "polled"],
+      ["gamma", "github:fixtures/gamma", "polled"],
+    ]);
+    expect(requests).toEqual([
+      { repo: "alpha", cursor: undefined }, { repo: "beta", cursor: undefined }, { repo: "gamma", cursor: undefined },
+      { repo: "alpha", cursor: cursorByRepo.alpha }, { repo: "alpha", cursor: cursorByRepo.alpha }, { repo: "beta", cursor: cursorByRepo.beta },
+      { repo: "alpha", cursor: cursorByRepo.alpha }, { repo: "beta", cursor: cursorByRepo.beta }, { repo: "gamma", cursor: cursorByRepo.gamma },
+    ]);
+    const { bots, offers, repos, runs, terminals } = f.orcaState();
+    for (const resources of [bots, offers, repos, runs, terminals]) expect(resources).toHaveLength(3);
+    expect([alpha, beta, gamma].map(result => [result.resources.bot.id, result.resources.bot.runId])).toEqual([
+      ["bot-1", "run-1"], ["bot-2", "run-2"], ["bot-3", "run-3"],
+    ]);
+    for (const [index, offer] of offers.entries()) {
+      expect(offer.purpose).toContain(runs[index].id);
+      expect(runs[index].objective).toContain(["alpha", "beta", "gamma"][index]);
+    }
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("unknown template versions and unsupported offers fail before provisioning Orca resources", () => {
+  const f = fixture();
+  try {
+    const path = join(f.dir, "unknown-version.yaml");
+    writeFileSync(path, readFileSync(join(fixtures, "alpha.yaml"), "utf8").replace("'0.1.0'", "'9.9.9'"));
+    f.registerAndApprove("alpha", path);
+    f.registerAndApprove("beta");
+    const unknown = f.cli(f.deploymentArgs("alpha"), f.deploymentEnv("alpha", { POD_TEST_SHELL: "1" }));
+    expect(unknown.status).toBe(1);
+    expect(unknown.stderr).toContain("Unknown orchestrator template project-orchestrator@9.9.9");
+    const unsupported = f.cli(f.deploymentArgs("beta"), f.deploymentEnv("beta", { POD_TEST_SHELL: "1", POD_TEST_UNSUPPORTED: "1" }));
+    expect(unsupported.status).toBe(1);
+    expect(unsupported.stderr).toContain("Orca runtime does not support ensureBot");
+    const { offers, bots, repos, runs } = f.orcaState();
+    expect({ offers, bots, repos, runs }).toEqual({ offers: [], bots: [], repos: [], runs: [] });
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("an unreadable offer receipt never creates a second card and still reconciles an accepted bot", () => {
+  const f = fixture();
+  try {
+    f.registerAndApprove("alpha");
+    const args = f.deploymentArgs("alpha");
+    expect(f.cli(args, f.deploymentEnv("alpha", { POD_TEST_SHELL: "1" })).stderr).toContain("Run this from a bot's chat.");
+    expect(f.cli(args, f.deploymentEnv("alpha", { POD_TEST_LOST_RECEIPT: "1" })).stderr).toContain("failed without a receipt");
+    const [offer] = f.orcaState().offers;
+    expect(offer.name).toBeTruthy();
+    expect(f.cli(args, f.deploymentEnv("alpha")).stderr).toContain("Orca bot offer outcome is unknown");
+    expect(f.orcaState().offers).toEqual([offer]);
+    f.accept(offer.name);
+    expect(f.json(args, f.deploymentEnv("alpha"))).toMatchObject({
+      state: "active", resources: { runId: "run-1", bot: { id: "bot-1", state: "active", runId: "run-1" } },
+    });
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});

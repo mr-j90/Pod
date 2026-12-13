@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
-import type { DeploymentResources, WorkerRun } from './store';
+import type { DeploymentResources, ProjectBot, WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
@@ -12,7 +12,7 @@ export type OrcaCommandRunner = (args: readonly string[]) => Promise<string>;
 export type OrcaOperation = 'provisionProject' | 'ensureBot' | 'invokeBot' | 'ensureTask' | 'dispatchWorker' | 'ensureAutomation' | 'getExecutionStatus' | 'cancelExecution';
 
 export class OrcaAdapterError extends Error {
-  constructor(public readonly code: 'unavailable' | 'invalid_response' | 'unsupported' | 'worker_preflight', message: string) {
+  constructor(public readonly code: 'unavailable' | 'invalid_response' | 'unsupported' | 'worker_preflight', message: string, public readonly receiptCode?: string) {
     super(message);
     this.name = 'OrcaAdapterError';
   }
@@ -25,8 +25,6 @@ export interface OrcaHealth {
   appVersion?: string;
   runtimeCapabilities: string[];
 }
-
-const unsupported: OrcaOperation[] = ['ensureBot', 'invokeBot', 'ensureAutomation', 'cancelExecution'];
 
 async function defaultRunner(): Promise<string> {
   // Do not invoke a shell or accept caller-supplied commands.
@@ -52,8 +50,10 @@ export interface OrcaNativeConfig {
 
 export interface OrcaNativeReceipt { ok: true; result: Record<string, unknown> }
 export interface OrcaProject { id: string; name: string }
-export type ProjectResources = Required<DeploymentResources>;
+export type ProjectResources = Required<Pick<DeploymentResources, 'repoId' | 'runId' | 'caller'>>;
 export type ProvisionInput = { projectId: string; repository: string; path: string };
+type BotOffer = { name: string; purpose: string; runId: string; does: string; reports: string; model?: string };
+type BotResult = Extract<ProjectBot, { state: 'active' | 'awaiting_owner_acceptance' }>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
 export const workerReport = '.pod-worker-result.json';
 
@@ -92,8 +92,9 @@ async function commandResult(runner: OrcaCommandRunner, args: string[]): Promise
   try { response = JSON.parse(output); } catch { throw new OrcaAdapterError('invalid_response', `Orca ${args.slice(0, 2).join(' ')} returned invalid JSON`); }
   if (record(response) && response.ok === true && record(response.result)) return response.result;
   if (record(response) && record(response.error)) {
-    const { code } = response.error;
-    throw new OrcaAdapterError(typeof code === 'string' && /unsupported|unknown_command/.test(code) ? 'unsupported' : 'unavailable', `Orca ${args.slice(0, 2).join(' ')}: ${String(code)} ${String(response.error.message ?? '')}`);
+    const code = typeof response.error.code === 'string' ? response.error.code : undefined;
+    const unsupported = code && /unsupported|unknown_command|method_not_found|incompatible_runtime/.test(code);
+    throw new OrcaAdapterError(unsupported ? 'unsupported' : 'unavailable', `Orca ${args.slice(0, 2).join(' ')}: ${String(code)} ${String(response.error.message ?? '')}`, code);
   }
   throw new OrcaAdapterError('invalid_response', `Orca ${args.slice(0, 2).join(' ')} returned no result`);
 }
@@ -128,10 +129,15 @@ export class OrcaAdapter {
 
   async discoverCapabilities() {
     const health = await this.health();
-    const adapter = Object.fromEntries(unsupported.map(name => [name, false])) as Record<OrcaOperation, boolean>;
     const orchestration = health.reachable && health.runtimeCapabilities.includes('orchestration.contract.v1');
     const provisionProject = orchestration && health.runtimeCapabilities.includes('project-host-setup.v1');
-    return { adapter: { health: true, discoverCapabilities: true, listProjects: true, ...adapter, provisionProject, ensureTask: orchestration, dispatchWorker: orchestration && health.runtimeCapabilities.includes('worktree.create-idempotency.v1'), getExecutionStatus: orchestration }, runtimeCapabilities: health.runtimeCapabilities, appVersion: health.appVersion };
+    const ensureBot = health.reachable && ['bots.create.v1', 'bots.create-offer-agent.v1'].every(capability => health.runtimeCapabilities.includes(capability));
+    const adapter = {
+      health: true, discoverCapabilities: true, listProjects: true, provisionProject, ensureBot, invokeBot: false,
+      ensureTask: orchestration, dispatchWorker: orchestration && health.runtimeCapabilities.includes('worktree.create-idempotency.v1'),
+      ensureAutomation: false, getExecutionStatus: orchestration, cancelExecution: false,
+    };
+    return { adapter, runtimeCapabilities: health.runtimeCapabilities, appVersion: health.appVersion };
   }
 
   async listProjects(): Promise<OrcaProject[]> {
@@ -198,6 +204,45 @@ export class OrcaAdapter {
   }
 
   private command(...args: string[]) { return commandResult(this.execute, args); }
+
+  async ensureBot(input: BotOffer, previous: ProjectBot | undefined, save: (bot?: ProjectBot) => void): Promise<BotResult> {
+    const { name, purpose, runId } = input;
+    if (previous && (previous.name !== name || previous.runId !== runId)) throw new Error(`The Orca bot for ${name} is already linked to Run ${previous.runId}`);
+    const active = async (): Promise<Extract<BotResult, { state: 'active' }> | undefined> => {
+      const roster = rows((await this.command('bot', 'list')).bots, 'bots');
+      const matches = roster.filter(bot => bot.server === undefined && (previous?.state === 'active'
+        ? bot.id === previous.id : field(bot, 'name').toLowerCase() === name.toLowerCase()));
+      if (matches.length > 1 || (matches[0] && previous?.state !== 'active' && matches[0].specialty !== purpose)) {
+        throw new Error(`Orca bot name ${name} is already in use without the expected link to Run ${runId}`);
+      }
+      if (matches[0]) return { name, runId, state: 'active', id: field(matches[0], 'id') };
+    };
+    const existing = await active();
+    if (existing) return existing;
+    if (previous?.state === 'active') throw new Error(`Orca bot ${previous.id} is missing from the local roster`);
+    if (previous?.state === 'awaiting_owner_acceptance') return previous;
+    if (previous?.state === 'requesting') throw new Error(`Orca bot offer outcome is unknown for ${name}. Inspect the Orca chat for its card.`);
+
+    const args = ['bot', 'create', '--offer', '--name', required(name, 'bot name'), '--purpose', required(purpose, 'bot purpose'),
+      '--agent', 'codex', '--does', input.does, '--reports', input.reports];
+    if (input.model !== undefined) args.push('--model', required(input.model, 'bot model'));
+    // The CLI gives the card no replay token. Save the request before submitting it.
+    save({ name, runId, state: 'requesting' });
+    let result: Record<string, unknown>;
+    try { result = await this.command(...args); } catch (error) {
+      if (error instanceof OrcaAdapterError && (error.code === 'unsupported' || error.receiptCode === 'invalid_argument' ||
+          error.message.endsWith("Run this from a bot's chat.") || error.message.endsWith('Run this from your chat in Orca.'))) save();
+      throw error;
+    }
+    if (result.offered === false) {
+      save();
+      const found = await active();
+      if (found) return found;
+      throw new OrcaAdapterError('unavailable', field(result, 'message'));
+    }
+    if (result.offered !== true) throw new OrcaAdapterError('invalid_response', 'Orca returned no bot offer outcome');
+    return { name, runId, state: 'awaiting_owner_acceptance', receipt: field(result, 'message') };
+  }
 
   async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void): Promise<ProjectResources> {
     const { projectId, repository } = input;
@@ -315,7 +360,6 @@ export class OrcaAdapter {
     }
     if (liveness.verdict === 'exited') return { state: 'failed', evidence: { kind: 'worker_failure', report: stage.detail ?? 'Worker exited without a report' } };
   }
-  ensureBot(): never { return this.unsupported('ensureBot'); }
   invokeBot(): never { return this.unsupported('invokeBot'); }
   ensureAutomation(): never { return this.unsupported('ensureAutomation'); }
   cancelExecution(): never { return this.unsupported('cancelExecution'); }

@@ -10,7 +10,7 @@ describe('Orca adapter', () => {
     const capabilities = await adapter.discoverCapabilities();
     expect(capabilities.runtimeCapabilities).toEqual(['bots.create.v1']);
     expect(capabilities.adapter.ensureBot).toBe(false);
-    expect(() => adapter.ensureBot()).toThrow(OrcaAdapterError);
+    expect(() => adapter.invokeBot()).toThrow(OrcaAdapterError);
   });
 
   test('reports unavailable and malformed responses explicitly', async () => {
