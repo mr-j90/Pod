@@ -3,18 +3,26 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod';
 import { readFileSync, statSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
-import { manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
+import { isAbsolute } from 'node:path';
+import { readAtlasToken } from './atlas';
+import type { ApprovalSigner } from './approvals';
+import { parseManifest } from './core';
+import { OrcaAdapter } from './orca';
+import { deployProject, planProjectProposal } from './orchestrator';
+import { DeploymentApprovalError, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
 type Config = { principals: Principal[] };
 type ProjectSummary = Pick<Project, 'id' | 'name' | 'state'> & { bot?: Pick<Extract<ProjectBot, { state: 'active' }>, 'id' | 'state'> };
 const dependencyInput = z.strictObject({ dependsOn: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), description: z.string().min(1) });
+const deployInput = z.strictObject({ repoPath: z.string().max(4096).refine(path => isAbsolute(path) && !path.includes('\0'), 'Expected an absolute checkout path').optional() });
+const proposalInput = deployInput.extend({ manifest: z.record(z.string(), z.unknown()) });
 
 function loadConfig(path: string): Config {
   const info = statSync(path);
   if (!info.isFile() || (info.mode & 0o077) !== 0 || (typeof process.getuid === 'function' && info.uid !== process.getuid())) throw new Error('Gateway config must be an owner-only file owned by the current user');
   const value: unknown = JSON.parse(readFileSync(path, 'utf8'));
-  if (!value || typeof value !== 'object' || !('principals' in value) || !Array.isArray(value.principals) || value.principals.length === 0) throw new Error('Gateway config requires principals');
+  if (!value || typeof value !== 'object' || !('principals' in value) || !Array.isArray(value.principals)) throw new Error('Gateway config requires a principals array');
   const ids = new Set<string>(), tokens = new Set<string>();
   const principals: Principal[] = value.principals.map((item: unknown) => {
     if (!item || typeof item !== 'object' || !('id' in item) || !('token' in item) || !('role' in item) || !('projects' in item) || typeof item.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.id) || typeof item.token !== 'string' || !/^[A-Za-z0-9_-]{32,}$/.test(item.token) || (item.role !== 'project' && item.role !== 'atlas') || !Array.isArray(item.projects) || !item.projects.every((x: unknown) => typeof x === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(x))) throw new Error('Invalid gateway principal');
@@ -31,11 +39,15 @@ function loadConfig(path: string): Config {
 
 function projectSummary({ id, name, state }: Project) { return { id, name, state }; }
 
+function projectInScope(project: Project, principal: Principal) {
+  return principal.discoverProjects ? JSON.parse(project.manifest)?.spec?.reportsTo === principal.id : principal.projects.includes(project.id);
+}
+
 function projectInventory(store: Store, principal: Principal): ProjectSummary[] {
-  if (!principal.discoverProjects) return store.projects().filter(project => principal.projects.includes(project.id)).map(projectSummary);
+  if (!principal.discoverProjects) return store.projects().filter(project => projectInScope(project, principal)).map(projectSummary);
 
   return store.db.transaction(() => store.projects().flatMap(project => {
-    if (JSON.parse(project.manifest)?.spec?.reportsTo !== principal.id) return [];
+    if (!projectInScope(project, principal)) return [];
     const hash = manifestHash(project.manifest);
     const deployment = store.provisioningRuns(project.id).find(run => run.state === 'active' && run.manifestHash === hash);
     if (!deployment) return [];
@@ -68,10 +80,11 @@ function portfolioStatus(store: Store, principal: Principal) {
   })();
 }
 
-export function startGateway(configPath: string, port = 0) {
+export function startGateway(configPath: string, port = 0, orca: Parameters<typeof deployProject>[1] = new OrcaAdapter(), approvalSigner?: ApprovalSigner) {
   const config = loadConfig(configPath);
+  const openStore = () => new Store(undefined, approvalSigner);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
-  const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, async fetch(request) {
+  const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, idleTimeout: 120, async fetch(request) {
     const url = new URL(request.url);
     const reply = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
     const host = `127.0.0.1:${server.port}`;
@@ -82,13 +95,23 @@ export function startGateway(configPath: string, port = 0) {
     const authorization = request.headers.get('authorization') ?? '';
     const supplied = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
     const candidate = Buffer.from(supplied);
-    const principal = config.principals.find(p => { const expected = Buffer.from(p.token); return candidate.length === expected.length && timingSafeEqual(candidate, expected); });
+    const matchesToken = (token: string) => { const expected = Buffer.from(token); return candidate.length === expected.length && timingSafeEqual(candidate, expected); };
+    let principal = config.principals.find(p => matchesToken(p.token));
+    if (!principal && /^[A-Za-z0-9_-]{43}$/.test(supplied)) {
+      const store = openStore();
+      try {
+        const token = store.activeAtlas() ? readAtlasToken(store.path) : undefined;
+        if (token && matchesToken(token)) principal = { id: 'atlas', role: 'atlas', discoverProjects: true, projects: [], token };
+      } catch { return reply({ error: 'Unauthorized' }, 401); }
+      finally { store.close(); }
+    }
     if (!principal) return reply({ error: 'Unauthorized' }, 401);
+    if (request.method === 'GET' && url.pathname === '/v1/atlas/health') return principal.role === 'atlas' ? reply({ ok: true }) : reply({ error: 'Forbidden' }, 403);
     if (url.pathname === '/mcp') {
       const mcp = new McpServer({ name: 'pod', version: '0.1.0' });
       // Tool calls return through the same authenticated HTTP handler as direct clients.
       const call = async (path: string, method = 'GET', body?: unknown) => {
-        const result = await fetch(`http://${host}${path}`, { method, headers: { Authorization: authorization, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+        const result = await fetch(`http://${host}${path}`, { method, redirect: 'error', proxy: false, headers: { Authorization: authorization, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
         return { content: [{ type: 'text' as const, text: await result.text() }], isError: !result.ok };
       };
       for (const prefix of ['pod', 'fleet']) {
@@ -104,10 +127,51 @@ export function startGateway(configPath: string, port = 0) {
       }
       if (principal.role === 'atlas') {
         mcp.registerTool('pod_get_portfolio_status', { description: 'Brief Atlas on visible projects and their open dependencies', inputSchema: {} }, () => call('/v1/portfolio/status'));
+        mcp.registerTool('pod_propose_project', { description: 'Register a draft Project manifest and request human deployment approval', inputSchema: proposalInput }, data => call('/v1/projects/propose', 'POST', data));
+        mcp.registerTool('pod_deploy_project', { description: 'Provision a project after the CLI approves its current manifest. Repeat after owner acceptance in Atlas’s Home Chat.', inputSchema: deployInput.extend({ id: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/) }) }, ({ id, ...data }) => call(`/v1/projects/${id}/deploy`, 'POST', data));
       }
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       await mcp.connect(transport);
       return transport.handleRequest(request);
+    }
+    if (request.method === 'POST' && url.pathname === '/v1/projects/propose') {
+      if (principal.role !== 'atlas') return reply({ error: 'Forbidden' }, 403);
+      const input = proposalInput.safeParse(await request.json().catch(() => undefined));
+      if (!input.success) return reply({ error: 'Invalid request' }, 400);
+      let project: Project;
+      try { project = parseManifest(input.data.manifest); }
+      catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid manifest' }, 400); }
+      const store = openStore();
+      try {
+        return store.db.transaction(() => {
+          const existing = store.project(project.id);
+          if ((!existing && !principal.discoverProjects) || (existing && !projectInScope(existing, principal)) || !projectInScope(project, principal)) return reply({ error: 'Forbidden' }, 403);
+          let proposal: ReturnType<typeof planProjectProposal>;
+          try { proposal = planProjectProposal(project, input.data.repoPath); }
+          catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid deployment plan' }, 400); }
+          const approvalId = store.propose(project, proposal.checkout);
+          return reply({ project: projectSummary(project), plan: proposal.plan, approvalId }, 201);
+        }).immediate();
+      } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Proposal rejected' }, 409); }
+      finally { store.close(); }
+    }
+    const deployment = /^\/v1\/projects\/([a-z0-9]+(?:-[a-z0-9]+)*)\/deploy$/.exec(url.pathname);
+    if (request.method === 'POST' && deployment) {
+      if (principal.role !== 'atlas') return reply({ error: 'Forbidden' }, 403);
+      const input = deployInput.safeParse(await request.json().catch(() => undefined));
+      if (!input.success) return reply({ error: 'Invalid request' }, 400);
+      const id = deployment[1]!;
+      const store = openStore();
+      try {
+        const project = store.project(id);
+        if (!project) return principal.discoverProjects || !principal.projects.includes(id) ? reply({ error: 'Forbidden' }, 403) : reply({ error: 'Project not found' }, 404);
+        if (!projectInScope(project, principal)) return reply({ error: 'Forbidden' }, 403);
+        const atlas = store.activeAtlas();
+        if (!atlas) return reply({ error: 'Deploy Atlas before provisioning a project from its chat' }, 409);
+        return reply(await deployProject(store, orca, project, { ...input.data, offerFromBot: atlas.bot.id }));
+      } catch (error) {
+        return reply({ error: error instanceof Error ? error.message : 'Deployment failed' }, error instanceof DeploymentApprovalError ? 403 : 409);
+      } finally { store.close(); }
     }
     if (request.method === 'POST' && url.pathname === '/v1/messages') {
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
@@ -115,7 +179,7 @@ export function startGateway(configPath: string, port = 0) {
       let data: unknown;
       try { const body = await request.text(); if (body.length > 65536) return reply({ error: 'Request too large' }, 413); data = JSON.parse(body); } catch { return reply({ error: 'Invalid request' }, 400); }
       if (!data || typeof data !== 'object' || !('to' in data) || !('subject' in data) || !('body' in data) || typeof data.to !== 'string' || typeof data.subject !== 'string' || typeof data.body !== 'string' || !data.to || !data.subject || !data.body || 'from' in data) return reply({ error: 'Invalid request' }, 400);
-      const store = new Store();
+      const store = openStore();
       try { return reply({ id: store.send(principal.id, data.to, data.subject, data.body) }, 201); }
       catch { return reply({ error: 'Message rejected' }, 403); }
       finally { store.close(); }
@@ -123,7 +187,7 @@ export function startGateway(configPath: string, port = 0) {
     const ack = /^\/v1\/messages\/([a-f0-9-]+)\/ack$/.exec(url.pathname);
     if (request.method === 'POST' && ack) {
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
-      const store = new Store();
+      const store = openStore();
       try { store.ack(ack[1]!, principal.id); return reply({ acknowledged: ack[1] }); }
       catch { return reply({ error: 'Message not found' }, 404); }
       finally { store.close(); }
@@ -132,7 +196,7 @@ export function startGateway(configPath: string, port = 0) {
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
       const input = dependencyInput.safeParse(await request.json().catch(() => undefined));
       if (!input.success) return reply({ error: 'Invalid request' }, 400);
-      const store = new Store();
+      const store = openStore();
       try {
         const { id, created } = store.dependency(principal.id, input.data.dependsOn, input.data.description);
         return reply({ id }, created ? 201 : 200);
@@ -143,13 +207,13 @@ export function startGateway(configPath: string, port = 0) {
     if (request.method === 'POST' && resolve) {
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);
       const id = resolve[1]!;
-      const store = new Store();
+      const store = openStore();
       try { store.resolveDependency(id, principal.id); return reply({ resolved: id }); }
       catch { return reply({ error: 'Dependency not found' }, 404); }
       finally { store.close(); }
     }
     if (request.method !== 'GET') return reply({ error: 'Not found' }, 404);
-    const store = new Store();
+    const store = openStore();
     try {
       if (url.pathname === '/v1/portfolio/status') {
         return principal.role === 'atlas' ? reply(portfolioStatus(store, principal)) : reply({ error: 'Forbidden' }, 403);

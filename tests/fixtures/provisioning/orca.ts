@@ -1,7 +1,8 @@
+#!/usr/bin/env bun
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 
-type Offer = { name: string; purpose: string };
+type Offer = { name: string; purpose: string; chatId?: string };
 type Bot = { id: string; name: string; specialty: string };
 
 export type OrcaFixture = {
@@ -10,10 +11,12 @@ export type OrcaFixture = {
   runs: { id: string; objective: string; coordinator_handle: string }[];
   offers: Offer[];
   bots: Bot[];
+  tools?: { botId: string; name: string; source: string }[];
   terminalListsWithoutLayouts?: number;
 };
 
 const args = process.argv.slice(2);
+if (process.env.POD_TEST_NO_ORCA) throw new Error("Unexpected fake Orca command");
 const flag = (name: string) => args[args.indexOf(name) + 1];
 const file = process.env.POD_TEST_ORCA_STATE!;
 const state: OrcaFixture = JSON.parse(readFileSync(file, "utf8"));
@@ -70,14 +73,35 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     break;
   }
   case "bot list": reply({ bots: state.bots, unreachable: [] }); break;
+  case "bot chats": {
+    const bot = state.bots.find(bot => bot.id === flag("--bot"));
+    if (!bot) throw new Error("Expected the persistent Atlas bot ID");
+    reply({ bot: bot.name, chats: [{ id: "another-home", home: true, homeOf: "another-owner" },
+      { id: `home-${bot.id}`, home: true, homeOf: "owner" }, { id: "another-chat", home: false }] });
+    break;
+  }
+  case "bot tools": {
+    const botId = flag("--bot");
+    if (!state.bots.some(bot => bot.id === botId)) throw new Error(`Unexpected bot ${botId}`);
+    state.tools ??= [];
+    if (args[2] === "add") {
+      const tool = { botId, name: flag("--name"), source: args[3]! };
+      if (state.tools.some(entry => entry.botId === botId && entry.name === tool.name)) throw new Error("Duplicate MCP tool");
+      state.tools.push(tool);
+      reply({ tool: { name: tool.name, detail: tool.source } });
+    } else reply({ own: state.tools.filter(tool => tool.botId === botId).map(({ name, source }) => ({ name, detail: source })) });
+    break;
+  }
   case "bot create": {
     if (!args.includes("--offer") || flag("--agent") !== "codex") throw new Error("Expected a Codex bot offer");
-    if (process.env.POD_TEST_SHELL) {
+    const chatId = process.env.POD_TEST_ATLAS_GATEWAY ? process.env.ORCA_AGENT_SESSION_ID : undefined;
+    if (process.env.POD_TEST_SHELL && chatId !== "home-bot-1") {
       reject("invalid_argument", "Run this from a bot's chat.");
       break;
     }
+    if (process.env.POD_TEST_RECEIPTLESS_EXIT) { process.exitCode = Number(process.env.POD_TEST_RECEIPTLESS_EXIT); break; }
     const name = flag("--name"), purpose = flag("--purpose");
-    state.offers.push({ name, purpose });
+    state.offers.push({ name, purpose, chatId });
     if (process.env.POD_TEST_LOST_RECEIPT) process.exitCode = 1;
     else reply({ offered: true, message: `Your owner now sees a card proposing ${name}.` });
     break;

@@ -1,6 +1,9 @@
 import { readFileSync } from "node:fs";
 import type { Project } from "./store";
 
+export const maxBotNameLength = 512;
+const projectBotPrefix = "pod-";
+
 function object(value: unknown, name: string): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error(`${name} must be an object`);
   return Object.fromEntries(Object.entries(value));
@@ -9,19 +12,61 @@ function string(value: unknown, name: string): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(`${name} must be a nonempty string`);
   return value;
 }
+export function projectId(value: unknown): string {
+  const id = string(value, "metadata.id");
+  if (id.length > maxBotNameLength - projectBotPrefix.length || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) {
+    throw new Error("metadata.id must be a lowercase hyphenated identifier that fits in an Orca bot name");
+  }
+  return id;
+}
+export function projectBotName(id: string, checkoutKey?: string) {
+  const suffix = checkoutKey ? `-${checkoutKey}` : "";
+  return `${projectBotPrefix}${projectId(id).slice(0, maxBotNameLength - projectBotPrefix.length - suffix.length)}${suffix}`;
+}
+export function orchestratorModel(value: unknown): string | undefined {
+  if (value === undefined) return;
+  const model = string(value, "spec.orchestrator.model");
+  if (model.length > 80 || model.startsWith("-") || /[\u0000-\u001f]/.test(model)) throw new Error("Invalid spec.orchestrator.model");
+  return model;
+}
+export function issueTitlePrefix(value: unknown): string | undefined {
+  if (value === undefined) return;
+  return string(value, "GitHub issueTitlePrefix");
+}
+export function workerConcurrency(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new Error("spec.execution.maxConcurrentWorkers must be a positive safe integer");
+  return value;
+}
+export function nextBeatPollAt(value: unknown, now = new Date()): string {
+  const match = typeof value === "string" ? /^(\d+)(s|m|h)$/.exec(value) : null;
+  const seconds = match ? Number(match[1]) * (match[2] === "h" ? 3600 : match[2] === "m" ? 60 : 1) : 0;
+  const next = new Date(now.getTime() + seconds * 1000);
+  if (!Number.isSafeInteger(seconds * 1000) || seconds < 1 || !Number.isFinite(next.getTime())) throw new Error("Invalid polling interval");
+  return next.toISOString();
+}
 export function readManifest(path: string): Project {
-  const parsed: unknown = Bun.YAML.parse(readFileSync(path, "utf8"));
+  return parseManifest(Bun.YAML.parse(readFileSync(path, "utf8")));
+}
+export function parseManifest(parsed: unknown): Project {
   const root = object(parsed, "manifest"), metadata = object(root.metadata, "metadata"), spec = object(root.spec, "spec");
   if ((root.apiVersion !== "pod/v1alpha1" && root.apiVersion !== "fleet/v1alpha1") || root.kind !== "Project") throw new Error("Expected apiVersion pod/v1alpha1 (or legacy fleet/v1alpha1) and kind Project");
-  const id = string(metadata.id, "metadata.id"), name = string(metadata.name, "metadata.name");
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) throw new Error("metadata.id must be a lowercase hyphenated identifier");
+  const id = projectId(metadata.id), name = string(metadata.name, "metadata.name");
   if (spec.reportsTo !== "atlas") throw new Error("spec.reportsTo must be atlas");
   const orchestrator = object(spec.orchestrator, "spec.orchestrator");
   for (const key of ["template", "version", "provider"]) string(orchestrator[key], `spec.orchestrator.${key}`);
+  orchestratorModel(orchestrator.model);
+  if (spec.beat !== undefined) {
+    const beat = object(spec.beat, "spec.beat");
+    if (beat.enabled === true || beat.pollingInterval !== undefined) nextBeatPollAt(beat.pollingInterval);
+  }
+  if (spec.integrations !== undefined) {
+    const integrations = object(spec.integrations, "spec.integrations");
+    if (integrations.github !== undefined) issueTitlePrefix(object(integrations.github, "spec.integrations.github").issueTitlePrefix);
+  }
   const policies = object(spec.policies, "spec.policies");
   for (const key of ["allowProductionDeploy", "allowProtectedBranchMerge", "allowCrossProjectAccess"]) if (typeof policies[key] !== "boolean") throw new Error(`spec.policies.${key} must be boolean`);
   const execution = object(spec.execution, "spec.execution");
-  if (!Number.isInteger(execution.maxConcurrentWorkers) || typeof execution.maxConcurrentWorkers !== "number" || execution.maxConcurrentWorkers < 1) throw new Error("spec.execution.maxConcurrentWorkers must be a positive integer");
+  workerConcurrency(execution.maxConcurrentWorkers);
   if (typeof execution.requireReview !== "boolean") throw new Error("spec.execution.requireReview must be boolean");
   const lifecycle = object(spec.lifecycle, "spec.lifecycle");
   if (typeof lifecycle.desiredState !== "string" || !["active", "paused", "archived"].includes(lifecycle.desiredState)) throw new Error("spec.lifecycle.desiredState must be active, paused, or archived");

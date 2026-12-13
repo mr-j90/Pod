@@ -32,7 +32,58 @@ Start the Orca app and check its local runtime.
 pod doctor
 ```
 
-### Add a project
+### Set up macOS approval signing
+
+Pod requires a Mac with a Secure Enclave to resolve approvals. From your macOS login session, build the helper with Swift and enroll a key once. Install the helper and enrollment under administrator ownership so a process running as your normal account cannot replace the trusted public key.
+
+```sh
+build_dir=$(mktemp -d)
+swiftc scripts/pod-approval.swift -o "$build_dir/pod-approval"
+"$build_dir/pod-approval" enroll > "$build_dir/approval-key.json"
+sudo install -d -o root -g wheel -m 0755 '/Library/Application Support/Pod'
+sudo install -o root -g wheel -m 0755 "$build_dir/pod-approval" '/Library/Application Support/Pod/pod-approval'
+sudo install -o root -g wheel -m 0644 "$build_dir/approval-key.json" '/Library/Application Support/Pod/approval-key.json'
+sudo -k
+```
+
+Keep the existing enrollment when updating the helper. A replacement key invalidates signatures made with the previous key. The enrollment holds a public key and a device-bound wrapped key reference. The Secure Enclave requires user presence for each signature. `pod approvals resolve` prompts for Touch ID or the login password whether you approve or reject. On a machine without the required macOS facilities, the decision fails and stays pending. [Apple Secure Enclave key protection](https://developer.apple.com/documentation/security/protecting-keys-with-the-secure-enclave)
+
+Pod verifies signatures using the root-owned public key. A signature binds the approval ID, project or Atlas, action, manifest hash, decision, and any checkout path and directory identity or Atlas MCP URL. SQLite stores the decision and signature. The guarantee depends on a trusted Pod runtime and enrollment. A process that controls the macOS UI, knows your password, or has administrator access may obtain consent or replace that trust. A database writer can still delete records or restore old valid decisions. A same-user database writer can alter cached provisioning resources and lifecycle state, including marking a project active. Sandboxing agents away from the Pod database is the boundary for protecting those records.
+
+Existing active projects continue to poll, dispatch, and report status. Redeploying the same manifest of an already-active project returns the recorded deployment as `unchanged` without requesting approval or calling Orca. A new deployment or a changed manifest requires a signed approval.
+
+### Deploy Atlas
+
+Start the Pod gateway from a local shell outside Orca so it can provision project coordinators. Use the same `POD_DB` for the gateway, the CLI, and the Orca bot chat. If you already run the gateway, use its config and listening port. For an Atlas-only gateway, create a private config with an empty principals array.
+
+```sh
+umask 077
+mkdir -p ~/.pod
+printf '%s\n' '{"principals":[]}' > ~/.pod/atlas-gateway.json
+pod gateway serve ~/.pod/atlas-gateway.json 8787
+```
+
+In a separate shell, preview the deployment and request approval. Atlas uses `http://127.0.0.1:8787/mcp` by default. If your gateway uses a different port, set `POD_ATLAS_MCP_URL` to its loopback MCP URL before requesting approval.
+
+```sh
+pod atlas deploy --dry-run
+pod atlas deploy
+pod approvals resolve <approval-id> approved
+```
+
+Replace `<approval-id>` with the `approvalId` from `pod atlas deploy` and confirm the macOS prompt. Ask an existing local Orca bot to run `pod atlas deploy` in its chat. Accept the Atlas card there with its proposed name and purpose. Run `pod atlas deploy` again to record Atlas's identity and configure its Pod tool. `pod status` shows Atlas's state and bot identity. Both commands report Atlas as degraded if the gateway fails its authenticated health check. Repeating deployment reuses the existing bot and tool. An owner-only file beside the database holds Atlas's gateway token. Atlas discovers deployed Pod projects automatically.
+
+### Add a project with Atlas
+
+In Atlas's Home Chat, give Atlas a Project manifest and the absolute path to an existing local checkout of the manifest's GitHub repository. Ask Atlas to propose the project with that path and show you the plan and approval ID. Approve it from your shell and confirm the macOS prompt.
+
+```sh
+pod approvals resolve <approval-id> approved
+```
+
+Ask Atlas to deploy the project. Pod uses the checkout in the approved plan. Accept the project bot card in Atlas's Home Chat, then ask Atlas to repeat the deployment. The project becomes active and appears in Atlas's portfolio status. The latest `deploy` approval for the registered manifest governs deployment. Atlas can request approval through Pod, and the operator resolves it with the CLI.
+
+### Add a project from the CLI
 
 Copy `projects/pod.yaml` to a new manifest such as `projects/my-project.yaml`. Edit these fields.
 
@@ -49,14 +100,14 @@ pod project plan projects/my-project.yaml
 pod project register projects/my-project.yaml
 ```
 
-Run deployment commands from the root of the project's local checkout, or set `POD_ORCA_REPO_PATH` to that checkout. Set the variable if you use the unlinked CLI from the Pod checkout.
+Request deployment approval from the root of the project's local checkout, or set `POD_ORCA_REPO_PATH` to that checkout. Set the variable before requesting approval if you use the unlinked CLI from the Pod checkout.
 
 ```sh
 pod project deploy my-project --dry-run
 pod approvals request my-project deploy
 ```
 
-Replace `APPROVAL_ID` with the `id` returned by the approval request.
+Replace `APPROVAL_ID` with the `id` returned by the approval request. Review the returned `repoPath`. Pod deploys from that checkout even when the deploy command runs from another directory. Request a fresh approval if you move or replace the checkout. A replacement at the same path gets its own Orca Run and bot card.
 
 ```sh
 pod approvals resolve APPROVAL_ID approved
@@ -143,7 +194,7 @@ Atlas can read `GET /v1/portfolio/status` for one briefing across its project in
 
 The same gateway command also serves stateless Streamable HTTP MCP at `http://127.0.0.1:8787/mcp`. Configure your MCP client to send the same `Authorization: Bearer <token>` header on every request. Requests with an Origin header are accepted only when it exactly matches the gateway's loopback origin; the HTTP Host must also match `127.0.0.1` and its listening port. Requests without an Origin are supported for local non-browser clients.
 
-Both roles can use `pod_list_projects` and `pod_get_project`. Atlas can call `pod_get_portfolio_status`. Project principals can use `pod_get_inbox`, `pod_send_message`, `pod_ack_message`, `pod_create_dependency`, and `pod_resolve_dependency`. The discovery and project tools retain their `fleet_*` aliases. All tools use the same authorization and policy checks as the gateway endpoints. Do not expose this local bearer-token service to an untrusted network.
+Both roles can use `pod_list_projects` and `pod_get_project`. Atlas can call `pod_get_portfolio_status`, `pod_propose_project` with a manifest object and optional absolute `repoPath`, and `pod_deploy_project` with a project `id`. The corresponding write endpoints are `POST /v1/projects/propose` with `{"manifest": {...}, "repoPath": "..."}` and `POST /v1/projects/<id>/deploy` with `{}` to use the approved path. A discovery Atlas can propose new projects that report to it. A scoped Atlas can propose and deploy existing projects within its configured scope. Deployment runs through the loopback gateway and posts the card in Atlas's Home Chat. Project principals can use `pod_get_inbox`, `pod_send_message`, `pod_ack_message`, `pod_create_dependency`, and `pod_resolve_dependency`. The discovery and project tools retain their `fleet_*` aliases. All tools use the same authorization and policy checks as the gateway endpoints. Do not expose this local bearer-token service to an untrusted network.
 
 ## Local coordination
 

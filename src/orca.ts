@@ -1,14 +1,16 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
-import type { DeploymentResources, ProjectBot, WorkerRun } from './store';
+import { lstat, open } from 'node:fs/promises';
+import { codexCheckoutRoots, validateGitCheckout, type Checkout } from './checkout';
+import { maxBotNameLength, orchestratorModel } from './core';
+import type { DeploymentResources, PersistentBot, ProjectBot, WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
 export type OrcaStatusRunner = () => Promise<string>;
-export type OrcaCommandRunner = (args: readonly string[]) => Promise<string>;
+export type OrcaCommandRunner = (args: readonly string[], chatId?: string) => Promise<string>;
 export type OrcaOperation = 'provisionProject' | 'ensureBot' | 'invokeBot' | 'ensureTask' | 'dispatchWorker' | 'ensureAutomation' | 'getExecutionStatus' | 'cancelExecution';
 
 export class OrcaAdapterError extends Error {
@@ -32,8 +34,9 @@ async function defaultRunner(): Promise<string> {
   return stdout;
 }
 
-async function defaultCommandRunner(args: readonly string[]): Promise<string> {
-  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca'), [...args], { timeout: 70_000, maxBuffer: 8 * 1024 * 1024 });
+async function defaultCommandRunner(args: readonly string[], chatId?: string): Promise<string> {
+  const env = chatId ? { ...process.env, ORCA_AGENT_SESSION_ID: chatId } : process.env;
+  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || (process.env.ORCA_DEV_REPO_ROOT ? 'orca-dev' : process.platform === 'linux' ? 'orca-ide' : 'orca'), [...args], { env, timeout: 70_000, maxBuffer: 8 * 1024 * 1024 });
   return stdout;
 }
 
@@ -51,9 +54,9 @@ export interface OrcaNativeConfig {
 export interface OrcaNativeReceipt { ok: true; result: Record<string, unknown> }
 export interface OrcaProject { id: string; name: string }
 export type ProjectResources = Required<Pick<DeploymentResources, 'repoId' | 'runId' | 'caller'>>;
-export type ProvisionInput = { projectId: string; repository: string; path: string };
-type BotOffer = { name: string; purpose: string; runId: string; does: string; reports: string; model?: string };
-type BotResult = Extract<ProjectBot, { state: 'active' | 'awaiting_owner_acceptance' }>;
+export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string };
+type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
+type BotResult = Exclude<PersistentBot, { state: 'requesting' }>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
 export const workerReport = '.pod-worker-result.json';
 
@@ -81,12 +84,17 @@ function field(value: Record<string, unknown>, key: string): string {
   return value[key];
 }
 
-async function commandResult(runner: OrcaCommandRunner, args: string[]): Promise<Record<string, unknown>> {
+async function commandResult(runner: OrcaCommandRunner, args: string[], chatId?: string): Promise<Record<string, unknown>> {
   let output: string;
-  try { output = await runner([...args, '--environment', 'local', '--json']); } catch (error) {
-    const stdout = (error as { stdout?: unknown }).stdout;
-    if (typeof stdout !== 'string' || !stdout.trim()) throw new OrcaAdapterError('unavailable', `Orca ${args.slice(0, 2).join(' ')} failed without a receipt; inspect Orca before retrying`);
-    output = stdout;
+  let failureCode: string | number | undefined;
+  try { output = await runner([...args, '--environment', 'local', '--json'], chatId); } catch (error) {
+    const { stdout, code } = error as { stdout?: unknown; code?: string | number };
+    failureCode = code;
+    output = typeof stdout === 'string' ? stdout : '';
+  }
+  if (!output.trim()) {
+    const notStarted = typeof failureCode === 'string' && /^(ENOENT|EACCES|ENOTDIR|ENOEXEC|E2BIG|EMFILE|ENFILE|ENOMEM)$/.test(failureCode);
+    throw new OrcaAdapterError('unavailable', `Orca ${args.slice(0, 2).join(' ')} failed without a receipt${notStarted ? `; command could not start (${failureCode})` : ''}`, notStarted ? 'command_not_started' : 'command_no_receipt');
   }
   let response: unknown;
   try { response = JSON.parse(output); } catch { throw new OrcaAdapterError('invalid_response', `Orca ${args.slice(0, 2).join(' ')} returned invalid JSON`); }
@@ -205,17 +213,23 @@ export class OrcaAdapter {
 
   private command(...args: string[]) { return commandResult(this.execute, args); }
 
-  async ensureBot(input: BotOffer, previous: ProjectBot | undefined, save: (bot?: ProjectBot) => void): Promise<BotResult> {
-    const { name, purpose, runId } = input;
+  async ensureBot(input: BotOffer & { runId: string }, previous: ProjectBot | undefined, save: (bot?: ProjectBot) => void): Promise<BotResult & { runId: string }> {
+    const { name, runId } = input;
     if (previous && (previous.name !== name || previous.runId !== runId)) throw new Error(`The Orca bot for ${name} is already linked to Run ${previous.runId}`);
+    const bot = await this.ensurePersistentBot(input, previous, progress => save(progress && { ...progress, runId }));
+    return { ...bot, runId };
+  }
+
+  async ensurePersistentBot(input: BotOffer, previous: PersistentBot | undefined, save: (bot?: PersistentBot) => void): Promise<BotResult> {
+    const { name, purpose } = input;
     const active = async (): Promise<Extract<BotResult, { state: 'active' }> | undefined> => {
       const roster = rows((await this.command('bot', 'list')).bots, 'bots');
       const matches = roster.filter(bot => bot.server === undefined && (previous?.state === 'active'
         ? bot.id === previous.id : field(bot, 'name').toLowerCase() === name.toLowerCase()));
       if (matches.length > 1 || (matches[0] && previous?.state !== 'active' && matches[0].specialty !== purpose)) {
-        throw new Error(`Orca bot name ${name} is already in use without the expected link to Run ${runId}`);
+        throw new Error(`Orca bot name ${name} is already in use with a different purpose`);
       }
-      if (matches[0]) return { name, runId, state: 'active', id: field(matches[0], 'id') };
+      if (matches[0]) return { name, state: 'active', id: field(matches[0], 'id') };
     };
     const existing = await active();
     if (existing) return existing;
@@ -223,14 +237,21 @@ export class OrcaAdapter {
     if (previous?.state === 'awaiting_owner_acceptance') return previous;
     if (previous?.state === 'requesting') throw new Error(`Orca bot offer outcome is unknown for ${name}. Inspect the Orca chat for its card.`);
 
-    const args = ['bot', 'create', '--offer', '--name', required(name, 'bot name'), '--purpose', required(purpose, 'bot purpose'),
+    const args = ['bot', 'create', '--offer', '--name', required(name, 'bot name', maxBotNameLength), '--purpose', required(purpose, 'bot purpose'),
       '--agent', 'codex', '--does', input.does, '--reports', input.reports];
-    if (input.model !== undefined) args.push('--model', required(input.model, 'bot model'));
+    const model = orchestratorModel(input.model);
+    if (model !== undefined) args.push('--model', model);
+    const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
     // The CLI gives the card no replay token. Save the request before submitting it.
-    save({ name, runId, state: 'requesting' });
+    save({ name, state: 'requesting' });
     let result: Record<string, unknown>;
-    try { result = await this.command(...args); } catch (error) {
-      if (error instanceof OrcaAdapterError && (error.code === 'unsupported' || error.receiptCode === 'invalid_argument' ||
+    try { result = await commandResult(this.execute, args, chatId); } catch (error) {
+      if (error instanceof OrcaAdapterError && error.receiptCode === 'command_no_receipt') {
+        const found = await active();
+        if (found) return found;
+        save();
+      }
+      if (error instanceof OrcaAdapterError && (error.code === 'unsupported' || error.receiptCode === 'invalid_argument' || error.receiptCode === 'command_not_started' ||
           error.message.endsWith("Run this from a bot's chat.") || error.message.endsWith('Run this from your chat in Orca.'))) save();
       throw error;
     }
@@ -241,25 +262,41 @@ export class OrcaAdapter {
       throw new OrcaAdapterError('unavailable', field(result, 'message'));
     }
     if (result.offered !== true) throw new OrcaAdapterError('invalid_response', 'Orca returned no bot offer outcome');
-    return { name, runId, state: 'awaiting_owner_acceptance', receipt: field(result, 'message') };
+    return { name, state: 'awaiting_owner_acceptance', receipt: field(result, 'message') };
   }
 
-  async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void): Promise<ProjectResources> {
-    const { projectId, repository } = input;
-    const path = await realpath(input.path);
-    const git = async (...args: string[]) => (await execFileAsync('git', ['-C', path, ...args], { timeout: 5000 })).stdout.trim();
-    const origin = await git('config', '--local', '--get', 'remote.origin.url');
-    const identity = /^https:\/\/github\.com\/([^/?#]+\/[^/?#]+)$|^(?:ssh:\/\/git@github\.com\/|git@github\.com:)([^/]+\/[^/]+)$/i.exec(origin);
-    if (await git('rev-parse', '--show-toplevel') !== path || (identity?.[1] ?? identity?.[2])?.replace(/\.git$/i, '').toLowerCase() !== repository.toLowerCase()) {
-      throw new Error(`POD_ORCA_REPO_PATH must name a checkout with a canonical GitHub origin for ${repository}`);
+  private async homeChat(botId: string) {
+    // Run provisioning uses the shell's native caller. Only the card uses the owner's Atlas chat.
+    const listing = await this.command('bot', 'chats', '--bot', required(botId, 'Atlas bot ID'));
+    const homes = rows(listing.chats, 'Atlas chats').filter(chat => chat.home === true && !chat.closed && (chat.homeOf ?? 'owner') === 'owner');
+    if (homes.length !== 1) throw new Error('Open Atlas’s Home Chat in Orca before deploying a project');
+    return required(field(homes[0]!, 'id'), 'Atlas chat ID');
+  }
+
+  async ensureBotTool(botId: string, name: string, argv: string[], beforeMutation: () => void) {
+    const tools = rows((await this.command('bot', 'tools', '--bot', botId)).own, 'bot tools');
+    const tool = tools.find(tool => tool.name === name);
+    if (tool) {
+      if (tool.detail !== argv.join(' ')) throw new Error(`Orca bot tool ${name} already has a different configuration`);
+      return;
     }
+    const source = argv.map(arg => /^[A-Za-z0-9_./:-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+    beforeMutation();
+    await this.command('bot', 'tools', 'add', source, '--name', name, '--bot', botId);
+  }
+
+  async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void, beforeMutation: () => void): Promise<ProjectResources> {
+    const { projectId, repository, path, checkoutKey } = input;
+    validateGitCheckout(input, repository);
+    const mutate = (...args: string[]) => { beforeMutation(); return this.command(...args); };
     const matches = rows((await this.command('repo', 'list')).repos, 'repos').filter(repo => repo.path === path || (record(repo.gitRemoteIdentity) && repo.gitRemoteIdentity.canonicalKey === `github.com/${repository.toLowerCase()}`));
     if (matches.length > 1 || (matches.length === 1 && matches[0].path !== path)) throw new Error(`Use the checkout already registered in Orca for ${repository}`);
-    const repo = matches[0] ?? entity((await this.command('repo', 'add', '--path', path, '--kind', 'git')).repo, 'repo');
+    const repo = matches[0] ?? entity((await mutate('repo', 'add', '--path', path, '--kind', 'git')).repo, 'repo');
     const repoId = field(repo, 'id');
     save({ repoId });
     const worktree = `id:${repoId}::${path}`;
-    const title = `Pod: ${projectId}`;
+    const suffix = checkoutKey ? ` [${checkoutKey}]` : '';
+    const title = `Pod: ${projectId}${suffix}`;
     const listTerminals = async () => {
       const listing = await this.command('terminal', 'list', '--worktree', worktree, '--include-visual-layouts');
       if (listing.truncated === true) throw new Error('Orca coordinator terminal listing was truncated');
@@ -273,10 +310,10 @@ export class OrcaAdapter {
     const tabIds = layouts === undefined && terminals.length === 0 ? [] : rows(layouts, 'terminal layouts').flatMap(layout => titledTabs(layout.root, title));
     const coordinators = terminals.filter(item => typeof item.tabId === 'string' && tabIds.includes(item.tabId));
     if (coordinators.length > 1) throw new Error(`Multiple Orca coordinator terminals match ${title}`);
-    const terminal = coordinators[0] ?? entity((await this.command('terminal', 'create', '--worktree', worktree, '--title', title)).terminal, 'terminal');
+    const terminal = coordinators[0] ?? entity((await mutate('terminal', 'create', '--worktree', worktree, '--title', title)).terminal, 'terminal');
     const caller = field(terminal, 'handle');
     save({ repoId, caller });
-    const objective = `Pod project ${projectId} (${repository.toLowerCase()})`;
+    const objective = `Pod project ${projectId} (${repository.toLowerCase()})${suffix}`;
     const runs = [];
     let cursor: string | undefined;
     do {
@@ -285,9 +322,9 @@ export class OrcaAdapter {
       cursor = typeof page.nextCursor === 'string' && page.nextCursor !== cursor ? page.nextCursor : undefined;
     } while (cursor);
     if (runs.length > 1) throw new Error(`Multiple Orca Runs match ${objective}`);
-    const run = runs[0] ?? entity((await this.command('orchestration', 'run-create', '--objective', objective, '--from', caller, '--full')).run, 'run');
+    const run = runs[0] ?? entity((await mutate('orchestration', 'run-create', '--objective', objective, '--from', caller, '--full')).run, 'run');
     const runId = field(run, 'id');
-    if (runs[0] && runs[0].coordinator_handle !== caller) await this.command('orchestration', 'run-use', '--id', runId, '--from', caller, '--full');
+    if (runs[0] && runs[0].coordinator_handle !== caller) await mutate('orchestration', 'run-use', '--id', runId, '--from', caller, '--full');
     const resources = { repoId, caller, runId };
     save(resources);
     return resources;
@@ -307,14 +344,10 @@ export class OrcaAdapter {
       return rows(JSON.parse(stdout), 'Codex MCP servers');
     };
     try {
-      const { stdout } = await execFileAsync('git', ['-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 5000 });
-      const repositoryRoot = dirname(stdout.trim());
-      const roots = [...new Set([path, repositoryRoot])];
-      for (const root of roots) {
-        if (await lstat(resolve(root, '.codex'), { throwIfNoEntry: false })) throw new Error('Pod workers require a checkout without project-level Codex configuration');
-      }
+      const roots = codexCheckoutRoots(path);
       codexArgs.push('-c', `projects={${roots.map(root => `${JSON.stringify(root)}={trust_level="trusted"}`).join(',')}}`);
-      if (model) codexArgs.push('--model', required(model, 'model', 80));
+      const validatedModel = orchestratorModel(model);
+      if (validatedModel !== undefined) codexArgs.push('--model', validatedModel);
       for (const server of await servers()) {
         const serverName = field(server, 'name');
         if (!/^[\w-]+$/.test(serverName)) throw new Error('Unexpected Codex MCP server name');

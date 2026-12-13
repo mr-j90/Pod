@@ -1,10 +1,200 @@
 import { test, expect } from 'bun:test';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, chmodSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { startGateway } from './gateway';
 import { deployProject } from './orchestrator';
-import { Store } from './store';
+import { manifestHash, Store } from './store';
+import { testSigner } from '../tests/fixtures/approval-signer';
+import { prepareCheckout } from '../tests/fixtures/provisioning/checkout';
+
+test('Atlas proposes a draft and deploys only the latest CLI-approved manifest', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pod-proposals-')));
+  const alphaCheckout = prepareCheckout(join(dir, 'alpha'), 'fixtures/alpha');
+  const betaCheckout = prepareCheckout(join(dir, 'beta'), 'fixtures/beta');
+  const previous = process.env.POD_DB;
+  const database = join(dir, 'pod.sqlite');
+  process.env.POD_DB = database;
+  const config = join(dir, 'config.json');
+  const alpha = 'a'.repeat(32), atlas = 'b'.repeat(32), scoped = 's'.repeat(32), other = 'o'.repeat(32);
+  const manifest = Bun.YAML.parse(readFileSync(resolve('tests/fixtures/provisioning/alpha.yaml'), 'utf8')) as Record<string, unknown>;
+  const signer = testSigner();
+  const store = new Store(database, signer);
+  let server: ReturnType<typeof startGateway> | undefined;
+  let accepted = false;
+  const calls: string[] = [];
+  const adapter: Parameters<typeof deployProject>[1] = {
+    async discoverCapabilities() {
+      calls.push('discover');
+      return { adapter: { health: true, discoverCapabilities: true, listProjects: true, provisionProject: true, ensureBot: true,
+        invokeBot: false, ensureTask: false, dispatchWorker: false, ensureAutomation: false, getExecutionStatus: false, cancelExecution: false }, runtimeCapabilities: [], appVersion: undefined };
+    },
+    async provisionProject(input) {
+      calls.push('provision');
+      expect(input).toMatchObject({ projectId: 'alpha', repository: 'fixtures/alpha', path: alphaCheckout });
+      return { repoId: 'repo-alpha', runId: 'run-alpha', caller: 'coordinator-alpha' };
+    },
+    async ensureBot({ name, runId, offerFromBot }, prior) {
+      calls.push('bot');
+      expect(offerFromBot).toBe('atlas-bot');
+      if (accepted) {
+        expect(prior?.state).toBe('awaiting_owner_acceptance');
+        return { name, runId, id: 'bot-alpha', state: 'active' };
+      }
+      return { name, runId, state: 'awaiting_owner_acceptance', receipt: 'alpha-offer' };
+    },
+    async ensureTask() { throw new Error('Unexpected task creation'); },
+    async dispatchWorker() { throw new Error('Unexpected worker dispatch'); },
+    async getExecutionStatus() { throw new Error('Unexpected execution status read'); },
+  };
+  const cli = (...args: string[]) => {
+    const result = Bun.spawnSync([process.execPath, resolve('tests/fixtures/pod-with-test-signer.ts'), ...args], { env: { ...process.env, POD_DB: database, ORCA_CLI_COMMAND: resolve('tests/fixtures/provisioning/orca.ts') } });
+    expect(result.stderr.toString()).toBe('');
+    expect(result.exitCode).toBe(0);
+    return JSON.parse(result.stdout.toString());
+  };
+  try {
+    const atlasUrl = 'http://127.0.0.1:8787/mcp';
+    store.resolveApproval(store.beginAtlasDeployment(atlasUrl).approvalId, 'approved');
+    store.beginAtlasDeployment(atlasUrl);
+    store.saveAtlasDeployment({ name: 'Atlas', id: 'atlas-bot', state: 'active' }, 'active');
+    const projectApprovals = () => store.approvals().filter(row => (row as { projectId: string | null }).projectId === 'alpha');
+    writeFileSync(config, JSON.stringify({ principals: [
+      { id: 'alpha', token: alpha, role: 'project', projects: ['alpha'] },
+      { id: 'atlas', token: atlas, role: 'atlas', projects: [], discoverProjects: true },
+      { id: 'scoped', token: scoped, role: 'atlas', projects: ['alpha'] },
+      { id: 'other-atlas', token: other, role: 'atlas', projects: [], discoverProjects: true },
+    ] }), { mode: 0o600 });
+    server = startGateway(config, 0, adapter, signer);
+    const base = `http://127.0.0.1:${server.port}`;
+    const post = (path: string, token: string, body: object) => fetch(`${base}${path}`, {
+      method: 'POST', proxy: false, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-03-26' }, body: JSON.stringify(body),
+    });
+    const rpc = async (token: string, method: string, params: object = {}) => {
+      const response = await post('/mcp', token, { jsonrpc: '2.0', id: 1, method, params });
+      return (await response.json()).result;
+    };
+    const tool = async (token: string, name: string, args: object = {}) => {
+      const result = await rpc(token, 'tools/call', { name, arguments: args });
+      return { error: result.isError, body: result.isError ? result.content[0].text : JSON.parse(result.content[0].text) };
+    };
+    const list = async (token: string) => (await rpc(token, 'tools/list')).tools.map(({ name }: { name: string }) => name);
+    const proposal = '/v1/projects/propose', deployment = '/v1/projects/alpha/deploy';
+    const deployInput = { repoPath: alphaCheckout };
+    for (const [name, path, input, args] of [
+      ['pod_propose_project', proposal, { manifest }, { manifest }],
+      ['pod_deploy_project', deployment, deployInput, { id: 'alpha', ...deployInput }],
+    ] as const) {
+      expect((await post(path, alpha, input)).status).toBe(403);
+      expect(await list(alpha)).not.toContain(name);
+      expect(await list(atlas)).toContain(name);
+      expect((await tool(alpha, name, args)).error).toBe(true);
+    }
+    expect((await post(proposal, atlas, { manifest: {} })).status).toBe(400);
+    expect(store.projects()).toEqual([]);
+    expect(projectApprovals()).toEqual([]);
+
+    const scopedProposal = { manifest, repoPath: alphaCheckout };
+    expect((await post(proposal, scoped, scopedProposal)).status).toBe(403);
+    expect((await tool(scoped, 'pod_propose_project', scopedProposal)).error).toBe(true);
+    const root = manifest as { spec: { orchestrator: object } };
+    for (const model of [42, '-flag', 'bad\nmodel', 'x'.repeat(513)]) {
+      const invalid = { ...manifest, spec: { ...root.spec, orchestrator: { ...root.spec.orchestrator, model } } };
+      expect((await post(proposal, atlas, { manifest: invalid, repoPath: alphaCheckout })).status).toBe(400);
+    }
+    const beta = { ...manifest, metadata: { id: 'beta', name: 'Beta' }, spec: { ...root.spec, integrations: { github: { repositories: ['fixtures/beta'] } } } };
+    const betaProposal = await post(proposal, atlas, { manifest: beta, repoPath: betaCheckout });
+    expect(betaProposal.status).toBe(201);
+    const { approvalId: betaApproval } = await betaProposal.json();
+    const betaDraft = store.project('beta');
+    cli('approvals', 'resolve', betaApproval, 'approved');
+    expect(store.db.query('SELECT repo_path AS repoPath, checkout_identity AS checkoutIdentity, state, signature FROM approvals WHERE id=?').get(betaApproval))
+      .toMatchObject({ repoPath: betaCheckout, checkoutIdentity: expect.any(String), state: 'approved', signature: expect.any(String) });
+    const changedBeta = { ...beta, metadata: { id: 'beta', name: 'Changed Beta' } };
+    for (const token of [scoped, other]) {
+      expect((await post(proposal, token, { manifest: changedBeta, repoPath: betaCheckout })).status).toBe(403);
+      expect((await tool(token, 'pod_propose_project', { manifest: changedBeta, repoPath: betaCheckout })).error).toBe(true);
+      expect((await post('/v1/projects/beta/deploy', token, { repoPath: betaCheckout })).status).toBe(403);
+      expect((await tool(token, 'pod_deploy_project', { id: 'beta' })).error).toBe(true);
+    }
+    expect(store.project('beta')).toEqual(betaDraft);
+    expect(calls).toEqual([]);
+
+    const proposed = await tool(atlas, 'pod_propose_project', scopedProposal);
+    expect(proposed.error).toBe(false);
+    const { approvalId } = proposed.body;
+    const hash = manifestHash(store.project('alpha')!.manifest);
+    expect(proposed.body).toMatchObject({ project: { id: 'alpha', state: 'draft' }, plan: { projectId: 'alpha', manifestHash: hash, repository: 'fixtures/alpha', path: alphaCheckout }, approvalId: expect.any(String) });
+    expect(projectApprovals()).toEqual([expect.objectContaining({ id: approvalId, projectId: 'alpha', action: 'deploy', state: 'pending', manifestHash: hash })]);
+    const refused = async (state: string) => {
+      const response = await post(deployment, atlas, deployInput);
+      expect(response.status).toBe(403);
+      expect((await response.json()).error).toContain(`(${state})`);
+      expect(calls).toEqual([]);
+      expect(store.provisioningRuns('alpha')).toEqual([]);
+    };
+
+    for (const token of [alpha, atlas]) {
+      expect((await post(`/v1/approvals/${approvalId}/resolve`, token, { decision: 'approved' })).status).toBe(404);
+      expect((await list(token)).filter((name: string) => name.includes('approval'))).toEqual([]);
+      expect((await tool(token, 'pod_resolve_approval', { id: approvalId, decision: 'approved' })).error).toBe(true);
+    }
+    expect(projectApprovals()[0]).toMatchObject({ state: 'pending' });
+    await refused('pending');
+    store.db.query("UPDATE approvals SET state='approved' WHERE id=?").run(approvalId);
+    const forged = await post(deployment, atlas, deployInput);
+    expect(forged.status).toBe(403);
+    expect((await forged.json()).error).toContain('approval signature');
+    expect((await tool(atlas, 'pod_deploy_project', { id: 'alpha' })).error).toBe(true);
+    expect(calls).toEqual([]);
+    store.db.query("UPDATE approvals SET state='pending' WHERE id=?").run(approvalId);
+    cli('approvals', 'resolve', approvalId, 'rejected');
+    await refused('rejected');
+
+    const { id: older } = cli('approvals', 'request', 'alpha', 'deploy');
+    cli('approvals', 'resolve', older, 'approved');
+    const { id: latest } = cli('approvals', 'request', 'alpha', 'deploy');
+    await refused('pending');
+    cli('approvals', 'resolve', latest, 'rejected');
+    await refused('rejected');
+
+    const revised = { ...manifest, metadata: { id: 'alpha', name: 'Revised Alpha' } };
+    const path = join(dir, 'revised.yaml');
+    writeFileSync(path, JSON.stringify(revised));
+    cli('project', 'register', path);
+    await refused('missing');
+    const request = await post(proposal, scoped, { manifest: revised, repoPath: alphaCheckout });
+    expect(request.status).toBe(201);
+    const { approvalId: currentApproval } = await request.json();
+    cli('approvals', 'resolve', currentApproval, 'approved');
+    expect((await post(deployment, scoped, { repoPath: resolve(dir, '..') })).status).toBe(403);
+    expect((await tool(scoped, 'pod_deploy_project', { id: 'alpha', repoPath: resolve(dir, '..') })).error).toBe(true);
+    expect(calls).toEqual([]);
+
+    const provision = () => tool(scoped, 'pod_deploy_project', { id: 'alpha' });
+    const waiting = await provision();
+    expect(waiting).toMatchObject({ error: false, body: { state: 'awaiting_owner_acceptance' } });
+    expect(store.project('alpha')?.state).toBe('awaiting_owner_acceptance');
+    expect(store.provisioningRuns('alpha')).toEqual([expect.objectContaining({ approvalId: currentApproval, state: 'awaiting_owner_acceptance' })]);
+    expect((await tool(atlas, 'pod_get_portfolio_status')).body.projects).toEqual([]);
+    accepted = true;
+    const active = await provision();
+    expect(active).toMatchObject({ error: false, body: { state: 'active' } });
+    expect(store.provisioningRuns('alpha')).toEqual([expect.objectContaining({ id: waiting.body.provisioningRunId, state: 'active' })]);
+    expect(await provision()).toEqual({ error: false, body: { ...active.body, unchanged: true } });
+    expect(calls).toEqual(['discover', 'provision', 'bot', 'discover', 'bot']);
+    expect((await tool(atlas, 'pod_get_portfolio_status')).body.projects).toEqual([
+      expect.objectContaining({ id: 'alpha', name: 'Revised Alpha', state: 'active', bot: { id: 'bot-alpha', state: 'active' } }),
+    ]);
+    expect((await post(proposal, atlas, { manifest, repoPath: alphaCheckout })).status).toBe(409);
+    expect(store.project('alpha')).toMatchObject({ name: 'Revised Alpha', state: 'active' });
+  } finally {
+    await server?.stop(true);
+    store.close();
+    if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test('Atlas discovers newly provisioned projects through the gateway', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pod-discovery-'));
@@ -13,13 +203,14 @@ test('Atlas discovers newly provisioned projects through the gateway', async () 
   process.env.POD_DB = database;
   const config = join(dir, 'config.json');
   const alpha = 'a'.repeat(32), atlas = 'b'.repeat(32), narrow = 'c'.repeat(32);
-  const store = new Store(database);
+  const store = new Store(database, testSigner());
   const register = (id: string, name: string, reportsTo = 'atlas') => store.register({ id, name, state: 'draft', manifest: JSON.stringify({
     spec: {
       reportsTo,
       lifecycle: { desiredState: 'active' },
       orchestrator: { template: 'project-orchestrator', version: '0.1.0', provider: 'codex' },
       integrations: { github: { repositories: [`example/${id}`] } },
+      execution: { maxConcurrentWorkers: 1 },
     },
   }) });
   let acceptBeta = false;
@@ -125,7 +316,7 @@ test('Atlas receives a consolidated portfolio briefing for its visible projects'
   const atlas = 'a'.repeat(32), scoped = 's'.repeat(32), beta = 'b'.repeat(32);
   const path = '/v1/portfolio/status';
   const toolName = 'pod_get_portfolio_status';
-  const store = new Store(database);
+  const store = new Store(database, testSigner());
   let server: ReturnType<typeof startGateway> | undefined;
   try {
     writeFileSync(config, JSON.stringify({ principals: [
