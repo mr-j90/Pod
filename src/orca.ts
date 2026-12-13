@@ -260,12 +260,20 @@ export class OrcaAdapter {
     save({ repoId });
     const worktree = `id:${repoId}::${path}`;
     const title = `Pod: ${projectId}`;
-    const terminalList = await this.command('terminal', 'list', '--worktree', worktree, '--include-visual-layouts');
-    if (terminalList.truncated === true) throw new Error('Orca coordinator terminal listing was truncated');
-    const tabIds = rows(terminalList.visualLayouts, 'terminal layouts').flatMap(layout => titledTabs(layout.root, title));
-    const terminals = rows(terminalList.terminals, 'terminals').filter(item => typeof item.tabId === 'string' && tabIds.includes(item.tabId));
-    if (terminals.length > 1) throw new Error(`Multiple Orca coordinator terminals match ${title}`);
-    const terminal = terminals[0] ?? entity((await this.command('terminal', 'create', '--worktree', worktree, '--title', title)).terminal, 'terminal');
+    const listTerminals = async () => {
+      const listing = await this.command('terminal', 'list', '--worktree', worktree, '--include-visual-layouts');
+      if (listing.truncated === true) throw new Error('Orca coordinator terminal listing was truncated');
+      return { terminals: rows(listing.terminals, 'terminals'), layouts: listing.visualLayouts };
+    };
+    let { terminals, layouts } = await listTerminals();
+    for (let retry = 0; retry < 2 && terminals.length > 0 && layouts === undefined; retry++) {
+      await Bun.sleep(100);
+      ({ terminals, layouts } = await listTerminals());
+    }
+    const tabIds = layouts === undefined && terminals.length === 0 ? [] : rows(layouts, 'terminal layouts').flatMap(layout => titledTabs(layout.root, title));
+    const coordinators = terminals.filter(item => typeof item.tabId === 'string' && tabIds.includes(item.tabId));
+    if (coordinators.length > 1) throw new Error(`Multiple Orca coordinator terminals match ${title}`);
+    const terminal = coordinators[0] ?? entity((await this.command('terminal', 'create', '--worktree', worktree, '--title', title)).terminal, 'terminal');
     const caller = field(terminal, 'handle');
     save({ repoId, caller });
     const objective = `Pod project ${projectId} (${repository.toLowerCase()})`;
