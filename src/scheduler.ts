@@ -1,4 +1,5 @@
 import { pollGithubIssues } from "./beat";
+import { pollingIntervalSeconds } from "./core";
 import { Store } from "./store";
 
 type Poller = typeof pollGithubIssues;
@@ -12,10 +13,9 @@ export async function tick(store: Store, options: { now?: Date; poll?: Poller; t
     const manifest: unknown = JSON.parse(project.manifest);
     const spec = record(record(manifest).spec), beat = record(spec.beat), github = record(record(spec.integrations).github);
     if (beat.enabled !== true || !Array.isArray(github.repositories)) continue;
-    const match = typeof beat.pollingInterval === "string" ? /^(\d+)(s|m|h)$/.exec(beat.pollingInterval) : null;
-    if (!match) { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid polling interval" }); continue; }
-    const seconds = Number(match[1]) * (match[2] === "h" ? 3600 : match[2] === "m" ? 60 : 1);
-    if (!Number.isSafeInteger(seconds) || seconds < 1) { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid polling interval" }); continue; }
+    let nextAt: string;
+    try { nextAt = new Date(now.getTime() + pollingIntervalSeconds(beat.pollingInterval) * 1000).toISOString(); }
+    catch { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid polling interval" }); continue; }
     for (const repo of github.repositories) {
       if (typeof repo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid repository" }); continue; }
       const source = `github:${repo}`;
@@ -26,7 +26,7 @@ export async function tick(store: Store, options: { now?: Date; poll?: Poller; t
       try {
         const result = await poll({ owner, repo: name, token: options.token, cursor: store.cursor(project.id, source) });
         store.ingestIssues(project.id, source, result.issues, result.cursor);
-        store.db.query("INSERT INTO beat_schedule VALUES (?, ?, ?) ON CONFLICT(project_id, source) DO UPDATE SET next_at=excluded.next_at").run(project.id, source, new Date(now.getTime() + seconds * 1000).toISOString());
+        store.db.query("INSERT INTO beat_schedule VALUES (?, ?, ?) ON CONFLICT(project_id, source) DO UPDATE SET next_at=excluded.next_at").run(project.id, source, nextAt);
         results.push({ projectId: project.id, source, status: "polled" });
       } catch (error) { results.push({ projectId: project.id, source, status: "failed", error: error instanceof Error ? error.message : String(error) }); }
     }

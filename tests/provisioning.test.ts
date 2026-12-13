@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -10,6 +10,7 @@ import { tick } from "../src/scheduler";
 import { Store } from "../src/store";
 import type { OrcaFixture } from "./fixtures/provisioning/orca";
 import { testSigner } from "./fixtures/approval-signer";
+import { prepareCheckout } from "./fixtures/provisioning/checkout";
 
 const fixtures = resolve(import.meta.dir, "fixtures/provisioning");
 const testCli = resolve(import.meta.dir, "fixtures/pod-with-test-signer.ts");
@@ -17,39 +18,33 @@ const template = { name: "project-orchestrator", version: "0.1.0" };
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "pod-provisioning-"));
-  const db = join(dir, "pod.sqlite"), stateFile = join(dir, "orca.json"), orca = join(dir, "orca");
+  const db = join(dir, "pod.sqlite"), stateFile = join(dir, "orca.json"), orca = join(fixtures, "orca.ts");
   const saveOrca = (state: OrcaFixture) => writeFileSync(stateFile, JSON.stringify(state));
   const orcaState = (): OrcaFixture => JSON.parse(readFileSync(stateFile, "utf8"));
   saveOrca({ repos: [], terminals: [], runs: [], offers: [], bots: [] });
-  writeFileSync(orca, '#!/bin/sh\nexec "$POD_TEST_BUN" "$POD_TEST_ORCA" "$@"\n', { mode: 0o700 });
   const cliEnv = (env: Record<string, string> = {}) => ({
-    ...process.env, POD_DB: db, ORCA_CLI_COMMAND: orca, POD_TEST_BUN: process.execPath,
-    POD_TEST_ORCA: join(fixtures, "orca.ts"), POD_TEST_ORCA_STATE: stateFile, ...env,
+    ...process.env, POD_DB: db, ORCA_CLI_COMMAND: orca, POD_ORCA_REPO_PATH: undefined, ...env,
   });
-  function cli(args: string[], env: Record<string, string> = {}) {
+  function cli(args: string[], env: Record<string, string> = {}, cwd?: string) {
     const result = spawnSync(process.execPath, [testCli, ...args], {
       encoding: "utf8",
-      env: cliEnv(env),
+      env: cliEnv(env), cwd,
     });
     if (result.error) throw result.error;
     return result;
   }
-  function json(args: string[], env?: Record<string, string>) {
-    const result = cli(args, env);
+  function json(args: string[], env?: Record<string, string>, cwd?: string) {
+    const result = cli(args, env, cwd);
     if (result.status !== 0) throw new Error(result.stderr || `pod exited with ${result.status}`);
     return JSON.parse(result.stdout);
   }
   function prepareRepo(id: string) {
-    const path = join(dir, id);
-    mkdirSync(path);
-    execFileSync("git", ["init", "-q", path]);
-    execFileSync("git", ["-C", path, "remote", "add", "origin", `https://github.com/fixtures/${id}.git`]);
-    return path;
+    return prepareCheckout(join(dir, id), `fixtures/${id}`);
   }
   function registerAndApprove(id: string, manifest = join(fixtures, `${id}.yaml`)) {
-    prepareRepo(id);
+    const repoPath = prepareRepo(id);
     expect(json(["project", "register", manifest])).toMatchObject({ id, state: "draft" });
-    const { id: approval } = json(["approvals", "request", id, "deploy"]);
+    const { id: approval } = json(["approvals", "request", id, "deploy"], { POD_ORCA_REPO_PATH: repoPath });
     json(["approvals", "resolve", approval, "approved"]);
   }
   const deploymentArgs = (id: string) => ["project", "deploy", id];
@@ -64,11 +59,48 @@ function fixture() {
   return { dir, db, cliEnv, prepareRepo, registerAndApprove, cli, json, deploymentArgs, deploymentEnv, accept, orcaState, saveOrca };
 }
 
+test("CLI deploy approvals show and bind the original checkout across working directories", () => {
+  const f = fixture();
+  try {
+    const checkout = f.prepareRepo("alpha");
+    const other = prepareCheckout(join(f.dir, "other"), "fixtures/alpha");
+    f.json(["project", "register", join(fixtures, "alpha.yaml")]);
+    const request = f.json(["approvals", "request", "alpha", "deploy"], {}, checkout);
+    expect(request.repoPath).toBe(checkout);
+    f.json(["approvals", "resolve", request.id, "approved"]);
+    const shell = { POD_TEST_SHELL: "1" };
+    expect(f.cli(f.deploymentArgs("alpha"), { ...shell, POD_ORCA_REPO_PATH: other }).stderr).toContain("differs from the approved");
+    expect(f.orcaState().repos).toEqual([]);
+    expect(f.cli(f.deploymentArgs("alpha"), shell, other).stderr).toContain("Run this from a bot's chat.");
+    expect(f.orcaState().repos).toEqual([{ id: "repo-alpha", path: checkout }]);
+
+    renameSync(checkout, join(f.dir, "moved"));
+    prepareCheckout(checkout, "fixtures/alpha");
+    expect(f.cli(f.deploymentArgs("alpha")).stderr).toContain("checkout differs from the approved");
+    expect(f.orcaState().offers).toEqual([]);
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
+test("the fake signer CLI requires an explicit temporary database and the fake Orca executable", () => {
+  const f = fixture();
+  try {
+    for (const env of [{ POD_DB: "" }, { ORCA_CLI_COMMAND: "orca" }, { POD_DB: join(f.dir, "..", "pod.sqlite") }]) {
+      const result = f.cli(["--help"], env);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(/test.*(database|Orca)/i);
+    }
+    const result = f.cli(["atlas", "mcp", join(f.dir, "other.sqlite")]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("test database");
+    expect(f.cli(["--help"]).status).toBe(0);
+  } finally { rmSync(f.dir, { recursive: true, force: true }); }
+});
+
 test("Atlas deploy waits for approval and owner acceptance, then reuses its bot and MCP tool", () => {
   const f = fixture();
   try {
     const args = ["atlas", "deploy"];
-    const offline = { ORCA_CLI_COMMAND: join(f.dir, "missing-orca") };
+    const offline = { POD_TEST_NO_ORCA: "1" };
     expect(f.json([...args, "--dry-run"], offline)).toMatchObject({ dryRun: true, mcpUrl: "http://127.0.0.1:8787/mcp" });
     expect(f.json(["approvals", "list"])).toEqual([]);
     expect(f.json(["status"]).atlas).toBeNull();
@@ -136,7 +168,7 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
     f.accept("Atlas");
     f.json(args);
 
-    await client.connect(new StdioClientTransport({ command: process.execPath, args: [testCli, "atlas", "mcp", f.db], env: proxyEnv }));
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [testCli, "atlas", "mcp", f.db], env: { ...proxyEnv, TMPDIR: tmpdir(), POD_DB: f.db, ORCA_CLI_COMMAND: join(fixtures, "orca.ts") } }));
     const call = async (name: string, args: Record<string, unknown> = {}) => {
       const result = await client.callTool({ name, arguments: args });
       expect(result.isError).toBe(false);
@@ -154,6 +186,9 @@ test("the installed Atlas tool reaches the gateway and posts the project offer i
     expect((await call("pod_get_portfolio_status")).projects).toEqual([
       { id: "alpha", name: "Alpha", state: "active", bot: { id: "bot-2", state: "active" }, workerStatus: {} },
     ]);
+    rmSync(`${f.db}.atlas-token`);
+    expect(f.json(args)).toMatchObject({ state: "active" });
+    expect((await call("pod_get_portfolio_status")).projects[0]).toMatchObject({ id: "alpha", state: "active" });
   } finally {
     await client.close();
     gateway.kill();
@@ -331,20 +366,23 @@ test("unknown template versions and unsupported offers fail before provisioning 
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });
 
-test("an unreadable offer receipt never creates a second card and still reconciles an accepted bot", () => {
+test("a receiptless offer can be retried or reconciled if the bot is already accepted", () => {
   const f = fixture();
   try {
     f.registerAndApprove("alpha");
     const args = f.deploymentArgs("alpha");
     expect(f.cli(args, f.deploymentEnv("alpha", { POD_TEST_SHELL: "1" })).stderr).toContain("Run this from a bot's chat.");
+    for (const exitCode of ["1", "0"]) {
+      expect(f.cli(args, f.deploymentEnv("alpha", { POD_TEST_RECEIPTLESS_EXIT: exitCode })).stderr).toContain("failed without a receipt");
+      expect(f.orcaState().offers).toEqual([]);
+    }
     expect(f.cli(args, f.deploymentEnv("alpha", { POD_TEST_LOST_RECEIPT: "1" })).stderr).toContain("failed without a receipt");
     const [offer] = f.orcaState().offers;
     expect(offer.name).toBeTruthy();
-    expect(f.cli(args, f.deploymentEnv("alpha")).stderr).toContain("Orca bot offer outcome is unknown");
-    expect(f.orcaState().offers).toEqual([offer]);
     f.accept(offer.name);
     expect(f.json(args, f.deploymentEnv("alpha"))).toMatchObject({
       state: "active", resources: { runId: "run-1", bot: { id: "bot-1", state: "active", runId: "run-1" } },
     });
+    expect(f.orcaState().offers).toEqual([offer]);
   } finally { rmSync(f.dir, { recursive: true, force: true }); }
 });

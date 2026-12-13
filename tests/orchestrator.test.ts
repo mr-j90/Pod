@@ -1,8 +1,13 @@
 import { expect, setSystemTime, spyOn, test } from "bun:test";
-import { dispatchIssues, deployProject, syncWorkers } from "../src/orchestrator";
-import { OrcaAdapterError, type OrcaAdapter } from "../src/orca";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseManifest } from "../src/core";
+import { dispatchIssues, deployProject, planProjectProposal, syncWorkers } from "../src/orchestrator";
+import { OrcaAdapter, OrcaAdapterError } from "../src/orca";
 import { Store } from "../src/store";
 import { testSigner } from "./fixtures/approval-signer";
+import { prepareCheckout } from "./fixtures/provisioning/checkout";
 
 function fixture() {
   const store = new Store(":memory:", testSigner());
@@ -102,35 +107,87 @@ test("partial Orca progress is retained on deployment failure", async () => {
   } finally { store.close(); }
 });
 
-test.each(["checkout", "offer", "activation"] as const)("a superseded deployment cannot proceed through %s", async stage => {
-  const { store, deploy, approve, adapter } = fixture();
+test.each([
+  ["repo list", []],
+  ["terminal list", ["repo add"]],
+  ["run-create", ["repo add", "terminal create"]],
+  ["run-use", ["repo add", "terminal create"]],
+  ["bot list", ["repo add", "terminal create", "orchestration run-create"]],
+  ["activation", ["repo add", "terminal create", "orchestration run-create", "bot create"]],
+  ["checkout replaced", []],
+  ["signature altered", ["repo add"]],
+] as const)("a deployment stops at %s before any further Orca mutation", async (stage, expected) => {
+  const dir = mkdtempSync(join(tmpdir(), "pod-checkpoint-"));
+  const { store } = fixture();
   try {
-    approve();
-    const provision = adapter.provisionProject;
+    const path = prepareCheckout(join(dir, "checkout"), "example/repo");
+    store.resolveApproval(store.requestApproval("a", "deploy", path), "approved");
     const supersede = () => {
-      const id = store.requestApproval("a", "deploy");
-      if (stage !== "checkout") store.resolveApproval(id, "rejected");
+      const id = store.requestApproval("a", "deploy", path);
+      if (stage !== "repo list") store.resolveApproval(id, "rejected");
     };
-    adapter.provisionProject = async (input, save) => {
-      const resources = await provision(input, save);
-      if (stage === "checkout") supersede();
-      return resources;
-    };
-    let posted = false;
-    adapter.ensureBot = async ({ name, runId }, _, save) => {
-      if (stage === "checkout") throw new Error("Unexpected bot reconciliation");
-      if (stage === "offer") supersede();
-      save({ name, runId, state: "requesting" });
-      posted = true;
-      if (stage === "activation") supersede();
-      return { name, runId, id: "bot", state: "active" };
-    };
-    await expect(deploy()).rejects.toBeInstanceOf(Error);
-    expect(store.provisioningRuns("a")[0]).toMatchObject({ state: "degraded", error: expect.stringContaining("superseded") });
+    const mutations: string[] = [];
+    let offered = false;
+    const reply = (result: object) => JSON.stringify({ ok: true, result });
+    const adapter = new OrcaAdapter(async () => reply({ app: { running: true }, runtime: { state: "ready", reachable: true,
+      capabilities: ["orchestration.contract.v1", "project-host-setup.v1", "bots.create.v1", "bots.create-offer-agent.v1"] } }), undefined, undefined, async args => {
+      const command = args.slice(0, 2).join(" ");
+      if (command === stage || (command === "orchestration run-list" && (stage === "run-create" || stage === "run-use"))) supersede();
+      switch (command) {
+        case "repo list": {
+          if (stage === "checkout replaced") { renameSync(path, join(dir, "moved")); prepareCheckout(path, "example/repo"); }
+          return reply({ repos: [] });
+        }
+        case "repo add": mutations.push(command); return reply({ repo: { id: "repo" } });
+        case "terminal list": {
+          if (stage === "signature altered") store.db.query("UPDATE approvals SET signature=NULL WHERE project_id='a'").run();
+          return reply({ terminals: [] });
+        }
+        case "terminal create": mutations.push(command); return reply({ terminal: { handle: "coordinator" } });
+        case "orchestration run-list": return reply({ runs: stage === "run-use" ? [{ id: "run", objective: "Pod project a (example/repo)", coordinator_handle: "old" }] : [] });
+        case "orchestration run-create": mutations.push(command); return reply({ run: { id: "run" } });
+        case "orchestration run-use": mutations.push(command); return reply({});
+        case "bot list": {
+          if (offered) supersede();
+          return reply({ bots: offered ? [{ id: "bot", name: "pod-a", specialty: "Coordinate approved Pod project work in Orca Run run." }] : [] });
+        }
+        case "bot create": mutations.push(command); offered = true; return reply({ offered: false, message: "Bot was accepted" });
+        default: throw new Error(`Unexpected Orca command ${command}`);
+      }
+    });
+    const error = stage === "checkout replaced" ? /checkout.*approved/i : stage === "signature altered" ? /approval signature/i : /superseded/i;
+    await expect(deployProject(store, adapter, "a", { repoPath: path })).rejects.toThrow(error);
+    expect(mutations).toEqual([...expected]);
     expect(store.project("a")?.state).toBe("degraded");
-    expect(posted).toBe(stage === "activation");
-    if (stage !== "activation") expect(JSON.parse(store.provisioningRuns("a")[0]!.resources).bot).toBeUndefined();
-  } finally { store.close(); }
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test.each([
+  ["model length", "orchestrator", "model", "m".repeat(81), /model/],
+  ["model format", "orchestrator", "model", "-flag", /model/],
+  ["model type", "orchestrator", "model", 42, /model/],
+  ["issue title prefix", "github", "issueTitlePrefix", 42, /issueTitlePrefix/],
+  ["empty issue title prefix", "github", "issueTitlePrefix", " ", /issueTitlePrefix/],
+  ["Beat interval", "beat", "pollingInterval", "soon", /polling interval/i],
+  ["zero Beat interval", "beat", "pollingInterval", "0m", /polling interval/i],
+  ["concurrency bound", "execution", "maxConcurrentWorkers", Number.MAX_SAFE_INTEGER + 1, /concurrency|ConcurrentWorkers/],
+  ["zero concurrency", "execution", "maxConcurrentWorkers", 0, /concurrency|ConcurrentWorkers/],
+  ["checkout file", "checkout", "file", null, /checkout directory/i],
+  ["non-Git checkout directory", "checkout", "directory", null, /git checkout/i],
+] as const)("a proposal rejects invalid %s", (_, section, key, value, diagnostic) => {
+  const dir = mkdtempSync(join(tmpdir(), "pod-validation-"));
+  try {
+    const manifest = Bun.YAML.parse(readFileSync(join(import.meta.dir, "fixtures/provisioning/alpha.yaml"), "utf8")) as { spec: Record<string, Record<string, unknown>> };
+    let checkout = prepareCheckout(join(dir, "repo"), "fixtures/alpha");
+    if (section === "checkout") {
+      checkout = key === "directory" ? dir : join(dir, "file");
+      if (key === "file") writeFileSync(checkout, "fixture");
+    } else {
+      const target = section === "github" ? manifest.spec.integrations!.github as Record<string, unknown> : manifest.spec[section]!;
+      target[key] = value;
+    }
+    expect(() => planProjectProposal(parseManifest(manifest), checkout)).toThrow(diagnostic);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("unsupported provisioning is explicit and makes no provision call", async () => {

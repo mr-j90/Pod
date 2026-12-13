@@ -8,6 +8,7 @@ import { startGateway } from "./gateway";
 import { tick } from "./scheduler";
 import { deployProject, dispatchIssues, listWorkers, syncWorkers } from "./orchestrator";
 import { deployAtlas, runAtlasMcp } from "./atlas";
+import { resolveCheckout } from "./checkout";
 import type { ApprovalSigner } from "./approvals";
 
 const help = `Usage: pod [--help] [--version] [--json] <command>
@@ -121,7 +122,11 @@ export async function runCli(args = process.argv.slice(2), approvalSigner?: Appr
             case "messages expire": requireCount(4); store.finishMessage(arg(2), arg(3), "expired"); output({ expired: arg(2) }); break;
             case "messages ack": requireCount(4); store.ack(arg(2), arg(3)); output({ acknowledged: arg(2) }); break;
             case "dependencies create": { requireCount(5); const { created } = store.dependency(arg(2), arg(3), arg(4)); output({ created }); break; }
-            case "approvals request": requireCount(4); output({ id: store.requestApproval(arg(2), arg(3)) }); break;
+            case "approvals request": {
+              requireCount(4);
+              const action = arg(3), checkout = action === "deploy" ? resolveCheckout() : undefined;
+              output({ id: store.requestApproval(arg(2), action, checkout), ...(checkout ? { repoPath: checkout.path } : {}) }); break;
+            }
             case "approvals list": requireCount(2); output(store.approvals()); break;
             case "approvals resolve": { requireCount(4); const decision = arg(3); if (decision !== "approved" && decision !== "rejected") throw new Error("Decision must be approved or rejected"); store.resolveApproval(arg(2), decision); output({ id: arg(2), decision }); break; }
             case "audit list": requireCount(2); output(store.auditLog()); break;

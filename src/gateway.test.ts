@@ -6,9 +6,12 @@ import { startGateway } from './gateway';
 import { deployProject } from './orchestrator';
 import { manifestHash, Store } from './store';
 import { testSigner } from '../tests/fixtures/approval-signer';
+import { prepareCheckout } from '../tests/fixtures/provisioning/checkout';
 
 test('Atlas proposes a draft and deploys only the latest CLI-approved manifest', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'pod-proposals-')));
+  const alphaCheckout = prepareCheckout(join(dir, 'alpha'), 'fixtures/alpha');
+  const betaCheckout = prepareCheckout(join(dir, 'beta'), 'fixtures/beta');
   const previous = process.env.POD_DB;
   const database = join(dir, 'pod.sqlite');
   process.env.POD_DB = database;
@@ -28,7 +31,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     },
     async provisionProject(input) {
       calls.push('provision');
-      expect(input).toMatchObject({ projectId: 'alpha', repository: 'fixtures/alpha', path: dir });
+      expect(input).toMatchObject({ projectId: 'alpha', repository: 'fixtures/alpha', path: alphaCheckout });
       return { repoId: 'repo-alpha', runId: 'run-alpha', caller: 'coordinator-alpha' };
     },
     async ensureBot({ name, runId, offerFromBot }, prior) {
@@ -45,7 +48,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     async getExecutionStatus() { throw new Error('Unexpected execution status read'); },
   };
   const cli = (...args: string[]) => {
-    const result = Bun.spawnSync([process.execPath, resolve('tests/fixtures/pod-with-test-signer.ts'), ...args], { env: { ...process.env, POD_DB: database } });
+    const result = Bun.spawnSync([process.execPath, resolve('tests/fixtures/pod-with-test-signer.ts'), ...args], { env: { ...process.env, POD_DB: database, ORCA_CLI_COMMAND: resolve('tests/fixtures/provisioning/orca.ts') } });
     expect(result.stderr.toString()).toBe('');
     expect(result.exitCode).toBe(0);
     return JSON.parse(result.stdout.toString());
@@ -77,7 +80,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     };
     const list = async (token: string) => (await rpc(token, 'tools/list')).tools.map(({ name }: { name: string }) => name);
     const proposal = '/v1/projects/propose', deployment = '/v1/projects/alpha/deploy';
-    const deployInput = { repoPath: dir };
+    const deployInput = { repoPath: alphaCheckout };
     for (const [name, path, input, args] of [
       ['pod_propose_project', proposal, { manifest }, { manifest }],
       ['pod_deploy_project', deployment, deployInput, { id: 'alpha', ...deployInput }],
@@ -91,23 +94,28 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     expect(store.projects()).toEqual([]);
     expect(projectApprovals()).toEqual([]);
 
-    const scopedProposal = { manifest, repoPath: dir };
+    const scopedProposal = { manifest, repoPath: alphaCheckout };
     expect((await post(proposal, scoped, scopedProposal)).status).toBe(403);
     expect((await tool(scoped, 'pod_propose_project', scopedProposal)).error).toBe(true);
     const root = manifest as { spec: { orchestrator: object } };
     for (const model of [42, '-flag', 'bad\nmodel', 'x'.repeat(513)]) {
       const invalid = { ...manifest, spec: { ...root.spec, orchestrator: { ...root.spec.orchestrator, model } } };
-      expect((await post(proposal, atlas, { manifest: invalid, repoPath: dir })).status).toBe(400);
+      expect((await post(proposal, atlas, { manifest: invalid, repoPath: alphaCheckout })).status).toBe(400);
     }
-    const beta = { ...manifest, metadata: { id: 'beta', name: 'Beta' } };
-    const betaDraft = { id: 'beta', name: 'Original', manifest: JSON.stringify(beta), state: 'draft' as const };
-    store.register(betaDraft);
-    store.resolveApproval(store.requestApproval('beta', 'deploy'), 'approved');
+    const beta = { ...manifest, metadata: { id: 'beta', name: 'Beta' }, spec: { ...root.spec, integrations: { github: { repositories: ['fixtures/beta'] } } } };
+    const betaProposal = await post(proposal, atlas, { manifest: beta, repoPath: betaCheckout });
+    expect(betaProposal.status).toBe(201);
+    const { approvalId: betaApproval } = await betaProposal.json();
+    const betaDraft = store.project('beta');
+    cli('approvals', 'resolve', betaApproval, 'approved');
+    expect(store.db.query('SELECT repo_path AS repoPath, checkout_identity AS checkoutIdentity, state, signature FROM approvals WHERE id=?').get(betaApproval))
+      .toMatchObject({ repoPath: betaCheckout, checkoutIdentity: expect.any(String), state: 'approved', signature: expect.any(String) });
+    const changedBeta = { ...beta, metadata: { id: 'beta', name: 'Changed Beta' } };
     for (const token of [scoped, other]) {
-      expect((await post(proposal, token, { manifest: beta, repoPath: dir })).status).toBe(403);
-      expect((await tool(token, 'pod_propose_project', { manifest: beta, repoPath: dir })).error).toBe(true);
-      expect((await post('/v1/projects/beta/deploy', token, deployInput)).status).toBe(403);
-      expect((await tool(token, 'pod_deploy_project', { id: 'beta', ...deployInput })).error).toBe(true);
+      expect((await post(proposal, token, { manifest: changedBeta, repoPath: betaCheckout })).status).toBe(403);
+      expect((await tool(token, 'pod_propose_project', { manifest: changedBeta, repoPath: betaCheckout })).error).toBe(true);
+      expect((await post('/v1/projects/beta/deploy', token, { repoPath: betaCheckout })).status).toBe(403);
+      expect((await tool(token, 'pod_deploy_project', { id: 'beta' })).error).toBe(true);
     }
     expect(store.project('beta')).toEqual(betaDraft);
     expect(calls).toEqual([]);
@@ -116,7 +124,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     expect(proposed.error).toBe(false);
     const { approvalId } = proposed.body;
     const hash = manifestHash(store.project('alpha')!.manifest);
-    expect(proposed.body).toMatchObject({ project: { id: 'alpha', state: 'draft' }, plan: { projectId: 'alpha', manifestHash: hash, repository: 'fixtures/alpha', path: dir }, approvalId: expect.any(String) });
+    expect(proposed.body).toMatchObject({ project: { id: 'alpha', state: 'draft' }, plan: { projectId: 'alpha', manifestHash: hash, repository: 'fixtures/alpha', path: alphaCheckout }, approvalId: expect.any(String) });
     expect(projectApprovals()).toEqual([expect.objectContaining({ id: approvalId, projectId: 'alpha', action: 'deploy', state: 'pending', manifestHash: hash })]);
     const refused = async (state: string) => {
       const response = await post(deployment, atlas, deployInput);
@@ -155,7 +163,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     writeFileSync(path, JSON.stringify(revised));
     cli('project', 'register', path);
     await refused('missing');
-    const request = await post(proposal, scoped, { manifest: revised, repoPath: dir });
+    const request = await post(proposal, scoped, { manifest: revised, repoPath: alphaCheckout });
     expect(request.status).toBe(201);
     const { approvalId: currentApproval } = await request.json();
     cli('approvals', 'resolve', currentApproval, 'approved');
@@ -178,7 +186,7 @@ test('Atlas proposes a draft and deploys only the latest CLI-approved manifest',
     expect((await tool(atlas, 'pod_get_portfolio_status')).body.projects).toEqual([
       expect.objectContaining({ id: 'alpha', name: 'Revised Alpha', state: 'active', bot: { id: 'bot-alpha', state: 'active' } }),
     ]);
-    expect((await post(proposal, atlas, { manifest })).status).toBe(409);
+    expect((await post(proposal, atlas, { manifest, repoPath: alphaCheckout })).status).toBe(409);
     expect(store.project('alpha')).toMatchObject({ name: 'Revised Alpha', state: 'active' });
   } finally {
     await server?.stop(true);
@@ -202,6 +210,7 @@ test('Atlas discovers newly provisioned projects through the gateway', async () 
       lifecycle: { desiredState: 'active' },
       orchestrator: { template: 'project-orchestrator', version: '0.1.0', provider: 'codex' },
       integrations: { github: { repositories: [`example/${id}`] } },
+      execution: { maxConcurrentWorkers: 1 },
     },
   }) });
   let acceptBeta = false;

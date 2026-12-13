@@ -145,11 +145,11 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
         return store.db.transaction(() => {
           const existing = store.project(project.id);
           if ((!existing && !principal.discoverProjects) || (existing && !projectInScope(existing, principal)) || !projectInScope(project, principal)) return reply({ error: 'Forbidden' }, 403);
-          let plan: ReturnType<typeof planProjectProposal>;
-          try { plan = planProjectProposal(project, input.data.repoPath); }
+          let proposal: ReturnType<typeof planProjectProposal>;
+          try { proposal = planProjectProposal(project, input.data.repoPath); }
           catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid deployment plan' }, 400); }
-          const approvalId = store.propose(project, plan.path);
-          return reply({ project: projectSummary(project), plan, approvalId }, 201);
+          const approvalId = store.propose(project, proposal.checkout);
+          return reply({ project: projectSummary(project), plan: proposal.plan, approvalId }, 201);
         }).immediate();
       } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Proposal rejected' }, 409); }
       finally { store.close(); }

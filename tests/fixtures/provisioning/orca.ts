@@ -1,3 +1,4 @@
+#!/usr/bin/env bun
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 
@@ -15,6 +16,7 @@ export type OrcaFixture = {
 };
 
 const args = process.argv.slice(2);
+if (process.env.POD_TEST_NO_ORCA) throw new Error("Unexpected fake Orca command");
 const flag = (name: string) => args[args.indexOf(name) + 1];
 const file = process.env.POD_TEST_ORCA_STATE!;
 const state: OrcaFixture = JSON.parse(readFileSync(file, "utf8"));
@@ -97,6 +99,7 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
       reject("invalid_argument", "Run this from a bot's chat.");
       break;
     }
+    if (process.env.POD_TEST_RECEIPTLESS_EXIT) { process.exitCode = Number(process.env.POD_TEST_RECEIPTLESS_EXIT); break; }
     const name = flag("--name"), purpose = flag("--purpose");
     state.offers.push({ name, purpose, chatId });
     if (process.env.POD_TEST_LOST_RECEIPT) process.exitCode = 1;

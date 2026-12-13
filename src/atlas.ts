@@ -57,9 +57,10 @@ export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discove
     await requireCapabilities(orca, 'ensureBot');
     bot = await orca.ensurePersistentBot(atlas, bot, progress => { bot = progress; store.saveAtlasDeployment(bot); });
     if (bot.state === 'active') {
-      store.saveAtlasDeployment(bot);
+      const accepted = bot;
+      store.saveAtlasDeployment(accepted);
       ensureAtlasToken(store.path);
-      await orca.ensureBotTool(bot.id, 'pod', [process.execPath, resolve(import.meta.dir, 'cli.ts'), 'atlas', 'mcp', resolve(store.path)]);
+      await orca.ensureBotTool(accepted.id, 'pod', [process.execPath, resolve(import.meta.dir, 'cli.ts'), 'atlas', 'mcp', resolve(store.path)], () => store.saveAtlasDeployment(accepted));
     }
     return store.saveAtlasDeployment(bot, bot.state);
   } catch (error) {
@@ -75,11 +76,12 @@ export async function runAtlasMcp(database: string, approvalSigner?: ApprovalSig
   finally { store.close(); }
   if (!atlas) throw new Error('Deploy Atlas before starting its Pod MCP tool');
   const mcpUrl = loopbackMcpUrl(atlas.mcpUrl);
-  const token = readAtlasToken(database);
-  if (!token) throw new Error('Atlas token is missing');
+  if (!readAtlasToken(database)) throw new Error('Atlas token is missing');
   const transport = new StdioServerTransport();
   transport.onmessage = async message => {
     try {
+      const token = readAtlasToken(database);
+      if (!token) throw new Error('Atlas token is missing');
       const response = await fetch(mcpUrl, {
         method: 'POST', redirect: 'error', proxy: false, headers: { Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify(message),

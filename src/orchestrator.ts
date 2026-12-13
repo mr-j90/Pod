@@ -1,12 +1,13 @@
 import { resolve } from "node:path";
-import { realpathSync } from "node:fs";
-import { orchestratorModel } from "./core";
+import { resolveCheckout, validateGitCheckout } from "./checkout";
+import { issueTitlePrefix, orchestratorModel, pollingIntervalSeconds, workerConcurrency } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
 import { manifestHash, type DeploymentResources, type Project, type Store } from "./store";
 
 type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensureBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
 
 type ProjectSpec = {
+  beat?: { enabled?: boolean; pollingInterval?: string };
   lifecycle?: { desiredState?: string };
   orchestrator?: { template?: string; version?: string; provider?: string; model?: string };
   integrations?: { github?: { repositories?: string[]; issueTitlePrefix?: string } };
@@ -58,12 +59,21 @@ function requireActiveCodex(spec: ProjectSpec) {
   if (spec.lifecycle?.desiredState !== "active" || spec.orchestrator?.provider !== "codex") throw new OrcaAdapterError("unsupported", "Deployment requires a Codex orchestrator and desired state active");
 }
 
+function deploymentSettings(spec: ProjectSpec) {
+  requireActiveCodex(spec);
+  issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
+  workerConcurrency(spec.execution?.maxConcurrentWorkers);
+  if (spec.beat?.enabled || spec.beat?.pollingInterval !== undefined) pollingIntervalSeconds(spec.beat.pollingInterval);
+  return { repository: repositoryFor(spec), model: orchestratorModel(spec.orchestrator?.model) };
+}
+
 export function planProjectProposal(project: Project, repoPath?: string) {
   const spec = specFor(project);
-  requireActiveCodex(spec);
-  orchestratorModel(spec.orchestrator?.model);
+  const { repository } = deploymentSettings(spec);
   const plan = deploymentPlan(project, resolveTemplate(spec), repoPath);
-  return { ...plan, path: realpathSync(plan.path), repository: repositoryFor(spec) };
+  const checkout = resolveCheckout(plan.path);
+  validateGitCheckout(checkout, repository);
+  return { plan: { ...plan, path: checkout.path, repository }, checkout };
 }
 
 export async function deployProject(store: Store, adapter: Adapter, target: string | Project, options: { dryRun?: boolean; repoPath?: string; offerFromBot?: string } = {}) {
@@ -75,31 +85,29 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   const plan = deploymentPlan(project, resolvedTemplate, options.repoPath);
   const { template } = plan;
   if (options.dryRun) return { ...plan, repository: repositoryFor(spec), dryRun: true };
-  const fromAtlas = options.offerFromBot !== undefined;
-  const { run, unchanged, approvedPath } = store.beginDeployment(project, {
-    requestedPath: !fromAtlas || options.repoPath ? plan.path : undefined, requireApprovedPath: fromAtlas,
-  });
+  const reservation = store.beginDeployment(project, options.repoPath ?? (options.offerFromBot === undefined ? process.env.POD_ORCA_REPO_PATH : undefined));
+  const { run, unchanged } = reservation;
   let resources: DeploymentResources = JSON.parse(run.resources);
   const deployment = { projectId: id, template, unchanged, provisioningRunId: run.id };
-  if (unchanged) return { ...deployment, state: run.state, resources };
+  if (reservation.unchanged) return { ...deployment, state: run.state, resources };
+  const { approvedCheckout } = reservation;
+  const beforeMutation = () => store.assertDeploymentApproval(run);
   try {
-    requireActiveCodex(spec);
-    const repository = repositoryFor(spec);
-    const model = orchestratorModel(spec.orchestrator?.model);
-    const path = approvedPath ?? plan.path;
+    const { repository, model } = deploymentSettings(spec);
+    const { path } = approvedCheckout;
     await requireCapabilities(adapter, "provisionProject", "ensureBot");
-    if (approvedPath && resources.repoPath !== approvedPath) resources = { bot: resources.bot };
+    if (resources.repoPath !== path) resources = { bot: resources.bot };
     let runId = resources.runId;
     if (!resources.repoId || !resources.caller || !runId) {
-      const provisioned = await adapter.provisionProject({ projectId: id, repository, path }, progress => {
+      const provisioned = await adapter.provisionProject({ projectId: id, repository, ...approvedCheckout }, progress => {
         resources = { ...resources, ...progress };
         store.saveProvisioning(run, resources);
-      });
-      resources = { ...resources, ...provisioned, ...(approvedPath ? { repoPath: path } : {}) };
+      }, beforeMutation);
+      resources = { ...resources, ...provisioned, repoPath: path };
       runId = provisioned.runId;
       store.saveProvisioning(run, resources);
     }
-    store.assertDeploymentApproval(run);
+    beforeMutation();
     const bot = await adapter.ensureBot({
       name: `pod-${id}`, runId, does, reports, model, offerFromBot: options.offerFromBot,
       purpose: `Coordinate approved Pod project work in Orca Run ${runId}.`,
@@ -138,10 +146,9 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
   if (project.state !== "active" || deployment?.state !== "active" || deployment.manifestHash !== manifestHash(project.manifest)) throw new Error(`Dispatch requires an active deployment of ${id}`);
   const spec = specFor(project);
   const repository = repositoryFor(spec);
-  const prefix = spec.integrations?.github?.issueTitlePrefix;
-  if (prefix !== undefined && (typeof prefix !== "string" || !prefix.trim())) throw new Error("GitHub issueTitlePrefix must be a nonempty string");
-  const limit = spec.execution?.maxConcurrentWorkers;
-  if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid worker concurrency limit");
+  const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
+  const limit = workerConcurrency(spec.execution?.maxConcurrentWorkers);
+  const model = orchestratorModel(spec.orchestrator?.model);
   const resources = JSON.parse(deployment.resources) as ProjectResources;
   await syncWorkers(store, adapter, id);
   await requireCapabilities(adapter, "ensureTask", "dispatchWorker");
@@ -167,7 +174,7 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
     try {
       const taskId = reservation.taskId ?? await adapter.ensureTask(resources, { title, spec: task });
       if (!reservation.taskId) store.recordNativeTask(reservation.id, taskId);
-      const worker = await adapter.dispatchWorker(resources, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, spec.orchestrator?.model, reservation.retryOf);
+      const worker = await adapter.dispatchWorker(resources, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, model, reservation.retryOf);
       store.startWorker(reservation.id, worker.dispatchId, worker.worktree);
     } catch (error) {
       store.settleWorker(reservation.id, error instanceof OrcaAdapterError && error.code === "worker_preflight" ? "queued" : "unknown", { error: error instanceof Error ? error.message : String(error) });

@@ -11,11 +11,13 @@ export type ApprovalSubject = {
   manifestHash: string | null;
   repoPath: string | null;
   mcpUrl: string | null;
+  checkoutIdentity: string | null;
 };
 export type ApprovalSigner = { sign(payload: string): string; verify(payload: string, signature: string): boolean };
 
-export function approvalPayload({ id, projectId, action, manifestHash, repoPath, mcpUrl }: ApprovalSubject, decision: ApprovalDecision) {
-  return JSON.stringify({ version: "pod.approval.v1", id, projectId, action, manifestHash, repoPath, mcpUrl, decision });
+export function approvalPayload({ id, projectId, action, manifestHash, repoPath, mcpUrl, checkoutIdentity }: ApprovalSubject, decision: ApprovalDecision) {
+  return JSON.stringify({ version: "pod.approval.v1", id, projectId, action, manifestHash, repoPath, mcpUrl, decision,
+    ...(checkoutIdentity === null ? {} : { checkoutIdentity }) });
 }
 
 export function verifyApprovalSignature(publicKey: KeyObject, payload: string, signature: string) {

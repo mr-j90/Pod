@@ -12,8 +12,22 @@ function string(value: unknown, name: string): string {
 export function orchestratorModel(value: unknown): string | undefined {
   if (value === undefined) return;
   const model = string(value, "spec.orchestrator.model");
-  if (model.length > 512 || model.startsWith("-") || /[\u0000-\u001f]/.test(model)) throw new Error("Invalid spec.orchestrator.model");
+  if (model.length > 80 || model.startsWith("-") || /[\u0000-\u001f]/.test(model)) throw new Error("Invalid spec.orchestrator.model");
   return model;
+}
+export function issueTitlePrefix(value: unknown): string | undefined {
+  if (value === undefined) return;
+  return string(value, "GitHub issueTitlePrefix");
+}
+export function workerConcurrency(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new Error("spec.execution.maxConcurrentWorkers must be a positive safe integer");
+  return value;
+}
+export function pollingIntervalSeconds(value: unknown): number {
+  const match = typeof value === "string" ? /^(\d+)(s|m|h)$/.exec(value) : null;
+  const seconds = match ? Number(match[1]) * (match[2] === "h" ? 3600 : match[2] === "m" ? 60 : 1) : 0;
+  if (!Number.isSafeInteger(seconds * 1000) || seconds < 1) throw new Error("Invalid polling interval");
+  return seconds;
 }
 export function readManifest(path: string): Project {
   return parseManifest(Bun.YAML.parse(readFileSync(path, "utf8")));
@@ -27,10 +41,18 @@ export function parseManifest(parsed: unknown): Project {
   const orchestrator = object(spec.orchestrator, "spec.orchestrator");
   for (const key of ["template", "version", "provider"]) string(orchestrator[key], `spec.orchestrator.${key}`);
   orchestratorModel(orchestrator.model);
+  if (spec.beat !== undefined) {
+    const beat = object(spec.beat, "spec.beat");
+    if (beat.enabled === true || beat.pollingInterval !== undefined) pollingIntervalSeconds(beat.pollingInterval);
+  }
+  if (spec.integrations !== undefined) {
+    const integrations = object(spec.integrations, "spec.integrations");
+    if (integrations.github !== undefined) issueTitlePrefix(object(integrations.github, "spec.integrations.github").issueTitlePrefix);
+  }
   const policies = object(spec.policies, "spec.policies");
   for (const key of ["allowProductionDeploy", "allowProtectedBranchMerge", "allowCrossProjectAccess"]) if (typeof policies[key] !== "boolean") throw new Error(`spec.policies.${key} must be boolean`);
   const execution = object(spec.execution, "spec.execution");
-  if (!Number.isInteger(execution.maxConcurrentWorkers) || typeof execution.maxConcurrentWorkers !== "number" || execution.maxConcurrentWorkers < 1) throw new Error("spec.execution.maxConcurrentWorkers must be a positive integer");
+  workerConcurrency(execution.maxConcurrentWorkers);
   if (typeof execution.requireReview !== "boolean") throw new Error("spec.execution.requireReview must be boolean");
   const lifecycle = object(spec.lifecycle, "spec.lifecycle");
   if (typeof lifecycle.desiredState !== "string" || !["active", "paused", "archived"].includes(lifecycle.desiredState)) throw new Error("spec.lifecycle.desiredState must be active, paused, or archived");
