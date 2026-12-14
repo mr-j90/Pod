@@ -9,7 +9,7 @@ import { canUpdateLanes, defaultProject, githubRepository, parseManifest, projec
 import { findOrCloneCheckout, type cloneRepository } from './checkout';
 import { OrcaAdapter } from './orca';
 import { deployProject, planProjectProposal, projectExecutionStatus } from './orchestrator';
-import { activeLane, assertDatabaseReady, defaultDatabasePath, laneResources, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
+import { activeLane, assertDatabaseReady, defaultDatabasePath, laneResources, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type ProjectManifest, type WorkerRun } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
 type Config = { principals: Principal[] };
@@ -42,7 +42,7 @@ function loadConfig(path: string): Config {
 
 function projectSummary({ id, name, state }: Project) { return { id, name, state }; }
 
-function projectInScope(project: Project, principal: Principal) {
+function projectInScope(project: ProjectManifest, principal: Principal) {
   return principal.discoverProjects ? JSON.parse(project.manifest)?.spec?.reportsTo === principal.id : principal.projects.includes(project.id);
 }
 
@@ -173,8 +173,9 @@ export function startGateway(configPath: string, port = 0, options: {
       if (!input.success) return reply({ error: 'Expected a GitHub owner/repo or Project manifest' }, 400);
       const store = openStore();
       try {
+        const auditPosition = store.auditPosition();
         const data = input.data;
-        let project: Project, repository: string | undefined;
+        let project: ProjectManifest, repository: string | undefined;
         try {
           if ('repository' in data) {
             repository = data.repository.toLowerCase();
@@ -188,11 +189,11 @@ export function startGateway(configPath: string, port = 0, options: {
             else if (store.project(project.id)) project = defaultProject(repository, `${project.id}-${manifestHash(repository).slice(0, 8)}`);
           } else project = parseManifest(data.manifest);
         } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid manifest' }, 400); }
-        const allowed = () => {
-          const existing = store.project(project.id);
+        const original = store.project(project.id);
+        const allowed = (existing: Project | null) => {
           return (existing ? projectInScope(existing, principal) : principal.discoverProjects) && projectInScope(project, principal);
         };
-        if (!allowed()) return reply({ error: 'Forbidden' }, 403);
+        if (!allowed(original)) return reply({ error: 'Forbidden' }, 403);
         const atlas = store.activeAtlas();
         if (!atlas) return reply({ error: 'Run pod up and connect Atlas before adding a project' }, 409);
         const previous = store.latestProvisioning(project.id);
@@ -203,17 +204,18 @@ export function startGateway(configPath: string, port = 0, options: {
         try { ({ checkout } = planProjectProposal(project, repoPath)); }
         catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid deployment plan' }, 400); }
         const registered = store.db.transaction(() => {
-          if (!allowed()) return false;
+          if (store.projectRemovedSince(project.id, auditPosition)) throw new Error(`Project ${project.id} was removed while preparing the proposal`);
           const old = store.project(project.id);
+          if (original && old?.registrationId !== original.registrationId) throw new Error(`Project ${project.id} registration changed while preparing the proposal`);
+          if (!allowed(old)) return null;
           if (old && old.manifest !== project.manifest && old.state !== 'draft' &&
               (!['active', 'awaiting_owner_acceptance', 'degraded'].includes(old.state) || !canUpdateLanes(old, project))) {
             throw new Error(`Project ${project.id} is already ${old.state}`);
           }
-          if (!old || old.manifest !== project.manifest) store.register(project);
-          return true;
+          return !old || old.manifest !== project.manifest ? store.register(project) : old;
         }).immediate();
         if (!registered) return reply({ error: 'Forbidden' }, 403);
-        return reply(await deployProject(store, orca, project, {
+        return reply(await deployProject(store, orca, registered, {
           repoPath: checkout.path, offerFromBot: atlas.bot.id, replaceMissingAccepted: false,
         }), previous ? 200 : 201);
       } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Project setup failed' }, 409); }

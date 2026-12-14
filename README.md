@@ -149,6 +149,16 @@ Both roles can use `pod_list_projects` and `pod_get_project`. Atlas can call `po
 
 `project pause`, `project resume`, and `project archive` update lifecycle state and govern subsequent polling and dispatch. Workers already dispatched continue in Orca.
 
+Run `pod up` after updating to the version that adds project removal. Pod stops the previous service, upgrades the database, and starts the updated service with existing deployments intact.
+
+Run `pod project remove <id>` from a plain terminal to permanently delete a project's Pod records and free its lane bindings. Pause the project and wait for its workers first. Pod lists any starting, running, or uncertain workers that block removal. Active provisioning and issue triage also block removal. Check Orca before using `pod workers release` for an uncertain startup that qualifies. Archive keeps the project's records and bindings for reference.
+
+Review the project, lanes, bots, and Runs in the preview, then answer `y`. Enter defaults to no. `--yes` skips the prompt in a plain terminal. Both forms refuse to run inside Orca agent sessions. Pod records the removal in `pod audit list`.
+
+The bots, Runs, worktrees, local checkout, and GitHub repository stay in place. You can adopt a freed bot into another project or delete it in Orca. Dismiss any pending creation cards in Orca. A card accepted after removal creates an orphan bot. Find it by the card's bot name in the Orca roster and delete it there if you do not want to keep it.
+
+Re-registering the same project ID starts fresh. Deploying it creates new coordinator terminals and Runs. If a preserved bot still uses the proposed name, rename it in Orca before deploying or adopt it into the new registration. Open GitHub issues that match the project's filter may be dispatched again.
+
 SQLite state uses `POD_DB` when set, followed by the legacy `FLEET_DB`. Without either variable, Pod uses an existing `~/.pod/pod.sqlite`, then an existing `~/.fleet/fleet.sqlite`, or creates `~/.pod/pod.sqlite` if neither exists. Existing `fleet/v1alpha1` manifests remain valid; new manifests should use `pod/v1alpha1`. Messages and project records persist across CLI invocations. Protect the local database from other users.
 
 ## Development

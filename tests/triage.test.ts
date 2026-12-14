@@ -29,8 +29,7 @@ function fixture({ focus = true, limit = 8, defaultLane = true, apiLimit = 4, mo
   manifest.spec.orchestrator.model = model;
   if (override !== undefined) manifest.spec.triage = { model: override };
   manifest.spec.execution.maxConcurrentWorkers = limit;
-  const project = parseManifest(manifest);
-  store.register(project);
+  const project = store.register(parseManifest(manifest));
   const lane = (name: string) => ({ repoId: "repo", caller: "fake-orca", runId: name,
     bot: { name, id: `bot-${name}`, state: "active" as const, runId: name } });
   const { run } = store.beginDeployment(project);

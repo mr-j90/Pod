@@ -188,9 +188,16 @@ export async function down(settings: Settings, run: Launchctl = launchctl) {
 }
 
 export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Parameters<typeof tick>[1] & { triage?: TriageOptions } = {}, refreshAtlasTool = false) {
-  const run = async (operation: string, work: () => Promise<unknown>) => {
+  const auditPosition = store.auditPosition();
+  const run = async (operation: string, work: () => Promise<unknown>, projectId?: string) => {
+    const removed = () => projectId !== undefined && store.projectRemovedSince(projectId, auditPosition);
+    if (removed()) return true;
     try { await work(); return true; }
-    catch (error) { console.error(`${operation}: ${error instanceof Error ? error.message : String(error)}`); return false; }
+    catch (error) {
+      if (removed()) return true;
+      console.error(`${operation}: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   };
   store.expireStartingWorkers(options.now ?? new Date());
   const atlasReady = await run("Atlas", () => reconcileAtlas(store, orca, refreshAtlasTool));
@@ -202,7 +209,7 @@ export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Par
       if (deployment.state !== "active" || [fallback, ...Object.values(lanes ?? {})].some(lane => lane.retiredOffers?.length)) {
         await deployProject(store, orca, project, { reconcile: true });
       }
-    });
+    }, project.id);
   }
   const projects = store.projects();
   await run("Beat", async () => {
@@ -216,7 +223,7 @@ export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Par
     }
   });
   for (const project of projects) {
-    await run(project.id, () => project.state === "active" ? dispatchIssues(store, orca, project.id, { triage: options.triage }) : syncWorkers(store, orca, project.id));
+    await run(project.id, () => project.state === "active" ? dispatchIssues(store, orca, project.id, { triage: options.triage }) : syncWorkers(store, orca, project.id), project.id);
   }
   return atlasReady;
 }

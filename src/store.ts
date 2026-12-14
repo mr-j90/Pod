@@ -7,7 +7,8 @@ import { sameIssueForTriage, type GithubIssue } from "./beat";
 import type { Checkout } from "./checkout";
 import { canUpdateLanes, eligibleIssue, issueTitlePrefix, projectLanes, routeIssue, specFor } from "./core";
 
-export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
+export type ProjectManifest = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
+export type Project = ProjectManifest & { registrationId: string };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
 type Dependency = { id: string; projectId: string; dependsOn: string; description: string; state: "open" | "resolved" };
 export type PersistentBot = { name: string; offer?: { purpose: string; rosterIds: string[]; offeredAt: number } } & (
@@ -66,6 +67,10 @@ export function canReleaseWorker(worker: WorkerRun, now: number) {
 
 export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
 
+export function deploymentGenerationKey(runId: string, checkoutKey?: string) {
+  return checkoutKey ? manifestHash(`${checkoutKey}:${runId}`).slice(0, 16) : runId.slice(0, 16);
+}
+
 function canonicalSource(source: string) { return /^github:/i.test(source) ? source.toLowerCase() : source; }
 
 export function laneResources(resources: DeploymentResources, name: string): LaneResources {
@@ -110,13 +115,22 @@ const eventSelect = `SELECT id, project_id AS projectId, source, source_id AS so
   received_at AS receivedAt, payload, envelope_metadata AS envelopeMetadata FROM events`;
 const holdsWorkerSlot = (worker: WorkerRun) => ["starting", "running", "unknown"].includes(worker.state);
 
+export function assertProjectRemovable({ inFlightWorkers, operations }: ReturnType<Store["projectRemovalSnapshot"]>) {
+  if (inFlightWorkers.length) {
+    const workers = inFlightWorkers.map(({ id, state, lane, runId }) => `${id} (${state}, lane ${lane}, Run ${runId})`);
+    throw new Error(`Wait for these in-flight workers before removing the project: ${workers.join(", ")}`);
+  }
+  if (operations.length) throw new Error(`Wait for ${operations.join(" and ")} before removing the project`);
+}
+
 export function defaultDatabasePath(): string {
   const current = join(homedir(), ".pod", "pod.sqlite");
   const legacy = join(homedir(), ".fleet", "fleet.sqlite");
   return process.env.POD_DB ?? process.env.FLEET_DB ?? (existsSync(current) || !existsSync(legacy) ? current : legacy);
 }
 
-const schemaVersion = 7;
+const schemaVersion = 8;
+const projectColumns = "id, name, manifest, state, registration_id AS registrationId";
 
 function schemaState(db: Database) {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
@@ -216,7 +230,7 @@ export class Store {
       const schema = schemaState(this.db);
       checkSchema(schema, migrate);
       if (schema.version === schemaVersion) return;
-      this.db.exec(`CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL);
+      this.db.exec(`CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL, registration_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS dependencies (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), depends_on TEXT NOT NULL REFERENCES projects(id), description TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(project_id, depends_on, description));
       CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
@@ -238,6 +252,12 @@ export class Store {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
         return true;
       };
+      if (addColumn("projects", "registration_id", "TEXT NOT NULL DEFAULT ''")) {
+        const setRegistration = this.db.query("UPDATE projects SET registration_id=? WHERE id=?");
+        for (const { id } of this.db.query<{ id: string }, []>("SELECT id FROM projects").all()) {
+          setRegistration.run(crypto.randomUUID(), id);
+        }
+      }
       if (addColumn("issue_triage", "write_attempted_at", "INTEGER")) {
         this.db.query("UPDATE issue_triage SET owner=NULL, write_attempted_at=? WHERE write_pending=1").run(Date.now());
         this.db.exec("DELETE FROM issue_triage WHERE write_attempted_at IS NULL; ALTER TABLE issue_triage DROP COLUMN write_pending");
@@ -287,10 +307,10 @@ export class Store {
   }
   close() { this.db.close(); }
   audit(action: string, detail: string) { this.db.query("INSERT INTO audit_log(timestamp, action, detail) VALUES (?, ?, ?)").run(new Date().toISOString(), action, detail); }
-  projects(): Project[] { return this.db.query("SELECT id, name, manifest, state FROM projects ORDER BY id").all() as Project[]; }
-  project(id: string): Project | null { return this.db.query("SELECT id, name, manifest, state FROM projects WHERE id = ?").get(id) as Project | null; }
-  register(project: Project) {
-    this.db.transaction(() => {
+  projects() { return this.db.query<Project, []>(`SELECT ${projectColumns} FROM projects ORDER BY id`).all(); }
+  project(id: string) { return this.db.query<Project, [string]>(`SELECT ${projectColumns} FROM projects WHERE id=?`).get(id); }
+  register(project: ProjectManifest) {
+    return this.db.transaction(() => {
       const old = this.project(project.id);
       if (old?.state === "archived") throw new Error("Archived projects cannot be redeployed");
       let state: Project["state"] = "draft";
@@ -302,10 +322,10 @@ export class Store {
           const oldSpec = specFor(old), spec = specFor(project);
           if (oldSpec.orchestrators !== undefined || spec.orchestrators !== undefined || oldBindings) {
             const retained: Record<string, LaneResources> = {};
-            const resources: DeploymentResources = { repoPath, lanes: retained };
+            const resources: DeploymentResources = { repoPath, checkoutKey, lanes: retained };
             let deploymentState: ProvisioningRun["state"] = "awaiting_owner_acceptance";
             if (latest.manifestHash === manifestHash(old.manifest) && canUpdateLanes(old, project)) {
-              Object.assign(resources, { checkoutIdentity, checkoutKey });
+              Object.assign(resources, { checkoutIdentity });
               const oldLanes = new Map(projectLanes(project.id, oldSpec, oldSpec.orchestrator?.model).map(lane => [lane.name, lane]));
               const lanes = projectLanes(project.id, spec, spec.orchestrator?.model);
               for (const { name, model, focus } of lanes) {
@@ -325,10 +345,11 @@ export class Store {
           }
         }
       }
-      this.db.query(`INSERT INTO projects(id, name, manifest, state) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+      this.db.query(`INSERT INTO projects(id, name, manifest, state, registration_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
         name=excluded.name, manifest=excluded.manifest, state=CASE WHEN projects.manifest=excluded.manifest THEN projects.state ELSE ? END`)
-        .run(project.id, project.name, project.manifest, project.state, state);
+        .run(project.id, project.name, project.manifest, project.state, old?.registrationId ?? crypto.randomUUID(), state);
       this.audit("project.register", project.id);
+      return this.project(project.id)!;
     }).immediate();
   }
   setState(id: string, state: Project["state"]) {
@@ -347,6 +368,46 @@ export class Store {
     const latest = this.latestProvisioning(project.id);
     if ((latest?.state === "provisioning" && processRunning(latest.owner)) ||
         this.workers(project.id).some(worker => worker.state === "starting")) throw new Error(`Project ${project.id} has an operation in progress`);
+  }
+  projectRemovalSnapshot(id: string) {
+    const project = this.project(id);
+    if (!project) throw new Error(`Unknown project: ${id}`);
+    const deployments = this.provisioningRuns(id), latest = deployments[0];
+    const workers = this.workers(id);
+    const operations: string[] = [];
+    if (latest?.state === "provisioning" && processRunning(latest.owner)) operations.push("provisioning to finish");
+    const triageOwner = this.triageOwner(id);
+    if (triageOwner !== undefined && processRunning(triageOwner)) operations.push("issue triage to finish");
+    return { project, deployments, workers, operations, inFlightWorkers: workers.filter(holdsWorkerSlot) };
+  }
+  removeProject(reviewed: ReturnType<Store["projectRemovalSnapshot"]>, auditPosition: number) {
+    this.db.transaction(() => {
+      const { id } = reviewed.project;
+      const current = this.projectRemovalSnapshot(id);
+      assertProjectRemovable(current);
+      if (this.projectRemovedSince(id, auditPosition) || JSON.stringify(current) !== JSON.stringify(reviewed)) {
+        throw new Error("The project changed. Review the removal again.");
+      }
+      this.db.query("DELETE FROM worker_runs WHERE task_ref_id IN (SELECT id FROM task_refs WHERE project_id=?)").run(id);
+      for (const table of ["task_refs", "events", "source_cursors", "beat_schedule", "issue_triage", "provisioning_runs"]) {
+        this.db.query(`DELETE FROM ${table} WHERE project_id=?`).run(id);
+      }
+      if (this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approvals'").get()) {
+        this.db.query("DELETE FROM approvals WHERE project_id=?").run(id);
+      }
+      this.db.query("DELETE FROM dependencies WHERE project_id=? OR depends_on=?").run(id, id);
+      this.db.query("DELETE FROM messages WHERE sender=? OR recipient=?").run(id, id);
+      this.db.query("DELETE FROM projects WHERE id=?").run(id);
+      this.audit("project.remove", id);
+    }).immediate();
+  }
+  auditPosition() {
+    return this.db.query<{ id: number }, []>("SELECT COALESCE(MAX(id), 0) AS id FROM audit_log").get()!.id;
+  }
+  projectRemovedSince(id: string, auditPosition: number) {
+    // A matching project row may belong to a new registration after an asynchronous operation.
+    return !!this.db.query("SELECT 1 FROM audit_log WHERE id>? AND action='project.remove' AND detail=? LIMIT 1")
+      .get(auditPosition, id);
   }
   provisioningRuns(project: string) {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC`).all(project);
@@ -377,9 +438,12 @@ export class Store {
   beginDeployment(project: Project, checkout?: Checkout, expected?: ProvisioningRun) {
     return this.db.transaction(() => {
       const current = this.project(project.id);
-      const hash = manifestHash(project.manifest);
-      if (!current || current.manifest !== project.manifest) throw new Error("Manifest changed before deployment started");
+      if (!current || current.registrationId !== project.registrationId) {
+        throw new Error(`Project ${project.id} registration changed before deployment started`);
+      }
+      if (current.manifest !== project.manifest) throw new Error("Manifest changed before deployment started");
       if (current.state === "paused" || current.state === "archived") throw new Error(`Cannot deploy ${current.state} project ${project.id}`);
+      const hash = manifestHash(project.manifest);
       const latest = this.latestProvisioning(project.id);
       const resources: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
       if (expected && (latest?.id !== expected.id || latest.resources !== expected.resources)) throw new Error("The project offers have changed");
@@ -407,7 +471,10 @@ export class Store {
         this.db.query("UPDATE provisioning_runs SET state=?, resources=?, error=NULL, owner=?, updated_at=? WHERE id=?")
           .run(state, JSON.stringify(resources), owner, updatedAt, id);
       } else {
-        const initial = { repoPath: checkout?.path, checkoutIdentity: checkout?.identity, checkoutKey: replacement ? id.slice(0, 16) : resources.checkoutKey };
+        // Existing deployments keep their saved key, including the absence of a key on older setups.
+        const checkoutKey = !latest ? manifestHash(current.registrationId).slice(0, 16)
+          : replacement ? deploymentGenerationKey(id, resources.checkoutKey) : resources.checkoutKey;
+        const initial = { repoPath: checkout?.path, checkoutIdentity: checkout?.identity, checkoutKey };
         this.db.query(`INSERT INTO provisioning_runs (${deploymentColumns}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`)
           .run(id, project.id, hash, state, JSON.stringify(initial), owner, updatedAt);
         if (latest) this.retireQueuedWorkers(project.id, initial);
@@ -660,7 +727,9 @@ export class Store {
   }
   private dispatchError(project: Project, deploymentId?: string) {
     const current = this.project(project.id);
-    if (current?.state !== "active" || current.manifest !== project.manifest) return `Dispatch requires an active deployment of ${project.id}`;
+    if (current?.state !== "active" || current.registrationId !== project.registrationId || current.manifest !== project.manifest) {
+      return `Dispatch requires an active deployment of ${project.id}`;
+    }
     if (deploymentId && this.latestProvisioning(project.id)?.id !== deploymentId) return `Deployment changed for ${project.id}`;
   }
   reserveWorker(project: Project, event: StoredEvent, runId: string, limit: number, lane = { name: "default", maxConcurrentWorkers: limit }, deploymentId?: string): { id: string; taskId: string | null; retryOf?: string } | undefined {

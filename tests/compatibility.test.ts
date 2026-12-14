@@ -10,6 +10,9 @@ import { OrcaAdapter } from "../src/orca";
 import { startGateway } from "../src/gateway";
 import { defaultProject, readManifest } from "../src/core";
 import { runCli } from "../src/cli";
+import { resolveCheckout } from "../src/checkout";
+import { deployProject } from "../src/orchestrator";
+import { prepareCheckout } from "./fixtures/provisioning/checkout";
 import * as service from "../src/service";
 
 test("database selection preserves legacy data and honors explicit configuration", () => {
@@ -133,8 +136,9 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     const calls: string[] = [];
     let tool = `/old/bun /old/Pod/src/cli.ts atlas mcp ${path}`;
     const encode = (result: object) => JSON.stringify({ ok: true, result });
+    const checkout = resolveCheckout(prepareCheckout(join(dir, "pod"), "mr-j90/Pod"));
     const orca = new OrcaAdapter(async () => encode({ app: { running: true }, runtime: { state: "ready", reachable: true,
-      capabilities: ["orchestration.contract.v1", "worktree.create-idempotency.v1"] } }), undefined, undefined, async args => {
+      capabilities: ["orchestration.contract.v1", "project-host-setup.v1", "worktree.create-idempotency.v1"] } }), undefined, undefined, async args => {
       const command = args.slice(0, 2).join(" ");
       if (command === "bot tools") {
         expect(args).toContain(atlasId);
@@ -144,6 +148,16 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
         return encode({ own: [{ name: "pod", detail: tool }] });
       }
       calls.push(command);
+      if (command === "bot list") return encode({ bots: [resources.bot] });
+      if (command === "repo list") return encode({ repos: [{ id: resources.repoId, path: checkout.path }] });
+      if (command === "terminal list") return encode({
+        terminals: [{ handle: resources.caller, tabId: "original-tab" }],
+        visualLayouts: [{ root: { tabs: [{ tabId: "original-tab", title: "Pod: pod" }] } }],
+      });
+      if (command === "orchestration run-list") return encode({ runs: [{
+        id: resources.runId, objective: "Pod project pod (mr-j90/pod)", coordinator_handle: resources.caller,
+      }] });
+      expect(command).toBe("orchestration task-create");
       expect(args).toContain("run_ee00963046ab");
       return encode({ task: { id: "task-new" } });
     });
@@ -194,6 +208,18 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     expect(store.db.query("SELECT a.signature FROM provisioning_runs p JOIN approvals a ON a.id=p.approval_id").get()).toEqual({ signature: "legacy-project-signature" });
     expect(store.db.query("SELECT a.signature FROM atlas_deployment d JOIN atlas_approvals a ON a.id=d.approval_id").get()).toEqual({ signature: "legacy-atlas-signature" });
     expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    const registrationId = store.project("pod")?.registrationId;
+    expect(registrationId).toMatch(/^[\da-f-]{36}$/);
+    const interrupted = { ...resources, repoPath: checkout.path, checkoutIdentity: checkout.identity,
+      bot: { ...resources.bot, state: "accepted" } };
+    store.db.query("UPDATE provisioning_runs SET resources=?, state='degraded' WHERE id='provision-pod'").run(JSON.stringify(interrupted));
+    store.db.query("UPDATE projects SET state='degraded' WHERE id='pod'").run();
+    await deployProject(store, orca, "pod", { reconcile: true });
+    expect(calls.slice(4)).toEqual(["bot list", "repo list", "terminal list", "orchestration run-list"]);
+    expect(JSON.parse(store.latestProvisioning("pod")!.resources)).toMatchObject({
+      caller: resources.caller, runId: resources.runId, bot: resources.bot,
+    });
+    expect(store.project("pod")).toMatchObject({ registrationId, state: "active" });
   } finally { await server.stop(true); store?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

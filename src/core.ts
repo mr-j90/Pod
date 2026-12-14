@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { GithubIssue } from "./beat";
-import type { Project } from "./store";
+import type { ProjectManifest } from "./store";
 
 export const maxBotNameLength = 512;
 export const laneLabelPrefix = "pod:lane:";
@@ -85,7 +85,7 @@ export type ProjectSpec = {
   execution?: { maxConcurrentWorkers?: number };
 };
 
-export function specFor(project: Project): ProjectSpec { return JSON.parse(project.manifest).spec ?? {}; }
+export function specFor(project: ProjectManifest): ProjectSpec { return JSON.parse(project.manifest).spec ?? {}; }
 
 export type Lane = { name: string; labels: string[]; titlePrefix?: string; maxConcurrentWorkers: number; model?: string; focus?: string };
 
@@ -169,7 +169,7 @@ export function routeIssue(lanes: Lane[], issue: GithubIssue): { lane?: Lane; ex
   return { lane: lanes.find(lane => lane.name === "default") };
 }
 
-export function canUpdateLanes(previous: Project, project: Project) {
+export function canUpdateLanes(previous: ProjectManifest, project: ProjectManifest) {
   const before = specFor(previous), after = specFor(project);
   const left = before.orchestrator, right = after.orchestrator;
   const canonicalRepositories = (spec: ProjectSpec) => {
@@ -189,10 +189,10 @@ export function nextBeatPollAt(value: unknown, now = new Date()): string {
   if (!Number.isSafeInteger(seconds * 1000) || seconds < 1 || !Number.isFinite(next.getTime())) throw new Error("Invalid polling interval");
   return next.toISOString();
 }
-export function readManifest(path: string): Project {
+export function readManifest(path: string): ProjectManifest {
   return parseManifest(Bun.YAML.parse(readFileSync(path, "utf8")));
 }
-export function parseManifest(parsed: unknown): Project {
+export function parseManifest(parsed: unknown): ProjectManifest {
   const root = object(parsed, "manifest"), metadata = object(root.metadata, "metadata"), spec = object(root.spec, "spec");
   if ((root.apiVersion !== "pod/v1alpha1" && root.apiVersion !== "fleet/v1alpha1") || root.kind !== "Project") throw new Error("Expected apiVersion pod/v1alpha1 (or legacy fleet/v1alpha1) and kind Project");
   const id = projectId(metadata.id), name = string(metadata.name, "metadata.name");

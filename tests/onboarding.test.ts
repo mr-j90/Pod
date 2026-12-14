@@ -126,8 +126,7 @@ test("only up upgrades an old service database after its in-flight dispatcher ex
   const settings = await unusedSettings(f.store, f.home);
   await up(f.store.path, f.orca, settings, async ([verb]) => verb === "print" ? missing : running);
   const plist = readFileSync(settings.plist, "utf8");
-  const project = { ...readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")), state: "active" as const };
-  f.store.register(project);
+  const project = f.store.register({ ...readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")), state: "active" });
   const { run } = f.store.beginDeployment(project);
   const resources = { runId: "existing-run", caller: "coordinator", repoId: "repo",
     bot: { name: "pod-alpha", id: "existing-bot", state: "active" as const, runId: "existing-run" } };
@@ -434,8 +433,7 @@ test("the service frees a timed-out starting slot after reopening the database",
   const now = new Date("2026-12-14T00:00:00Z");
   try {
     setSystemTime(now);
-    const project = { ...readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")), state: "active" as const };
-    f.store.register(project);
+    const project = f.store.register({ ...readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")), state: "active" });
     const { run } = f.store.beginDeployment(project);
     f.store.saveProvisioning(run, { runId: "run-new", caller: "coordinator", repoId: "repo" }, "active");
     f.store.ingestIssues("alpha", "github:fixtures/alpha", [
