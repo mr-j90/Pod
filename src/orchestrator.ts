@@ -132,7 +132,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   try {
     if (!options.reconcile) await requireCapabilities(adapter, "ensureBot", "provisionProject");
     else if (accepted.size) await requireCapabilities(adapter, "provisionProject");
-    for (const { name, model } of lanes) {
+    for (const { name, model, focus } of lanes) {
       const binding = laneResources(resources, name);
       if (activeLane(binding)) continue;
       const acceptedBot = accepted.get(name);
@@ -147,8 +147,9 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
         } else {
           const botName = binding.bot?.name ?? projectBotName(id, name === "default" ? legacySuffix : name);
           const generationKey = binding.generationKey ?? (usesLanes && !binding.bot ? run.id.slice(0, 16) : undefined);
+          const instructions = focus ? `${does} Lane focus: ${focus}. Flag issues outside this scope to the owner.` : does;
           const bot = await adapter.ensurePersistentBot({ name: botName, purpose: "Coordinate Pod project work.",
-            does: `${does} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`, reports, model, offerFromBot: options.offerFromBot },
+            does: `${instructions} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`, reports, model, offerFromBot: options.offerFromBot },
             binding.bot, bot => save(name, { bot, generationKey }));
           save(name, { bot, generationKey, error: undefined });
         }
@@ -209,14 +210,14 @@ export function projectExecutionStatus(store: Store, project: Project) {
     ({ workerId: id, lane, runId, taskId, releaseCommand: `pod workers release ${id}` }));
   const workerLookupErrors = workers.flatMap(({ id, lane, runId, lookupError }) =>
     lookupError === null ? [] : [{ workerId: id, lane, runId, error: lookupError }]);
-  const lanes = projectLanes(project.id, specFor(project)).map(({ name }) => {
+  const lanes = projectLanes(project.id, specFor(project)).map(({ name, focus }) => {
     const { bot, runId, error } = laneResources(resources, name);
     const workerStatus: Partial<Record<WorkerRun["state"], number>> = {};
     const assigned = workers.filter(worker => worker.lane === name);
     for (const { state } of assigned) workerStatus[state] = (workerStatus[state] ?? 0) + 1;
     const needsCard = deployed && !bot;
     const state = needsCard ? "card_not_posted" : error ? "degraded" : bot?.state ?? "draft";
-    return { name, state, ...(needsCard && { retryCommand: `pod project deploy ${project.id}` }), bot: bot && {
+    return { name, ...(focus !== undefined && { focus }), state, ...(needsCard && { retryCommand: `pod project deploy ${project.id}` }), bot: bot && {
       name: bot.name, state: bot.state, ...(bot.state === "active" && { id: bot.id }),
     }, runId, error, workerCount: assigned.length, workerStatus };
   });

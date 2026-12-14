@@ -73,7 +73,7 @@ export type ProjectSpec = {
 
 export function specFor(project: Project): ProjectSpec { return JSON.parse(project.manifest).spec ?? {}; }
 
-export type Lane = { name: string; labels: string[]; titlePrefix?: string; maxConcurrentWorkers: number; model?: string };
+export type Lane = { name: string; labels: string[]; titlePrefix?: string; maxConcurrentWorkers: number; model?: string; focus?: string };
 
 export function projectWorkerLimit(orchestrators: unknown, limit: unknown) {
   return orchestrators !== undefined && limit === undefined ? Infinity : workerConcurrency(limit);
@@ -100,9 +100,14 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
     const field = `Lane ${name}`;
     const maxConcurrentWorkers = lane.maxConcurrentWorkers === undefined ? 1 : workerConcurrency(lane.maxConcurrentWorkers, `${field} maxConcurrentWorkers`);
     const model = orchestratorModel(lane.model, `${field} model`) ?? baseModel;
+    const focus = lane.focus === undefined ? undefined : string(lane.focus, `${field} focus`);
+    if (focus !== undefined && (focus.length > 240 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(focus))) {
+      throw new Error(`${field} focus must be at most 240 characters on one line`);
+    }
+    const settings = { maxConcurrentWorkers, model, ...(focus !== undefined && { focus: focus.trim() }) };
     if (name === "default") {
       if (lane.match !== undefined || spec.defaultLane === false) throw new Error("The default lane has no match and requires spec.defaultLane to be enabled");
-      lanes.unshift({ ...fallback, maxConcurrentWorkers, model });
+      lanes.unshift({ ...fallback, ...settings });
       continue;
     }
     const match = object(lane.match, `${field} match`);
@@ -114,7 +119,7 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
       const duplicateLabel = labels.find(label => other.labels.includes(label));
       if (duplicateLabel) throw new Error(`Lanes ${other.name} and ${name} overlap on label ${duplicateLabel}`);
     }
-    lanes.push({ name, labels, titlePrefix, maxConcurrentWorkers, model });
+    lanes.push({ name, labels, titlePrefix, ...settings });
   }
   if (!names.has("default") && spec.defaultLane !== false) lanes.unshift(fallback);
   if (!lanes.length) throw new Error("spec.orchestrators must configure at least one lane");

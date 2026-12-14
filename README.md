@@ -47,6 +47,7 @@ Add `spec.orchestrators` to share one repository across several orchestrators. E
 spec:
   orchestrators:
     - name: api
+      focus: "Billing API, Stripe webhooks, invoices"
       match: { labels: [api] }
       maxConcurrentWorkers: 2
       model: gpt-6.1-terra
@@ -65,7 +66,9 @@ Register the edited manifest and run `pod project deploy <id>` to post cards for
 
 Removing a lane drops its binding from Pod and preserves its bot and Run in Orca. Re-adding a lane or changing its bot model requires a fresh card. If the previous bot still uses the lane name, rename it in Orca before deploying. Workers already dispatched remain associated with their original Run and still count toward the project cap while running. When Pod retires a Run before a queued worker launches, it records the failed attempt and routes the issue again if it is still eligible.
 
-Both `pod status` and `pod project status <id>` show each configured lane and its worker counts. A lane whose card still needs to be posted shows `card_not_posted` and the exact retry command. Worker lookup errors include the affected lane and Run, including removed lanes. Atlas includes these details in project and portfolio status.
+Set `focus` to describe the work a lane owns in one line of up to 240 characters. Pod includes it in the bot's instructions so the bot can flag work outside its scope. Changing the focus requires a fresh card, just like changing the bot's model.
+
+Both `pod status` and `pod project status <id>` show each configured lane, its focus when set, and its worker counts. A lane whose card still needs to be posted shows `card_not_posted` and the exact retry command. Worker lookup errors include the affected lane and Run, including removed lanes. Atlas includes these details in project and portfolio status.
 
 ### Run GitHub issue processing manually
 

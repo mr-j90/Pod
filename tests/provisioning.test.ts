@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,6 +9,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startGateway } from "../src/gateway";
 import { OrcaAdapter, OrcaAdapterError, workerReport } from "../src/orca";
 import { serviceCycle, serviceSettings, serviceStatus } from "../src/service";
+import * as service from "../src/service";
+import { runCli } from "../src/cli";
 import { Store } from "../src/store";
 import { parseManifest } from "../src/core";
 import { dispatchIssues, syncWorkers } from "../src/orchestrator";
@@ -40,6 +42,62 @@ test("lane manifests allow ordered prefix matches and reject shared labels and d
   expect(() => parseManifest(laneManifest([{ name: "empty", match: {} }]))).toThrow(/match/);
   expect(() => parseManifest(laneManifest([{ ...apiLane, maxConcurrentWorkers: 0 }]))).toThrow(/api.*maxConcurrentWorkers/);
   expect(() => parseManifest(laneManifest([apiLane], { limit: 0 }))).toThrow(/execution.maxConcurrentWorkers/);
+});
+
+test("lane focus is optional short plain text", () => {
+  expect(() => parseManifest(laneManifest([apiLane, { name: "default", focus: "General maintenance" }]))).not.toThrow();
+  for (const focus of [42, null, " ", "one\ntwo", "one\u0000two", "x".repeat(241)]) {
+    expect(() => parseManifest(laneManifest([{ ...apiLane, focus }]))).toThrow(/api.*focus/i);
+  }
+});
+
+test("lane focus reaches the Orca offer and project, portfolio, and Atlas status", async () => {
+  const f = fixture();
+  const config = join(f.home, "gateway.json"), token = "a".repeat(32);
+  writeFileSync(config, JSON.stringify({ principals: [{ id: "atlas", role: "atlas", projects: [], discoverProjects: true, token }] }), { mode: 0o600 });
+  const server = startGateway(config, 0, { database: f.db });
+  try {
+    const path = join(f.home, "lanes.yaml"), focus = "Billing API, Stripe webhooks, invoices";
+    writeFileSync(path, JSON.stringify(laneManifest([{ ...apiLane, focus }, webLane])));
+    const env = f.register("alpha", path);
+    const deploy = ["project", "deploy", "alpha"];
+    f.json(deploy, env);
+    const offers = f.state().offers;
+    expect(offers.find(offer => offer.name === "pod-alpha-api")?.does).toContain(focus);
+    expect(offers.find(offer => offer.name === "pod-alpha-api")?.does).toMatch(/flag.*outside/i);
+    expect(offers.find(offer => offer.name === "pod-alpha-web")?.does).not.toContain(focus);
+    f.accept("pod-alpha-api");
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    await serviceCycle(f.store, orca, noIssues);
+    const lanes = f.json(["project", "status", "alpha"]).lanes;
+    expect(lanes.find((lane: { name: string }) => lane.name === "api")).toMatchObject({ focus, state: "active" });
+    expect(lanes.find((lane: { name: string }) => lane.name === "web")).not.toHaveProperty("focus");
+
+    const previous = process.env.POD_DB;
+    process.env.POD_DB = f.db;
+    const health = spyOn(service, "serviceStatus").mockResolvedValue({ loaded: false, running: false, healthy: false, url: "", log: "" });
+    const output = spyOn(process.stdout, "write").mockReturnValue(true);
+    let status: string;
+    try {
+      await runCli(["status"]);
+      status = String(output.mock.calls[0]?.[0]);
+    } finally {
+      output.mockRestore(); health.mockRestore();
+      if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    }
+    expect(JSON.parse(status).projects[0].lanes).toEqual(lanes);
+
+    const get = (path: string) => fetch(`http://127.0.0.1:${server.port}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+    expect((await (await get("/v1/projects/alpha/status")).json()).lanes).toEqual(lanes);
+    expect((await (await get("/v1/portfolio/status")).json()).projects[0].lanes).toEqual(lanes);
+
+    const changed = "Invoices and refunds";
+    renameFakeBot(f, "pod-alpha-api");
+    writeFileSync(path, JSON.stringify(laneManifest([{ ...apiLane, focus: changed }, webLane])));
+    f.json(["project", "register", path]);
+    f.json(deploy, env);
+    expect(f.state().offers.slice(offers.length)).toEqual([expect.objectContaining({ name: "pod-alpha-api", does: expect.stringContaining(changed) })]);
+  } finally { await server.stop(true); f.close(); }
 });
 
 test("each lane requires its own card proof and uses its own Run", async () => {

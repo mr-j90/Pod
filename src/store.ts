@@ -263,9 +263,9 @@ export class Store {
               Object.assign(resources, { checkoutIdentity, checkoutKey });
               const oldLanes = new Map(projectLanes(project.id, oldSpec, oldSpec.orchestrator?.model).map(lane => [lane.name, lane]));
               const lanes = projectLanes(project.id, spec, spec.orchestrator?.model);
-              for (const { name, model } of lanes) {
+              for (const { name, model, focus } of lanes) {
                 const prior = oldLanes.get(name);
-                if (!prior || prior.model !== model) continue;
+                if (!prior || prior.model !== model || prior.focus !== focus) continue;
                 if (name === "default") Object.assign(resources, defaultBinding);
                 else if (oldBindings && Object.hasOwn(oldBindings, name)) retained[name] = oldBindings[name]!;
               }
