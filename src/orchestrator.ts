@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } from "./checkout";
 import { githubRepository, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
-import { activeLane, laneResources, manifestHash, type DeploymentResources, type LaneResources, type Project, type Store, type WorkerRun } from "./store";
+import { activeLane, canReleaseWorker, laneResources, manifestHash, type DeploymentResources, type LaneResources, type Project, type Store, type WorkerRun } from "./store";
 import type { GithubIssue } from "./beat";
 
 type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findAcceptedBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
@@ -204,6 +204,9 @@ export function projectExecutionStatus(store: Store, project: Project) {
   const deployed = latest?.manifestHash === manifestHash(project.manifest);
   const resources: DeploymentResources = deployed ? JSON.parse(latest.resources) : {};
   const workers = store.workers(project.id);
+  const now = Date.now();
+  const stuckWorkers = workers.filter(worker => canReleaseWorker(worker, now)).map(({ id, lane, runId, taskId }) =>
+    ({ workerId: id, lane, runId, taskId, releaseCommand: `pod workers release ${id}` }));
   const workerLookupErrors = workers.flatMap(({ id, lane, runId, lookupError }) =>
     lookupError === null ? [] : [{ workerId: id, lane, runId, error: lookupError }]);
   const lanes = projectLanes(project.id, specFor(project)).map(({ name }) => {
@@ -217,7 +220,7 @@ export function projectExecutionStatus(store: Store, project: Project) {
       name: bot.name, state: bot.state, ...(bot.state === "active" && { id: bot.id }),
     }, runId, error, workerCount: assigned.length, workerStatus };
   });
-  return { lanes, ...(workerLookupErrors.length && { workerLookupErrors }) };
+  return { lanes, ...(workerLookupErrors.length && { workerLookupErrors }), ...(stuckWorkers.length && { stuckWorkers }) };
 }
 
 function routeIssue(lanes: Lane[], issue: GithubIssue) {

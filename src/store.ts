@@ -22,7 +22,23 @@ type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: numb
 type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
 export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
-export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null; lookupError: string | null };
+export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null; lookupError: string | null; startingAt: number | null };
+
+const startupTimeoutMs = 10 * 60_000;
+
+function hasWorkerCompletion(worker: WorkerRun) {
+  if (worker.state === "succeeded") return true;
+  if (worker.evidence === null) return false;
+  try {
+    const evidence = JSON.parse(worker.evidence);
+    return typeof evidence?.error !== "string" || Object.keys(evidence).length !== 1;
+  } catch { return true; }
+}
+
+export function canReleaseWorker(worker: WorkerRun, now: number) {
+  return worker.state === "unknown" && worker.dispatchId === null && !hasWorkerCompletion(worker) &&
+    (worker.startingAt === null || worker.startingAt <= now - startupTimeoutMs);
+}
 
 export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
 
@@ -49,7 +65,8 @@ function githubIssueV1Metadata(projectId: string, source: string, sourceId: stri
 const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS manifestHash,
   approval_id AS approvalId, state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
 const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS eventId, t.source, t.source_id AS sourceId,
-  t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.lane, w.state, w.worktree, w.evidence, w.lookup_error AS lookupError
+  t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.lane, w.state, w.worktree, w.evidence,
+  w.lookup_error AS lookupError, w.starting_at AS startingAt
   FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
 
 function defaultDatabasePath(): string {
@@ -453,7 +470,21 @@ export class Store {
       evidence=CASE WHEN ${mayHaveLaunched} THEN ? ELSE ? END,
       launch_pending=CASE WHEN ${mayHaveLaunched} THEN 1 ELSE 0 END
       WHERE (state='starting' AND (starting_at IS NULL OR starting_at <= ?))
-         OR (state='unknown' AND dispatch_id IS NULL AND NOT (${hasTask}))`).run(uncertain, beforeLaunch, now.getTime() - 10 * 60_000);
+         OR (state='unknown' AND dispatch_id IS NULL AND NOT (${hasTask}))`).run(uncertain, beforeLaunch, now.getTime() - startupTimeoutMs);
+  }
+  releaseWorker(id: string) {
+    return this.db.transaction(() => {
+      const worker = this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE w.id=?`).get(id);
+      if (!worker) throw new Error(`Unknown worker: ${id}`);
+      if (worker.dispatchId !== null) throw new Error("Cannot release a worker with a recorded Dispatch ID");
+      if (hasWorkerCompletion(worker)) throw new Error("Cannot release a worker with completion evidence");
+      if (!canReleaseWorker(worker, Date.now())) throw new Error("Only an unknown worker whose startup timed out can be released");
+      const evidence = { error: "released by owner" };
+      this.db.query("UPDATE worker_runs SET state='failed', launch_pending=0, lookup_error=NULL, evidence=? WHERE id=?")
+        .run(JSON.stringify(evidence), id);
+      this.audit("worker.release", id);
+      return { id, state: "failed", evidence };
+    }).immediate();
   }
   recordNativeTask(workerId: string, taskId: string) {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);

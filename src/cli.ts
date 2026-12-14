@@ -32,6 +32,7 @@ Commands:
   beat tick                        Poll due configured sources for active projects
   workers list [project]           List stored worker runs and completion evidence
   workers sync [project]           Collect worker results from Orca
+  workers release <worker-id>      Release an uncertain startup after checking Orca
   messages send <from> <to> <subject> <body>
   messages list [project]          List durable messages
   messages deliver <id> <recipient> Record a delivery attempt (maximum 3)
@@ -92,6 +93,7 @@ export async function runCli(args = process.argv.slice(2)) {
             case "project dispatch": requireCount(3); output(await dispatchIssues(store, new OrcaAdapter(), arg(2))); break;
             case "workers list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(listWorkers(store, words[2])); break;
             case "workers sync": if (words.length > 3) throw new Error("Wrong number of arguments"); output(await syncWorkers(store, new OrcaAdapter(), words[2])); break;
+            case "workers release": requireCount(3); output(store.releaseWorker(arg(2))); break;
             case "beat tick": requireCount(2); output(await tick(store, { token: process.env.GITHUB_TOKEN })); break;
             case "beat poll": {
               requireCount(4);
