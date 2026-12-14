@@ -8,6 +8,7 @@ import { pollRepository, tick } from "./scheduler";
 import { deployProject, dispatchIssues, listWorkers, projectExecutionStatus, syncWorkers } from "./orchestrator";
 import { atlasStatus, deployAtlas, runAtlasMcp } from "./atlas";
 import { down, runService, serviceSettings, serviceStatus, up } from "./service";
+import { adoptFromTerminal, runBotMcp } from "./adoption";
 
 const help = `Usage: pod [--help] [--version] [--json] <command>
 
@@ -15,6 +16,7 @@ Commands:
   up                               Install and start Pod on macOS
   down                             Stop the background service
   atlas deploy [--dry-run]         Post the Atlas card from an Orca bot chat
+  adopt <bot> --project <id> [--lane <name>] [--run <id>] [--yes]  Adopt a local Orca bot from a plain terminal
   project plan <manifest>          Validate and preview a project manifest
   project register <manifest>      Register a draft project (no deployment)
   project deploy <id> [--dry-run]  Post bot cards for a project in Orca
@@ -58,11 +60,15 @@ export async function runCli(args = process.argv.slice(2)) {
     }
     else if (words.length === 2 && words[0] === "orca" && words[1] === "projects") { output(await new OrcaAdapter().listProjects()); }
     else if (words.length === 1 && words[0] === "doctor") { const adapter = new OrcaAdapter(); output({ ...await adapter.health(), adapter: (await adapter.discoverCapabilities()).adapter }); }
+    else if (words[0] === "adopt") { output(await adoptFromTerminal(words.slice(1))); }
     else {
       const command = `${words[0]} ${words[1] ?? ""}`;
       if (command === "atlas mcp") {
         requireCount(3);
         await runAtlasMcp(arg(2));
+      } else if (command === "bot mcp") {
+        requireCount(4);
+        await runBotMcp(arg(2), arg(3));
       } else if (command === "up ") {
         requireCount(1); output(await up(defaultDatabasePath(), new OrcaAdapter()));
       } else if (command === "down ") {
@@ -110,11 +116,11 @@ export async function runCli(args = process.argv.slice(2)) {
             }
             case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
             case "projects list": requireCount(2); output(store.projects()); break;
-            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, ...projectExecutionStatus(store, project), provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
+            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, ...projectExecutionStatus(store, project, { showConflictOwner: true }), provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
             case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
             case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
             case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store.path)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects().map(project => ({ ...project, ...projectExecutionStatus(store, project) })), dependencies: store.dependencies() }); break;
+            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store.path)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects().map(project => ({ ...project, ...projectExecutionStatus(store, project, { showConflictOwner: true }) })), dependencies: store.dependencies() }); break;
             case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
             case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
             case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;

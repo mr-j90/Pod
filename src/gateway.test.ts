@@ -272,7 +272,20 @@ test('gateway authenticates and confines project and inbox reads', async () => {
     const inbox = await (await rpc(beta, 'tools/call', { name: 'pod_get_inbox', arguments: {} })).json();
     expect(JSON.parse(inbox.result.content[0].text).length).toBe(1);
     const atlasTools = await (await rpc(atlas, 'tools/list')).json();
-    expect(atlasTools.result.tools.map((tool: {name: string}) => tool.name)).not.toContain('pod_send_message');
+    expect(atlasTools.result.tools.map((tool: {name: string}) => tool.name).sort()).toEqual([
+      'fleet_get_project', 'fleet_list_projects', 'pod_add_project', 'pod_get_portfolio_status',
+      'pod_get_project', 'pod_list_projects', 'pod_propose_project',
+    ]);
+    expect(listed.result.tools.map((tool: {name: string}) => tool.name).sort()).toEqual(
+      ['fleet', 'pod'].flatMap(prefix =>
+        ['ack_message', 'create_dependency', 'get_inbox', 'get_project', 'list_projects', 'resolve_dependency', 'send_message']
+          .map(name => `${prefix}_${name}`)),
+    );
+    const adopt = { bot: 'existing-bot', project: 'alpha', lane: 'default', yes: true };
+    expect((await (await rpc(atlas, 'tools/call', { name: 'pod_adopt_bot', arguments: adopt })).json()).result.isError).toBe(true);
+    expect((await fetch(`http://127.0.0.1:${server.port}/v1/projects/alpha/adopt`, {
+      method: 'POST', headers: { Authorization: `Bearer ${atlas}`, 'Content-Type': 'application/json' }, body: JSON.stringify(adopt),
+    })).status).toBe(404);
 
     expect((await get('/v1/projects')).status).toBe(401);
     expect((await get('/v1/projects', 'x'.repeat(32))).status).toBe(401);

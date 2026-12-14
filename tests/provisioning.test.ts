@@ -12,8 +12,8 @@ import { serviceCycle, serviceSettings, serviceStatus } from "../src/service";
 import * as service from "../src/service";
 import { runCli } from "../src/cli";
 import { Store } from "../src/store";
-import { parseManifest } from "../src/core";
-import { dispatchIssues, syncWorkers } from "../src/orchestrator";
+import { parseManifest, readManifest } from "../src/core";
+import { deployProject, dispatchIssues, syncWorkers } from "../src/orchestrator";
 import type { OrcaFixture } from "./fixtures/provisioning/orca";
 import { prepareCheckout } from "./fixtures/provisioning/checkout";
 
@@ -125,7 +125,7 @@ test("each lane requires its own card proof and uses its own Run", async () => {
     f.save({ ...initial, bots: [
       { id: "accepted-api", name: "pod-alpha-api", specialty: apiProof },
       { id: "preexisting", name: "pod-alpha-web", specialty: webProof },
-      { id: "wrong-marker", name: "pod-alpha", specialty: apiProof },
+      { id: "wrong-marker", name: "pod-alpha", specialty: "Unrelated marker" },
     ] });
     await cycle();
     expect(f.state().runs).toHaveLength(1);
@@ -923,6 +923,411 @@ function fixture() {
   };
   return { home, db, env, store, run, json, state, save, adapter, accept, register, close() { store.close(); rmSync(home, { force: true, recursive: true }); } };
 }
+
+const agentMarkers = ["ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN", "ORCA_STRUCTURED_SESSION",
+  "ORCA_CHAT_SCRATCH_DIR", "ORCA_TERMINAL_HANDLE"];
+
+function adoptionFixture() {
+  const f = fixture();
+  const env = { ...f.env, ...Object.fromEntries(agentMarkers.map(name => [name, undefined])),
+    POD_TEST_OWNER_SERVICE: "1", POD_ORCA_REPO_PATH: prepareCheckout(join(f.home, "alpha"), "fixtures/alpha") };
+  const bot = { id: "existing-bot", name: "Existing bot", specialty: "Maintain Alpha", model: "existing-model" };
+  f.save({ ...f.state(), bots: [bot] });
+  const manifest = laneManifest([apiLane, webLane]);
+  manifest.spec.integrations = { github: { repositories: ["fixtures/alpha"], issueTitlePrefix: "[pod]" } };
+  f.store.register(parseManifest(manifest));
+  const args = ["adopt", bot.name, "--project", "alpha", "--lane", "api"];
+  const run = (words = args, extra: Record<string, string> = {}) =>
+    spawnSync(process.execPath, [cli, ...words], { env: { ...env, ...extra }, encoding: "utf8", input: "y\n" });
+  const interactive = async (answer: string | undefined, onPrompt: () => void, bunFlags: string[] = [], adoptArgs: string[] = []) => {
+    let output = "", prompted = false, promptError: unknown;
+    const child = Bun.spawn([process.execPath, ...bunFlags, cli, ...args, ...adoptArgs], { env, terminal: {
+      data(terminal, bytes) {
+        output += new TextDecoder().decode(bytes);
+        if (prompted || !output.includes("[y/N]")) return;
+        prompted = true;
+        try { onPrompt(); } catch (error) { promptError = error; child.kill(); return; }
+        if (answer !== undefined) terminal.write(answer + "\n");
+      },
+    } });
+    const timer = setTimeout(() => child.kill(), 5000);
+    try {
+      const status = await child.exited;
+      if (promptError) throw promptError;
+      expect(prompted).toBe(true);
+      return { status, output };
+    } finally { clearTimeout(timer); child.terminal?.close(); }
+  };
+  return { ...f, bot, manifest, args, runAdopt: run, interactive };
+}
+
+test("adoption refuses agent sessions even with --yes and refuses piped confirmation", () => {
+  const f = adoptionFixture();
+  try {
+    const before = f.state();
+    for (const name of agentMarkers) {
+      const result = f.runAdopt([...f.args, "--yes"], { [name]: "agent", POD_TEST_NO_ORCA: "1" });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(/plain terminal/i);
+    }
+    const result = f.runAdopt(undefined, { POD_TEST_NO_ORCA: "1" });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/TTY.*--yes/i);
+    expect(f.store.latestProvisioning("alpha")).toBeNull();
+    expect(f.state()).toEqual(before);
+  } finally { f.close(); }
+});
+
+test("declining adoption after inspecting the bot and lane leaves no binding or Orca changes", async () => {
+  const f = adoptionFixture();
+  try {
+    const before = f.state();
+    const result = await f.interactive("", () => {
+      expect(f.state()).toEqual(before);
+      expect(f.store.latestProvisioning("alpha")).toBeNull();
+    });
+    expect(result.status).toBe(0);
+    expect(result.output).toContain(f.bot.name);
+    expect(result.output).toContain(f.bot.id);
+    expect(result.output).toContain(f.bot.model);
+    expect(result.output).toContain("fixtures/alpha");
+    expect(result.output).toContain("api");
+    expect(result.output).toMatch(/declined/i);
+    expect(f.store.latestProvisioning("alpha")).toBeNull();
+    expect(f.state()).toEqual(before);
+  } finally { f.close(); }
+});
+
+test("an expired adoption prompt leaves no binding or Orca changes", async () => {
+  const f = adoptionFixture();
+  try {
+    const before = f.state();
+    const expire = join(f.home, "expire.ts");
+    writeFileSync(expire, `const wait = globalThis.setTimeout;
+globalThis.setTimeout = (callback, ms, ...args) => wait(callback, ms === 300_000 ? 100 : ms, ...args);`);
+    const result = await f.interactive(undefined, () => {
+      expect(f.state()).toEqual(before);
+      expect(f.store.latestProvisioning("alpha")).toBeNull();
+    }, ["--preload", expire]);
+    expect(result.status).toBe(0);
+    expect(result.output).toContain('"state": "expired"');
+    expect(f.store.latestProvisioning("alpha")).toBeNull();
+    expect(f.state()).toEqual(before);
+  } finally { f.close(); }
+});
+
+test("adoption reuses only the selected bot-coordinated Run and dispatches and collects work for the bound lane", async () => {
+  const f = adoptionFixture();
+  try {
+    const run = { id: "existing-run", objective: "Maintain fixtures/beta", coordinator_handle: `home-${f.bot.id}` };
+    const unrelated = { ...run, id: "other-run", objective: "Maintain fixtures/alpha" };
+    const stranger = { ...run, id: "stranger-run", coordinator_handle: "another-home" };
+    f.save({ ...f.state(), runs: [run, unrelated, stranger] });
+    const before = f.state();
+    expect(f.runAdopt([...f.args, "--run", stranger.id, "--yes"]).stderr).toMatch(/not coordinated/i);
+    expect(f.state()).toEqual(before);
+    const result = await f.interactive("y", () => {
+      expect(f.state()).toEqual(before);
+      expect(f.store.latestProvisioning("alpha")).toBeNull();
+    }, [], ["--run", run.id]);
+    expect(result.status).toBe(0);
+    expect(result.output).toContain(run.id);
+    expect(result.output).toContain(unrelated.id);
+    expect(f.state()).toMatchObject({ offers: [], terminals: [], runs: before.runs,
+      tools: [{ name: "pod", botId: f.bot.id, source: expect.stringContaining("bot mcp") }] });
+    const resources = JSON.parse(f.store.latestProvisioning("alpha")!.resources);
+    expect(resources.lanes.api).toEqual({ repoId: "repo-alpha", caller: run.coordinator_handle, runId: run.id,
+      bot: { id: f.bot.id, name: f.bot.name, state: "active", runId: run.id } });
+    expect(f.store.project("alpha")?.state).toBe("active");
+    const cliArgs = ["bot", "mcp", f.bot.id, f.db];
+    const client = new Client({ name: "adoption-test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, ...cliArgs],
+      env: { ORCA_CLI_COMMAND: fakeOrca, POD_TEST_ORCA_STATE: join(f.home, "orca.json") } }));
+    try {
+      expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["pod_get_project", "pod_list_workers"]);
+      const result = await client.callTool({ name: "pod_get_project" });
+      expect(result.content).toEqual([{ type: "text", text: expect.stringContaining('"id":"alpha"') }]);
+      const orca = f.adapter();
+      orca.ensureTask = async (binding, { title }) => {
+        expect(binding).toMatchObject({ runId: run.id, caller: run.coordinator_handle });
+        return title;
+      };
+      orca.dispatchWorker = async (_, taskId) => ({ dispatchId: taskId, worktree: join(f.home, "worker") });
+      let finished = false;
+      orca.getExecutionStatus = async () => finished ? { state: "succeeded", evidence: { kind: "worker_report", report: run.id } } : undefined;
+      const issue = (number: number, title: string, labels: string[]) =>
+        ({ sourceId: String(number), number, title, labels, state: "open", updatedAt: "2026-01-01T00:00:00Z" });
+      f.store.ingestIssues("alpha", "github:fixtures/alpha", [
+        issue(1, "[pod] API work", ["api"]), issue(2, "[pod][web] Web work", []), issue(3, "Outside the project filter", ["api"]),
+      ], undefined);
+      await dispatchIssues(f.store, orca, "alpha");
+      expect(f.store.workers("alpha")).toEqual([expect.objectContaining({ sourceId: "1", lane: "api", runId: run.id, state: "running" })]);
+      const adoptedState = f.state();
+      f.store.register(parseManifest({ ...f.manifest, spec: { ...f.manifest.spec, orchestrators: [webLane] } }));
+      f.store.ingestIssues("alpha", "github:fixtures/alpha", [issue(4, "[pod] New API work after removal", ["api"])], undefined);
+      finished = true;
+      await serviceCycle(f.store, orca, noIssues);
+      expect(f.store.workers("alpha")).toEqual([expect.objectContaining({ sourceId: "1", lane: "api", runId: run.id, state: "succeeded" })]);
+      expect(f.state()).toEqual(adoptedState);
+      expect((await client.callTool({ name: "pod_get_project" })).isError).toBe(true);
+    } finally { await client.close(); }
+  } finally { f.close(); }
+});
+
+test("adoption by explicit ID creates its own Run when needed, and refuses Atlas and bots already bound", () => {
+  const f = adoptionFixture();
+  try {
+    f.store.register(readManifest(join(fixtures, "beta.yaml")));
+    f.store.beginAtlasDeployment("http://127.0.0.1:8787/mcp");
+    f.store.saveAtlasDeployment({ id: "atlas-bot", name: "Atlas", state: "active" }, "active");
+    const other = { id: "atlas-bot", name: "Renamed Atlas", specialty: "Portfolio" };
+    const unrelated = { id: "other-repo", objective: "Maintain fixtures/beta, coordinate with fixtures/alpha", coordinator_handle: `home-${f.bot.id}` };
+    f.save({ ...f.state(), bots: [f.bot, other], runs: [unrelated] });
+    const before = f.state();
+    expect(f.runAdopt(["adopt", "Existing", "--project", "alpha", "--yes"]).stderr).toMatch(/unknown.*bot/i);
+    expect(f.runAdopt(["adopt", other.id, "--project", "alpha", "--yes"]).stderr).toMatch(/atlas/i);
+    expect(f.state()).toEqual(before);
+
+    const args = ["adopt", f.bot.id, "--project", "alpha", "--yes"];
+    const result = f.runAdopt(args);
+    expect(result.stderr).not.toContain("Error");
+    expect(result.status).toBe(0);
+    expect(f.state()).toMatchObject({ offers: [], runs: [unrelated, { id: "run-2" }], tools: [{ botId: f.bot.id, name: "pod" }] });
+    const deployment = JSON.parse(f.store.latestProvisioning("alpha")!.resources);
+    expect(deployment).toMatchObject({ runId: "run-2", bot: { id: f.bot.id, runId: "run-2", state: "active" } });
+    const adopted = f.state();
+    expect(f.runAdopt([...f.args, "--yes"]).stderr).toMatch(/already bound/i);
+    const betaPath = prepareCheckout(join(f.home, "beta"), "fixtures/beta");
+    expect(f.runAdopt(["adopt", f.bot.id, "--project", "beta", "--yes"], { POD_ORCA_REPO_PATH: betaPath }).stderr).toMatch(/already bound/i);
+    expect(f.store.latestProvisioning("beta")).toBeNull();
+    expect(f.state()).toEqual(adopted);
+  } finally { f.close(); }
+});
+
+test("a renamed card bot stays reserved before reconciliation and cannot be adopted elsewhere", async () => {
+  const f = adoptionFixture();
+  try {
+    const args = ["project", "deploy", "alpha"];
+    const path = join(f.home, "alpha");
+    f.json(args, { POD_ORCA_REPO_PATH: path, ORCA_AGENT_SESSION_ID: "existing-bot-chat" });
+    f.accept("pod-alpha-api");
+    const bot = f.state().bots.find(bot => bot.name === "pod-alpha-api")!;
+    renameFakeBot(f, bot.name);
+    f.store.register(readManifest(join(fixtures, "beta.yaml")));
+    const betaPath = prepareCheckout(join(f.home, "beta"), "fixtures/beta");
+    const before = f.state();
+    const result = f.runAdopt(["adopt", bot.id, "--project", "beta", "--yes"], { POD_ORCA_REPO_PATH: betaPath });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/already bound.*alpha \/ api/);
+    expect(f.state()).toEqual(before);
+    expect(f.store.latestProvisioning("beta")).toBeNull();
+    await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
+    expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(
+      expect.objectContaining({ name: "api", bot: { id: bot.id, name: "pod-alpha-api-retired", state: "active" } }),
+    );
+  } finally { f.close(); }
+});
+
+test("a renamed Atlas card bot stays reserved before Atlas tool setup", async () => {
+  const f = adoptionFixture();
+  try {
+    f.json(["atlas", "deploy"], { ORCA_AGENT_SESSION_ID: "existing-bot-chat" });
+    f.accept("Atlas");
+    const bot = f.state().bots.find(bot => bot.name === "Atlas")!;
+    renameFakeBot(f, bot.name);
+    const before = f.state();
+    expect(f.runAdopt(["adopt", bot.id, "--project", "alpha", "--yes"]).stderr).toMatch(/atlas cannot be adopted/i);
+    expect(f.state()).toEqual(before);
+    await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
+    expect(f.store.activeAtlas()?.bot.id).toBe(bot.id);
+    expect(f.store.latestProvisioning("alpha")).toBeNull();
+  } finally { f.close(); }
+});
+
+test("a card accepted during adoption after the claim is orphaned in active project status", async () => {
+  const f = adoptionFixture();
+  try {
+    f.json(["project", "deploy", "alpha"], {
+      POD_ORCA_REPO_PATH: join(f.home, "alpha"), ORCA_AGENT_SESSION_ID: "existing-bot-chat",
+    });
+    f.accept("pod-alpha");
+    f.accept("pod-alpha-web");
+    const adapter = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    await serviceCycle(f.store, adapter, noIssues);
+    const result = f.runAdopt([...f.args, "--yes"], { POD_TEST_ACCEPT_AT_TOOL_ADD: "pod-alpha-api" });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("pod-alpha-api");
+    expect(f.state().proofAtToolAdd).toBeNull();
+    const orphan = f.state().bots.find(bot => bot.name === "pod-alpha-api")!;
+    await serviceCycle(f.store, adapter, noIssues);
+    expect(f.state().runs).toHaveLength(3);
+    expect(JSON.parse(f.store.latestProvisioning("alpha")!.resources).lanes.api.bot).toMatchObject({ id: f.bot.id, state: "active" });
+    expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(expect.objectContaining({
+      name: "api", state: "active", orphanedBots: [expect.objectContaining({ id: orphan.id })],
+    }));
+  } finally { f.close(); }
+});
+
+test("a failed lane setup reserves the accepted ID until explicit deploy confirms that it is gone", async () => {
+  const f = adoptionFixture();
+  try {
+    const args = ["project", "deploy", "alpha"];
+    const env = {
+      POD_ORCA_REPO_PATH: join(f.home, "alpha"), ORCA_AGENT_SESSION_ID: "existing-bot-chat",
+    };
+    f.json(args, env);
+    f.accept("pod-alpha-api");
+    const old = f.state().bots.find(bot => bot.name === "pod-alpha-api")!;
+    const broken = f.adapter();
+    broken.provisionProject = async () => { throw new Error("Run setup failed"); };
+    await serviceCycle(f.store, broken, noIssues);
+    const offerCount = f.state().offers.length;
+    f.json(args, env);
+    expect(f.state().offers).toHaveLength(offerCount);
+    f.save({ ...f.state(), bots: f.state().bots.filter(bot => bot.id === f.bot.id) });
+    await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
+    expect(f.state().runs).toEqual([]);
+    const before = f.state();
+    expect(f.runAdopt([...f.args, "--yes"]).stderr).toMatch(/already has a bot/i);
+    expect(f.run(args, { ...env, POD_TEST_ROSTER_UNAVAILABLE: "1" }).stderr).toContain("Bot roster is unavailable");
+    expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(expect.objectContaining({
+      name: "api", bot: { id: old.id, name: old.name, state: "accepted" },
+    }));
+    expect(f.state()).toEqual(before);
+    await deployProject(f.store, f.adapter(), "alpha", { repoPath: env.POD_ORCA_REPO_PATH, replaceMissingAccepted: false });
+    expect(f.state()).toEqual(before);
+
+    f.json(args, env);
+    expect(f.state().offers).toHaveLength(offerCount + 1);
+    expect(f.state().offers.at(-1)!.purpose).not.toBe(before.offers.find(offer => offer.name === old.name)!.purpose);
+    f.save({ ...f.state(), bots: [...f.state().bots, { ...old, id: "replacement-api", specialty: f.state().offers.at(-1)!.purpose }] });
+    await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
+    expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(expect.objectContaining({
+      name: "api", bot: { id: "replacement-api", name: old.name, state: "active" },
+    }));
+  } finally { f.close(); }
+});
+
+test("Atlas deploy replaces a deleted accepted bot only after a successful roster read", async () => {
+  const f = adoptionFixture();
+  try {
+    const args = ["atlas", "deploy"];
+    const env = { ORCA_AGENT_SESSION_ID: "existing-bot-chat" };
+    f.json(args, env);
+    f.accept("Atlas");
+    const old = f.state().bots.find(bot => bot.name === "Atlas")!;
+    const broken = f.adapter();
+    broken.ensureBotTool = async () => { throw new Error("Atlas tool setup failed"); };
+    await serviceCycle(f.store, broken, noIssues);
+    f.json(args, env);
+    expect(f.state().offers).toHaveLength(1);
+
+    f.save({ ...f.state(), bots: f.state().bots.filter(bot => bot.id !== old.id) });
+    await serviceCycle(f.store, f.adapter(), noIssues);
+    expect(f.run(args, { ...env, POD_TEST_ROSTER_UNAVAILABLE: "1" }).stderr).toContain("Bot roster is unavailable");
+    expect(f.store.atlasStatus()?.bot).toMatchObject({ state: "accepted", id: old.id });
+    expect(f.state().offers).toHaveLength(1);
+
+    f.json(args, env);
+    expect(f.state().offers).toHaveLength(2);
+    expect(f.state().offers[1]!.purpose).not.toBe(f.state().offers[0]!.purpose);
+    f.save({ ...f.state(), bots: [...f.state().bots, { ...old, id: "replacement-atlas", specialty: f.state().offers[1]!.purpose }] });
+    await serviceCycle(f.store, f.adapter(), noIssues);
+    expect(f.store.activeAtlas()?.bot.id).toBe("replacement-atlas");
+  } finally { f.close(); }
+});
+
+test("card reconciliation orphans a bot ID already bound elsewhere, and bot tools reject old duplicate bindings", async () => {
+  const f = adoptionFixture();
+  try {
+    const env = f.register("beta");
+    const before = f.json(["project", "deploy", "alpha"], {
+      POD_ORCA_REPO_PATH: join(f.home, "alpha"), ORCA_AGENT_SESSION_ID: "existing-bot-chat",
+    });
+    f.accept("pod-alpha-api");
+    const bot = f.state().bots.find(bot => bot.name === "pod-alpha-api")!;
+    const active = { bot: { name: bot.name, id: bot.id, state: "active" as const, runId: "beta-run" },
+      caller: "beta-caller", repoId: "beta-repo", runId: "beta-run" };
+    const { run } = f.store.beginDeployment(f.store.project("beta")!, { path: env.POD_ORCA_REPO_PATH, identity: "beta-checkout" });
+    f.store.saveProvisioning(run, active, "active");
+    const client = new Client({ name: "duplicate-test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "bot", "mcp", bot.id, f.db],
+      env: { ORCA_CLI_COMMAND: fakeOrca, POD_TEST_ORCA_STATE: join(f.home, "orca.json") } }));
+    try {
+      const tools = ["pod_get_project", "pod_list_workers"];
+      for (const name of tools) expect((await client.callTool({ name })).isError).toBe(true);
+      await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
+      expect(f.state().runs).toEqual([]);
+      expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(expect.objectContaining({
+        name: "api", orphanedBots: [expect.objectContaining({ id: bot.id })],
+      }));
+      expect((await client.callTool({ name: "pod_get_project" })).isError).toBeUndefined();
+      f.store.db.query("UPDATE provisioning_runs SET resources=json_set(resources, '$.lanes.api', json(?)) WHERE id=?")
+        .run(JSON.stringify(active), before.provisioningRunId);
+      for (const name of tools) expect((await client.callTool({ name })).isError).toBe(true);
+    } finally { await client.close(); }
+  } finally { f.close(); }
+});
+
+test("orphan diagnostics show the conflicting lane only in owner CLI status", async () => {
+  const f = adoptionFixture();
+  const client = new Client({ name: "orphan-status-test", version: "1" });
+  const token = "a".repeat(32), config = join(f.home, "gateway.json");
+  writeFileSync(config, JSON.stringify({ principals: [{ id: "alpha", role: "project", projects: ["alpha"], token }] }), { mode: 0o600 });
+  const server = startGateway(config, 0, { database: f.db, orca: f.adapter() });
+  try {
+    const env = f.register("beta");
+    f.json(["project", "deploy", "alpha"], {
+      POD_ORCA_REPO_PATH: join(f.home, "alpha"), ORCA_AGENT_SESSION_ID: "existing-bot-chat",
+    });
+    expect(f.runAdopt(["adopt", f.bot.id, "--project", "alpha", "--yes"]).status).toBe(0);
+    f.accept("pod-alpha-api");
+    const orphan = f.state().bots.find(bot => bot.name === "pod-alpha-api")!;
+    renameFakeBot(f, orphan.name);
+    const { run } = f.store.beginDeployment(f.store.project("beta")!, { path: env.POD_ORCA_REPO_PATH, identity: "beta-checkout" });
+    f.store.saveProvisioning(run, { bot: { name: orphan.name, id: orphan.id, state: "active", runId: "beta-run" },
+      caller: "beta-caller", repoId: "beta-repo", runId: "beta-run" }, "active");
+    await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
+    const ownerReason = "Orca bot ID is already bound to beta / default";
+    const scopedReason = "Orca bot is already bound to another lane";
+    const diagnostic = (reason: string) => expect.objectContaining({
+      name: "api", error: reason, orphanedBots: [expect.objectContaining({ id: orphan.id, reason })],
+    });
+    expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(diagnostic(ownerReason));
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "bot", "mcp", f.bot.id, f.db],
+      env: { ORCA_CLI_COMMAND: fakeOrca, POD_TEST_ORCA_STATE: join(f.home, "orca.json") } }));
+    const result = await client.callTool({ name: "pod_get_project" }) as { content: { text: string }[] };
+    const http = await fetch(`http://127.0.0.1:${server.port}/v1/projects/alpha/status`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(http.status).toBe(200);
+    for (const text of [result.content[0]!.text, await http.text()]) {
+      expect(text).not.toContain("beta / default");
+      expect(JSON.parse(text).lanes).toContainEqual(diagnostic(scopedReason));
+    }
+    const redeploy = f.json(["project", "deploy", "alpha"], { ORCA_AGENT_SESSION_ID: "existing-bot-chat" });
+    expect(JSON.stringify(redeploy)).not.toContain("beta / default");
+    expect(redeploy.resources.lanes.api.orphanedBots[0].reason).toBe(scopedReason);
+  } finally { await client.close(); await server.stop(true); f.close(); }
+});
+
+test("a confirmed adoption retries a lost Run receipt without duplicating tools, terminals or Runs", () => {
+  const f = adoptionFixture();
+  try {
+    const args = [...f.args, "--yes"];
+    const failed = f.runAdopt(args, { POD_TEST_LOST_RUN_RECEIPT: "1" });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toMatch(/failed without a receipt/);
+    const afterFailure = f.state();
+    expect(afterFailure.runs).toHaveLength(1);
+    expect(afterFailure.terminals).toHaveLength(1);
+    expect(afterFailure.tools).toHaveLength(1);
+    expect(f.store.project("alpha")?.state).toBe("degraded");
+    expect(f.runAdopt(args).status).toBe(0);
+    expect(f.state()).toEqual(afterFailure);
+    expect(JSON.parse(f.store.latestProvisioning("alpha")!.resources).lanes.api).toMatchObject({
+      runId: "run-1", bot: { id: f.bot.id, state: "active", runId: "run-1" },
+    });
+  } finally { f.close(); }
+});
 
 test("registered YAML projects post cards in agent sessions and activate from a headless service", async () => {
   const f = fixture();

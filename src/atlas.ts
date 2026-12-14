@@ -103,7 +103,8 @@ export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discove
   let bot = deployment.bot ?? undefined;
   try {
     await requireCapabilities(orca, 'ensureBot');
-    bot = await orca.ensurePersistentBot(atlas, bot, progress => { bot = progress; store.saveAtlasDeployment(bot); });
+    bot = await orca.ensurePersistentBot({ ...atlas, replaceMissingAccepted: true }, bot,
+      progress => { bot = progress; store.saveAtlasDeployment(bot); });
     return store.saveAtlasDeployment(bot, 'awaiting_owner_acceptance');
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -126,14 +127,25 @@ export async function reconcileAtlas(store: Store, orca: Pick<OrcaAdapter, 'find
   }
   const bot = await orca.findAcceptedBot(current.bot);
   if (!bot || !current.bot?.offer) return;
-  const deployment = store.beginAtlasDeployment(current.mcpUrl, current.bot.offer.purpose);
-  if (deployment.state === 'active') return;
+  const offer = current.bot.offer;
+  const pending = { ...bot, offer, state: 'accepted' as const };
+  const claimed = store.db.transaction(() => {
+    const deployment = store.beginAtlasDeployment(current.mcpUrl, offer.purpose);
+    if (deployment.state === 'active') return false;
+    if (store.botBindings(bot.id, offer.purpose).lanes.length) {
+      store.saveAtlasDeployment(undefined, 'degraded', `Orphaned Atlas card bot ${bot.id}: already bound to a project lane`);
+      return false;
+    }
+    store.saveAtlasDeployment(pending);
+    return true;
+  }).immediate();
+  if (!claimed) return;
   try {
     ensureAtlasToken(store.path);
     await orca.ensureBotTool(bot.id, 'pod', command);
     store.saveAtlasDeployment(bot, 'active');
   } catch (error) {
-    store.saveAtlasDeployment(current.bot, 'degraded', error instanceof Error ? error.message : String(error));
+    store.saveAtlasDeployment(pending, 'degraded', error instanceof Error ? error.message : String(error));
     throw error;
   }
 }

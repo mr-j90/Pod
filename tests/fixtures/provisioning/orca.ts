@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
+import { Database } from "bun:sqlite";
 
 type Offer = { name: string; purpose: string; does: string; chatId?: string; model?: string };
-type Bot = { id: string; name: string; specialty: string };
+type Bot = { id: string; name: string; specialty: string; model?: string };
 
 export type OrcaFixture = {
   repos: { id: string; path: string }[];
@@ -13,13 +14,15 @@ export type OrcaFixture = {
   bots: Bot[];
   tools?: { botId: string; name: string; source: string }[];
   terminalListsWithoutLayouts?: number;
+  proofAtToolAdd?: string | null;
 };
 
 const args = process.argv.slice(2);
 if (process.env.POD_TEST_NO_ORCA) throw new Error("Unexpected fake Orca command");
 const flag = (name: string) => args[args.indexOf(name) + 1];
 const file = process.env.POD_TEST_ORCA_STATE!;
-const state: OrcaFixture = JSON.parse(readFileSync(file, "utf8"));
+const original = readFileSync(file, "utf8");
+const state: OrcaFixture = JSON.parse(original);
 const reply = (result: object) => console.log(JSON.stringify({ ok: true, result }));
 const reject = (code: string, message: string) => {
   console.log(JSON.stringify({ ok: false, error: { code, message } }));
@@ -72,7 +75,10 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     else reply({ run });
     break;
   }
-  case "bot list": reply({ bots: state.bots, unreachable: [] }); break;
+  case "bot list":
+    if (process.env.POD_TEST_ROSTER_UNAVAILABLE) reject("unavailable", "Bot roster is unavailable");
+    else reply({ bots: state.bots, unreachable: [] });
+    break;
   case "bot chats": {
     const bot = state.bots.find(bot => bot.id === flag("--bot"));
     if (!bot) throw new Error("Expected the persistent Atlas bot ID");
@@ -85,6 +91,15 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     if (!state.bots.some(bot => bot.id === botId)) throw new Error(`Unexpected bot ${botId}`);
     state.tools ??= [];
     if (args[2] === "add") {
+      if (process.env.POD_TEST_ACCEPT_AT_TOOL_ADD) {
+        const offer = state.offers.find(offer => offer.name === process.env.POD_TEST_ACCEPT_AT_TOOL_ADD)!;
+        const db = new Database(process.env.POD_DB!, { readonly: true });
+        try {
+          state.proofAtToolAdd = db.query<{ proof: string | null }, []>(`SELECT json_extract(resources, '$.lanes.api.bot.offer.purpose') AS proof
+            FROM provisioning_runs WHERE project_id='alpha' ORDER BY rowid DESC LIMIT 1`).get()!.proof;
+        } finally { db.close(); }
+        state.bots.push({ id: "late-card-bot", name: offer.name, specialty: offer.purpose });
+      }
       const tool = { botId, name: flag("--name"), source: args[3]! };
       if (state.tools.some(entry => entry.botId === botId && entry.name === tool.name)) throw new Error("Duplicate MCP tool");
       state.tools.push(tool);
@@ -108,4 +123,5 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
   }
   default: throw new Error(`Unexpected Orca command: ${args.join(" ")}`);
 }
-writeFileSync(file, JSON.stringify(state));
+const updated = JSON.stringify(state);
+if (updated !== original) writeFileSync(file, updated);

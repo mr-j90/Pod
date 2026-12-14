@@ -9,7 +9,7 @@ import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
 import { deployProject, dispatchIssues, syncWorkers } from "./orchestrator";
 import { tick } from "./scheduler";
-import { inspectDatabase, processRunning, Store } from "./store";
+import { inspectDatabase, processRunning, Store, type DeploymentResources } from "./store";
 import type { TriageOptions } from "./triage";
 
 const execFileAsync = promisify(execFile);
@@ -195,11 +195,14 @@ export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Par
   store.expireStartingWorkers(options.now ?? new Date());
   const atlasReady = await run("Atlas", () => reconcileAtlas(store, orca, refreshAtlasTool));
   for (const project of store.projects()) {
-    const state = store.latestProvisioning(project.id)?.state;
-    if ((project.state === "active" || ["awaiting_owner_acceptance", "provisioning", "degraded"].includes(project.state)) &&
-        state && state !== "active") {
-      await run(project.id, () => deployProject(store, orca, project, { reconcile: true }));
-    }
+    const deployment = store.latestProvisioning(project.id);
+    if (!deployment || !["active", "awaiting_owner_acceptance", "provisioning", "degraded"].includes(project.state)) continue;
+    await run(project.id, async () => {
+      const { lanes, ...fallback }: DeploymentResources = JSON.parse(deployment.resources);
+      if (deployment.state !== "active" || [fallback, ...Object.values(lanes ?? {})].some(lane => lane.retiredOffers?.length)) {
+        await deployProject(store, orca, project, { reconcile: true });
+      }
+    });
   }
   const projects = store.projects();
   await run("Beat", async () => {

@@ -348,7 +348,7 @@ test("a project bot ID from before the offer cannot provision even with the matc
   } finally { f.close(); }
 });
 
-test("one project's current offer marker cannot activate another project", async () => {
+test("duplicate offer markers are ambiguous even when only one bot has the offered name", async () => {
   const f = fixture();
   try {
     for (const id of ["alpha", "beta"]) {
@@ -365,12 +365,13 @@ test("one project's current offer marker cannot activate another project", async
     f.bots.push({ id: "accepted-alpha", name: "pod-alpha", specialty: alpha },
       { id: "wrong-beta", name: "pod-beta", specialty: alpha });
     await serviceCycle(f.store, f.orca, noIssues);
-    expect(f.store.project("alpha")?.state).toBe("active");
+    expect(f.store.project("alpha")?.state).toBe("awaiting_owner_acceptance");
     expect(f.store.project("beta")?.state).toBe("awaiting_owner_acceptance");
-    expect(f.mutations()).toEqual(["bot create", "bot create", "repo add", "terminal create", "orchestration run-create"]);
+    expect(f.mutations()).toEqual(["bot create", "bot create"]);
 
     f.bots.splice(1, 1, { id: "accepted-beta", name: "pod-beta", specialty: beta });
     await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.project("alpha")?.state).toBe("active");
     expect(f.store.project("beta")?.state).toBe("active");
   } finally { f.close(); }
 });
