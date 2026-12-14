@@ -175,7 +175,9 @@ export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Par
   store.expireStartingWorkers(options.now ?? new Date());
   const atlasReady = await run("Atlas", () => reconcileAtlas(store, orca, refreshAtlasTool));
   for (const project of store.projects()) {
-    if (["awaiting_owner_acceptance", "provisioning", "degraded"].includes(project.state)) {
+    const state = store.latestProvisioning(project.id)?.state;
+    if ((project.state === "active" || ["awaiting_owner_acceptance", "provisioning", "degraded"].includes(project.state)) &&
+        state && state !== "active") {
       await run(project.id, () => deployProject(store, orca, project, { reconcile: true }));
     }
   }

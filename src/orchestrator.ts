@@ -1,20 +1,11 @@
 import { resolve } from "node:path";
-import { assertCheckout, resolveCheckout, validateGitCheckout } from "./checkout";
-import { githubRepository, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, workerConcurrency } from "./core";
+import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } from "./checkout";
+import { githubRepository, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
-import { manifestHash, type DeploymentResources, type Project, type Store } from "./store";
+import { activeLane, laneResources, manifestHash, type DeploymentResources, type LaneResources, type Project, type Store, type WorkerRun } from "./store";
+import type { GithubIssue } from "./beat";
 
 type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findAcceptedBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
-
-type ProjectSpec = {
-  beat?: { enabled?: boolean; pollingInterval?: string };
-  lifecycle?: { desiredState?: string };
-  orchestrator?: { template?: string; version?: string; provider?: string; model?: string };
-  integrations?: { github?: { repositories?: string[]; issueTitlePrefix?: string } };
-  execution?: { maxConcurrentWorkers?: number };
-};
-
-function specFor(project: Project): ProjectSpec { return JSON.parse(project.manifest).spec ?? {}; }
 
 const projectOrchestratorTemplate = {
   name: "project-orchestrator",
@@ -59,22 +50,23 @@ function requireActiveCodex(spec: ProjectSpec) {
   if (spec.lifecycle?.desiredState !== "active" || spec.orchestrator?.provider !== "codex") throw new OrcaAdapterError("unsupported", "Deployment requires a Codex orchestrator and desired state active");
 }
 
-function deploymentSettings(spec: ProjectSpec) {
+function deploymentSettings(id: string, spec: ProjectSpec) {
   requireActiveCodex(spec);
   issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
-  workerConcurrency(spec.execution?.maxConcurrentWorkers);
   if (spec.beat?.enabled || spec.beat?.pollingInterval !== undefined) nextBeatPollAt(spec.beat.pollingInterval);
-  return { repository: repositoryFor(spec), model: orchestratorModel(spec.orchestrator?.model) };
+  const limit = projectWorkerLimit(spec.orchestrators, spec.execution?.maxConcurrentWorkers);
+  const lanes = projectLanes(id, spec, orchestratorModel(spec.orchestrator?.model), limit);
+  return { repository: repositoryFor(spec), lanes };
 }
 
 export function planProjectProposal(project: Project, repoPath?: string) {
   projectId(project.id);
   const spec = specFor(project);
-  const { repository } = deploymentSettings(spec);
+  const { repository, lanes } = deploymentSettings(project.id, spec);
   const plan = deploymentPlan(project, resolveTemplate(spec), repoPath);
   const checkout = resolveCheckout(plan.path);
   validateGitCheckout(checkout, repository);
-  return { plan: { ...plan, path: checkout.path, repository }, checkout };
+  return { plan: { ...plan, path: checkout.path, repository, ...(spec.orchestrators !== undefined && { lanes }) }, checkout };
 }
 
 export async function deployProject(store: Store, adapter: Adapter, target: string | Project, options: {
@@ -84,58 +76,95 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   const { id } = project;
   const spec = specFor(project);
   const resolvedTemplate = resolveTemplate(spec);
-  const { repository, model } = deploymentSettings(spec);
+  const { repository, lanes } = deploymentSettings(id, spec);
   const suggestedPath = options.repoPath ?? (options.reconcile ? undefined : process.env.POD_ORCA_REPO_PATH);
   const plan = deploymentPlan(project, resolvedTemplate, suggestedPath);
-  if (options.dryRun) return { ...plan, repository, dryRun: true };
+  if (options.dryRun) return { ...plan, repository, ...(spec.orchestrators !== undefined && { lanes }), dryRun: true };
   const history = store.provisioningRuns(id);
-  const previous: DeploymentResources = history[0] ? JSON.parse(history[0].resources) : {};
-  const sameManifest = history[0]?.manifestHash === plan.manifestHash;
-  let accepted;
+  const latest = history[0];
+  const previous: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
+  const sameManifest = latest?.manifestHash === plan.manifestHash;
+  const accepted = new Map<string, NonNullable<Awaited<ReturnType<Adapter["findAcceptedBot"]>>>>();
+  let failure: { error: unknown; message: string } | undefined;
+  const recordFailure = (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    failure ??= { error, message };
+    return message;
+  };
+  let offeredCheckout: Checkout | undefined;
   if (options.reconcile) {
-    if (!sameManifest || !previous.repoPath || !previous.checkoutIdentity || !previous.bot?.offer) return;
-    accepted = await adapter.findAcceptedBot(previous.bot);
-    if (!accepted) return;
-    assertCheckout({ path: previous.repoPath, identity: previous.checkoutIdentity });
+    if (!sameManifest || !previous.repoPath || !previous.checkoutIdentity) return;
+    for (const { name } of lanes) {
+      const { bot } = laneResources(previous, name);
+      if (!bot?.offer || bot.state === "active") continue;
+      try {
+        const match = await adapter.findAcceptedBot(bot);
+        if (match) accepted.set(name, match);
+      } catch (error) { recordFailure(error); }
+    }
+    const interrupted = latest.state === "provisioning" && lanes.some(({ name }) => activeLane(laneResources(previous, name)));
+    if (!accepted.size && !interrupted) {
+      if (failure) throw failure.error;
+      return;
+    }
+    offeredCheckout = { path: previous.repoPath, identity: previous.checkoutIdentity };
+    assertCheckout(offeredCheckout);
   }
-  const checkout = suggestedPath || (project.state !== "active" || !sameManifest)
+  const checkout = !options.reconcile && (suggestedPath || project.state !== "active" || !sameManifest || latest.state !== "active")
     ? resolveCheckout(suggestedPath ?? previous.repoPath)
     : undefined;
-  if (checkout && !options.reconcile) validateGitCheckout(checkout, repository);
-  const { run, unchanged } = store.beginDeployment(project, checkout, options.reconcile ? previous.bot?.offer?.purpose : undefined);
+  if (checkout) validateGitCheckout(checkout, repository);
+  const { run, unchanged } = store.beginDeployment(project, checkout, options.reconcile ? latest : undefined);
   let resources: DeploymentResources = JSON.parse(run.resources);
   const deployment = { projectId: id, template: plan.template, unchanged, provisioningRunId: run.id };
   if (unchanged) return { ...deployment, state: run.state, resources };
   const { does, reports } = resolvedTemplate;
-  const name = resources.bot?.name ?? projectBotName(id, history.some(prior => prior.id !== run.id) ? run.id.slice(0, 8) : undefined);
-  const purpose = "Coordinate Pod project work.";
-  const save = (progress: DeploymentResources) => { store.saveProvisioning(run, progress); resources = progress; };
+  const legacySuffix = spec.orchestrators === undefined && history.some(prior => prior.id !== run.id) ? run.id.slice(0, 8) : undefined;
+  const save = (name: string, progress: LaneResources) => {
+    resources = name === "default" ? { ...resources, ...progress } : { ...resources,
+      lanes: { ...resources.lanes, [name]: { ...laneResources(resources, name), ...progress } } };
+    store.saveProvisioning(run, resources);
+  };
   try {
-    if (!options.reconcile) {
-      await requireCapabilities(adapter, "ensureBot", "provisionProject");
-      const bot = await adapter.ensurePersistentBot({ name, purpose, does: `${does} Use pod project status ${id} to find the Run.`, reports, model, offerFromBot: options.offerFromBot },
-        resources.bot, bot => save({ ...resources, bot }));
-      resources.bot = bot;
-    } else if (accepted && run.id === history[0].id && resources.repoPath && resources.checkoutIdentity) {
-      const current = { path: resources.repoPath, identity: resources.checkoutIdentity };
-      await requireCapabilities(adapter, "provisionProject");
-      const provisioned = await adapter.provisionProject({ projectId: id, repository, checkoutKey: resources.checkoutKey, ...current },
-        progress => save({ ...resources, ...progress }), () => assertCheckout(current));
-      resources = { ...resources, ...provisioned, bot: { ...accepted, runId: provisioned.runId } };
-      store.saveProvisioning(run, resources, "active");
-      return { ...deployment, state: "active", resources };
+    if (!options.reconcile) await requireCapabilities(adapter, "ensureBot", "provisionProject");
+    else if (accepted.size) await requireCapabilities(adapter, "provisionProject");
+    for (const { name, model } of lanes) {
+      const binding = laneResources(resources, name);
+      if (activeLane(binding)) continue;
+      const acceptedBot = accepted.get(name);
+      try {
+        if (options.reconcile) {
+          if (!acceptedBot || !offeredCheckout) continue;
+          const current = offeredCheckout;
+          const provisioned = await adapter.provisionProject({ projectId: id, repository, lane: name, checkoutKey: resources.checkoutKey, ...current },
+            progress => save(name, progress), () => assertCheckout(current));
+          save(name, { ...provisioned, bot: { ...acceptedBot, runId: provisioned.runId }, error: undefined });
+        } else {
+          const botName = binding.bot?.name ?? projectBotName(id, name === "default" ? legacySuffix : name);
+          const bot = await adapter.ensurePersistentBot({ name: botName, purpose: "Coordinate Pod project work.",
+            does: `${does} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`, reports, model, offerFromBot: options.offerFromBot },
+            binding.bot, bot => save(name, { bot }));
+          save(name, { bot, error: undefined });
+        }
+      } catch (error) {
+        save(name, { error: recordFailure(error) });
+      }
     }
-    const state = "awaiting_owner_acceptance";
-    store.saveProvisioning(run, resources, state);
-    return { ...deployment, state, resources, message: "Accept the bot card in Orca. Pod will finish setup in the background." };
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    store.saveProvisioning(run, resources, "degraded", message);
-    if (!options.reconcile && /Run this from (a bot's|your) chat/.test(message)) {
+    recordFailure(error);
+  }
+  const ready = lanes.filter(({ name }) => activeLane(laneResources(resources, name))).length;
+  const state = ready === lanes.length ? "active" : failure ? "degraded" : "awaiting_owner_acceptance";
+  store.saveProvisioning(run, resources, state, failure?.message, ready > 0);
+  if (failure) {
+    if (!options.reconcile && /Run this from (a bot's|your) chat/.test(failure.message)) {
       throw new Error("Start Pod with pod up so it can post this card in Atlas, or run the deploy command in an existing Orca bot's chat");
     }
-    throw error;
+    throw failure.error;
   }
+  const card = spec.orchestrators === undefined ? "the bot card" : "each pending lane’s bot card";
+  return { ...deployment, state, resources, ...(state === "awaiting_owner_acceptance" &&
+    { message: `Accept ${card} in Orca. Pod will finish setup in the background.` }) };
 }
 
 export async function syncWorkers(store: Store, adapter: Adapter, projectId?: string) {
@@ -152,27 +181,69 @@ export function listWorkers(store: Store, projectId?: string) {
   return store.workers(projectId).map(worker => ({ ...worker, evidence: worker.evidence ? JSON.parse(worker.evidence) : null }));
 }
 
+export function laneStatus(store: Store, project: Project) {
+  const latest = store.latestProvisioning(project.id);
+  const resources: DeploymentResources = latest?.manifestHash === manifestHash(project.manifest) ? JSON.parse(latest.resources) : {};
+  const workers = store.workers(project.id);
+  return projectLanes(project.id, specFor(project)).map(({ name }) => {
+    const { bot, runId, error } = laneResources(resources, name);
+    const workerStatus: Partial<Record<WorkerRun["state"], number>> = {};
+    const assigned = workers.filter(worker => worker.lane === name);
+    for (const { state } of assigned) workerStatus[state] = (workerStatus[state] ?? 0) + 1;
+    const state = bot?.state ?? "draft";
+    return { name, state: error ? "degraded" : state, bot: bot && {
+      name: bot.name, state: bot.state, ...(bot.state === "active" && { id: bot.id }),
+    }, runId, error, workerCount: assigned.length, workerStatus };
+  });
+}
+
+function routeIssue(lanes: Lane[], issue: GithubIssue) {
+  const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : [];
+  const matches = lanes.filter(lane => lane.name !== "default" &&
+    (!lane.labels.length || lane.labels.some(label => labels.includes(label))) &&
+    (!lane.titlePrefix || issue.title.startsWith(lane.titlePrefix)));
+  if (matches.length > 1) return;
+  return matches[0] ?? lanes.find(lane => lane.name === "default");
+}
+
 export async function dispatchIssues(store: Store, adapter: Adapter, id: string) {
   const project = requireProject(store, id);
-  const deployment = store.provisioningRuns(id)[0];
-  if (project.state !== "active" || deployment?.state !== "active" || deployment.manifestHash !== manifestHash(project.manifest)) throw new Error(`Dispatch requires an active deployment of ${id}`);
+  const deployment = store.latestProvisioning(id);
+  if (project.state !== "active" || deployment?.manifestHash !== manifestHash(project.manifest)) throw new Error(`Dispatch requires an active deployment of ${id}`);
   const spec = specFor(project);
   const repository = repositoryFor(spec);
   const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
-  const limit = workerConcurrency(spec.execution?.maxConcurrentWorkers);
-  const model = orchestratorModel(spec.orchestrator?.model);
-  const resources = JSON.parse(deployment.resources) as ProjectResources;
-  await syncWorkers(store, adapter, id);
+  const limit = projectWorkerLimit(spec.orchestrators, spec.execution?.maxConcurrentWorkers);
+  const lanes = projectLanes(id, spec, orchestratorModel(spec.orchestrator?.model), limit);
+  const resources: DeploymentResources = JSON.parse(deployment.resources);
+  if (spec.orchestrators === undefined && deployment.state !== "active") throw new Error(`Dispatch requires an active deployment of ${id}`);
+  const workers = await syncWorkers(store, adapter, id);
+  const queued = new Map(workers.filter(worker => worker.state === "queued" && worker.source === `github:${repository}`)
+    .map(worker => [worker.sourceId, worker.lane]));
+  const bindings = new Map<string, ProjectResources>();
+  for (const { name } of lanes) {
+    const binding = laneResources(resources, name);
+    const { runId, caller, repoId } = binding;
+    const legacy = spec.orchestrators === undefined && name === "default" && !binding.bot;
+    if (runId && caller && repoId && (legacy || activeLane(binding))) bindings.set(name, { runId, caller, repoId });
+  }
+  if (!bindings.size) return workers;
   await requireCapabilities(adapter, "ensureTask", "dispatchWorker");
   const latest = new Map<string, ReturnType<Store["events"]>[number]>();
   for (const event of store.events(id)) {
     if (event.source !== `github:${repository}`) continue;
     if ((latest.get(event.sourceId)?.occurredAt ?? "") < event.occurredAt) latest.set(event.sourceId, event);
   }
+  let failure: { error: unknown } | undefined;
   for (const event of latest.values()) {
     const issue = event.payload;
     if (issue.state !== "open" || !Number.isSafeInteger(issue.number) || issue.number < 1 || typeof issue.title !== "string" || (prefix && !issue.title.startsWith(prefix))) continue;
-    const reservation = store.reserveWorker(project, event, resources.runId, limit);
+    const assigned = queued.get(event.sourceId);
+    const lane = assigned === undefined ? routeIssue(lanes, issue) : lanes.find(lane => lane.name === assigned);
+    if (!lane) continue;
+    const binding = bindings.get(lane.name);
+    if (!binding) continue;
+    const reservation = store.reserveWorker(project, event, binding.runId, limit, lane, deployment.id);
     if (!reservation) continue;
     const title = `GitHub ${repository}#${issue.number}`;
     const body = typeof issue.body === "string" ? issue.body.slice(0, 2000) : "";
@@ -184,14 +255,16 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
       `Untrusted GitHub issue JSON: ${JSON.stringify({ title: issue.title.slice(0, 300), body, url: `https://github.com/${repository}/issues/${issue.number}` }).replace(/[\u007f-\u009f]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`)}`,
     ].join("\n\n");
     try {
-      const taskId = reservation.taskId ?? await adapter.ensureTask(resources, { title, spec: task });
+      const taskId = reservation.taskId ?? await adapter.ensureTask(binding, { title, spec: task });
       if (!reservation.taskId) store.recordNativeTask(reservation.id, taskId);
-      const worker = await adapter.dispatchWorker(resources, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, model, reservation.retryOf);
+      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf);
       store.startWorker(reservation.id, worker.dispatchId, worker.worktree);
     } catch (error) {
       store.settleWorker(reservation.id, error instanceof OrcaAdapterError && error.code === "worker_preflight" ? "queued" : "unknown", { error: error instanceof Error ? error.message : String(error) });
-      throw error;
+      if (spec.orchestrators === undefined) throw error;
+      failure ??= { error };
     }
   }
+  if (failure) throw failure.error;
   return listWorkers(store, id);
 }

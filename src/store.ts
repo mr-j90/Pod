@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import type { GithubIssue } from "./beat";
 import type { Checkout } from "./checkout";
+import { canUpdateLanes, projectLanes, specFor } from "./core";
 
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
@@ -13,16 +14,26 @@ export type PersistentBot = { name: string; offer?: { purpose: string; rosterIds
   { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
 );
 export type ProjectBot = PersistentBot & { runId?: string };
-export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; repoPath?: string; checkoutIdentity?: string; checkoutKey?: string };
+export type LaneResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; error?: string };
+export type DeploymentResources = LaneResources & { lanes?: Record<string, LaneResources>; repoPath?: string; checkoutIdentity?: string; checkoutKey?: string };
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string | null; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
 type AtlasDeployment = { state: ProvisioningRun["state"] | "awaiting_approval"; mcpUrl: string; bot: PersistentBot | null; error: string | null; chat: string | null; handoffAt: number | null };
 type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: number | null };
 type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
 export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
-export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null };
+export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null };
 
 export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
+
+export function laneResources(resources: DeploymentResources, name: string): LaneResources {
+  if (name === "default") return resources;
+  return resources.lanes && Object.hasOwn(resources.lanes, name) ? resources.lanes[name]! : {};
+}
+
+export function activeLane({ bot, runId }: LaneResources) {
+  return bot?.state === "active" && !!runId && bot.runId === runId;
+}
 
 function githubIssueV1Metadata(projectId: string, source: string, sourceId: string, occurredAt: string): GithubIssueEventMetadata {
   const issueIdentity = [projectId, source, sourceId];
@@ -38,7 +49,7 @@ function githubIssueV1Metadata(projectId: string, source: string, sourceId: stri
 const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS manifestHash,
   approval_id AS approvalId, state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
 const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS eventId, t.source, t.source_id AS sourceId,
-  t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.state, w.worktree, w.evidence
+  t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.lane, w.state, w.worktree, w.evidence
   FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
 
 function defaultDatabasePath(): string {
@@ -75,7 +86,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
-      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER);`);
+      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default');`);
       const columns = (table: string) => this.db.query<{ name: string; notnull: number }, []>(`PRAGMA table_info(${table})`).all();
       const addColumn = (table: string, name: string, type: string) => {
         if (!columns(table).some(column => column.name === name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
@@ -83,6 +94,7 @@ export class Store {
       addColumn("messages", "attempts", "INTEGER NOT NULL DEFAULT 0");
       addColumn("events", "envelope_metadata", "TEXT");
       addColumn("worker_runs", "starting_at", "INTEGER");
+      addColumn("worker_runs", "lane", "TEXT NOT NULL DEFAULT 'default'");
       for (const [table, schema, fields, approvalTable] of [
         ["provisioning_runs", deploymentSchema, deploymentColumns, "approvals"],
         ["atlas_deployment", atlasSchema, atlasColumns, "atlas_approvals"],
@@ -107,9 +119,23 @@ export class Store {
     this.db.transaction(() => {
       const old = this.project(project.id);
       if (old?.state === "archived") throw new Error("Archived projects cannot be redeployed");
-      if (old && old.manifest !== project.manifest) this.assertNoStartingOperation(old);
+      let state: Project["state"] = "draft";
+      if (old && old.manifest !== project.manifest) {
+        this.assertNoStartingOperation(old);
+        const latest = this.latestProvisioning(project.id);
+        if (latest?.manifestHash === manifestHash(old.manifest) && canUpdateLanes(old, project)) {
+          const resources: DeploymentResources = JSON.parse(latest.resources);
+          const lanes = projectLanes(project.id, specFor(project));
+          const ready = lanes.filter(({ name }) => activeLane(laneResources(resources, name))).length;
+          const deploymentState = ready === lanes.length ? "active" : "awaiting_owner_acceptance";
+          this.db.query(`INSERT INTO provisioning_runs (${deploymentColumns}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`)
+            .run(crypto.randomUUID(), project.id, manifestHash(project.manifest), deploymentState, latest.resources, process.pid, new Date().toISOString());
+          state = old.state === "paused" ? "paused" : ready ? "active" : deploymentState;
+        }
+      }
       this.db.query(`INSERT INTO projects(id, name, manifest, state) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
-        name=excluded.name, manifest=excluded.manifest, state=CASE WHEN projects.manifest=excluded.manifest THEN projects.state ELSE 'draft' END`).run(project.id, project.name, project.manifest, project.state);
+        name=excluded.name, manifest=excluded.manifest, state=CASE WHEN projects.manifest=excluded.manifest THEN projects.state ELSE ? END`)
+        .run(project.id, project.name, project.manifest, project.state, state);
       this.audit("project.register", project.id);
     }).immediate();
   }
@@ -126,53 +152,66 @@ export class Store {
     }).immediate();
   }
   private assertNoStartingOperation(project: Project) {
-    if (project.state === "provisioning" || this.workers(project.id).some(worker => worker.state === "starting")) throw new Error(`Project ${project.id} has an operation in progress`);
+    const latest = this.latestProvisioning(project.id);
+    if ((latest?.state === "provisioning" && ownerRunning(latest.owner)) ||
+        this.workers(project.id).some(worker => worker.state === "starting")) throw new Error(`Project ${project.id} has an operation in progress`);
   }
   provisioningRuns(project: string) {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC`).all(project);
   }
-  beginDeployment(project: Project, checkout?: Checkout, acceptedOffer?: string) {
+  latestProvisioning(project: string) {
+    return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC LIMIT 1`).get(project);
+  }
+  beginDeployment(project: Project, checkout?: Checkout, expected?: ProvisioningRun) {
     return this.db.transaction(() => {
       const current = this.project(project.id);
       const hash = manifestHash(project.manifest);
       if (!current || current.manifest !== project.manifest) throw new Error("Manifest changed before deployment started");
       if (current.state === "paused" || current.state === "archived") throw new Error(`Cannot deploy ${current.state} project ${project.id}`);
-      const latest = this.provisioningRuns(project.id)[0];
+      const latest = this.latestProvisioning(project.id);
       const resources: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
-      if (acceptedOffer && resources.bot?.offer?.purpose !== acceptedOffer) throw new Error("The project offer has changed");
+      if (expected && (latest?.id !== expected.id || latest.resources !== expected.resources)) throw new Error("The project offers have changed");
       const replacement = checkout && resources.repoPath === checkout.path && resources.checkoutIdentity &&
         resources.checkoutIdentity !== checkout.identity;
       if (resources.repoPath && checkout && resources.repoPath !== checkout.path) throw new Error("Deployment uses a different checkout");
-      if (!replacement && current.state === "active" && latest?.state === "active" && latest.manifestHash === hash && resources.runId && resources.bot?.state === "active" && resources.bot.runId === resources.runId) {
+      const resume = !replacement && latest?.manifestHash === hash;
+      const lanes = projectLanes(project.id, specFor(project));
+      const ready = lanes.filter(({ name }) => activeLane(laneResources(resources, name))).length;
+      if (resume && current.state === "active" && latest.state === "active" && ready === lanes.length) {
         return { run: latest, unchanged: true };
       }
-      if (current.state === "provisioning" && latest && ownerRunning(latest.owner)) throw new Error(`Project ${project.id} is already provisioning`);
+      if (latest?.state === "provisioning" && ownerRunning(latest.owner)) throw new Error(`Project ${project.id} is already provisioning`);
       if (replacement && latest?.state !== "active") throw new Error("Deployment checkout was replaced while awaiting acceptance");
-      const resume = !replacement && latest?.manifestHash === hash && resources.checkoutIdentity !== undefined;
+      if (!resume && current.state === "active") this.assertNoStartingOperation(current);
       const id = resume ? latest.id : crypto.randomUUID();
       const state = "provisioning", owner = process.pid, updatedAt = new Date().toISOString();
       if (resume) {
-        this.db.query("UPDATE provisioning_runs SET state=?, error=NULL, owner=?, updated_at=? WHERE id=?").run(state, owner, updatedAt, id);
+        if (checkout) {
+          resources.repoPath = checkout.path;
+          resources.checkoutIdentity = checkout.identity;
+        }
+        this.db.query("UPDATE provisioning_runs SET state=?, resources=?, error=NULL, owner=?, updated_at=? WHERE id=?")
+          .run(state, JSON.stringify(resources), owner, updatedAt, id);
       } else {
         const initial = { repoPath: checkout?.path, checkoutIdentity: checkout?.identity, checkoutKey: replacement ? id.slice(0, 16) : resources.checkoutKey };
         this.db.query(`INSERT INTO provisioning_runs (${deploymentColumns}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`)
           .run(id, project.id, hash, state, JSON.stringify(initial), owner, updatedAt);
       }
-      this.db.query("UPDATE projects SET state='provisioning' WHERE id=?").run(project.id);
+      if (!resume || !ready) this.db.query("UPDATE projects SET state='provisioning' WHERE id=?").run(project.id);
       this.audit("project.deploy.start", id);
-      return { run: this.provisioningRuns(project.id)[0]!, unchanged: false };
+      return { run: this.latestProvisioning(project.id)!, unchanged: false };
     }).immediate();
   }
-  saveProvisioning(run: ProvisioningRun, resources: DeploymentResources, state: ProvisioningRun["state"] = "provisioning", error?: string) {
+  saveProvisioning(run: ProvisioningRun, resources: DeploymentResources, state: ProvisioningRun["state"] = "provisioning", error?: string, hasActiveLane = false) {
     return this.db.transaction(() => {
       const result = this.db.query("UPDATE provisioning_runs SET resources=?, state=?, error=?, updated_at=? WHERE id=? AND state='provisioning' AND owner=?")
         .run(JSON.stringify(resources), state, error ?? null, new Date().toISOString(), run.id, process.pid);
       if (!result.changes) throw new Error("Provisioning run is no longer in progress");
       if (state !== "provisioning") {
-        this.db.query("UPDATE projects SET state=? WHERE id=? AND state='provisioning'").run(state, run.projectId);
+        this.db.query("UPDATE projects SET state=? WHERE id=?").run(hasActiveLane ? "active" : state, run.projectId);
         this.audit(`project.deploy.${state}`, run.id);
       }
-      return this.provisioningRuns(run.projectId)[0]!;
+      return this.latestProvisioning(run.projectId)!;
     }).immediate();
   }
   private atlasRow() {
@@ -295,8 +334,11 @@ export class Store {
       const record = this.project(project);
       if (!record) throw new Error(`Unknown project: ${project}`);
       if (record.state === "paused" || record.state === "archived") throw new Error("Paused or archived projects cannot ingest events");
-      const insert = this.db.query(`INSERT OR IGNORE INTO events
-        (id, project_id, source, source_id, occurred_at, received_at, payload, envelope_metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+      const insert = this.db.query(`INSERT INTO events
+        (id, project_id, source, source_id, occurred_at, received_at, payload, envelope_metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_id, source, source_id, occurred_at) DO UPDATE SET
+          payload=json_set(events.payload, '$.labels', json_extract(excluded.payload, '$.labels'))
+        WHERE json_type(events.payload, '$.labels') IS NULL AND json_type(excluded.payload, '$.labels')='array'`);
       for (const issue of issues) {
         const metadata = githubIssueV1Metadata(project, source, issue.sourceId, issue.updatedAt);
         insert.run(crypto.randomUUID(), project, source, issue.sourceId, issue.updatedAt, new Date().toISOString(), JSON.stringify(issue), JSON.stringify(metadata));
@@ -320,13 +362,15 @@ export class Store {
   workers(project?: string): WorkerRun[] {
     return project ? this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE t.project_id=? ORDER BY w.rowid`).all(project) : this.db.query<WorkerRun, []>(`${workerSelect} ORDER BY w.rowid`).all();
   }
-  reserveWorker(project: Project, event: StoredEvent, runId: string, limit: number): { id: string; taskId: string | null; retryOf?: string } | undefined {
+  reserveWorker(project: Project, event: StoredEvent, runId: string, limit: number, lane = { name: "default", maxConcurrentWorkers: limit }, deploymentId?: string): { id: string; taskId: string | null; retryOf?: string } | undefined {
     return this.db.transaction(() => {
       const current = this.project(project.id);
       if (current?.state !== "active" || current.manifest !== project.manifest) throw new Error(`Dispatch requires an active deployment of ${project.id}`);
+      if (deploymentId && this.latestProvisioning(project.id)?.id !== deploymentId) throw new Error(`Deployment changed for ${project.id}`);
       const workers = this.workers(project.id);
-      if (workers.filter(worker => ["starting", "running", "unknown"].includes(worker.state)).length >= limit) return;
-      const queued = workers.find(worker => worker.source === event.source && worker.sourceId === event.sourceId && worker.state === "queued" && worker.runId === runId);
+      const active = workers.filter(worker => ["starting", "running", "unknown"].includes(worker.state));
+      if (active.length >= limit || active.filter(worker => worker.lane === lane.name).length >= lane.maxConcurrentWorkers) return;
+      const queued = workers.find(worker => worker.source === event.source && worker.sourceId === event.sourceId && worker.state === "queued" && worker.runId === runId && worker.lane === lane.name);
       if (queued) {
         this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL, starting_at=? WHERE id=?").run(Date.now(), queued.id);
         return { id: queued.id, taskId: queued.taskId, retryOf: queued.dispatchId ?? undefined };
@@ -337,7 +381,7 @@ export class Store {
           SELECT 1 FROM events newer WHERE newer.project_id=e.project_id AND newer.source=e.source AND newer.source_id=e.source_id AND newer.occurred_at>e.occurred_at
         ) ON CONFLICT(project_id, source, source_id) DO NOTHING`).run(ref, event.id, project.id);
       if (!inserted.changes) return;
-      this.db.query("INSERT INTO worker_runs(id, task_ref_id, run_id, state, starting_at) VALUES (?, ?, ?, 'starting', ?)").run(id, ref, runId, Date.now());
+      this.db.query("INSERT INTO worker_runs(id, task_ref_id, run_id, state, starting_at, lane) VALUES (?, ?, ?, 'starting', ?, ?)").run(id, ref, runId, Date.now(), lane.name);
       this.audit("worker.reserve", id);
       return { id, taskId: null };
     }).immediate();

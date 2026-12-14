@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { codexCheckoutRoots, validateGitCheckout, type Checkout } from './checkout';
 import { maxBotNameLength, orchestratorModel } from './core';
-import { offerWaitMs, type DeploymentResources, type PersistentBot, type WorkerRun } from './store';
+import { offerWaitMs, type LaneResources, type PersistentBot, type WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
@@ -53,8 +53,8 @@ export interface OrcaNativeConfig {
 
 export interface OrcaNativeReceipt { ok: true; result: Record<string, unknown> }
 export interface OrcaProject { id: string; name: string }
-export type ProjectResources = Required<Pick<DeploymentResources, 'repoId' | 'runId' | 'caller'>>;
-export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string };
+export type ProjectResources = Required<Pick<LaneResources, 'repoId' | 'runId' | 'caller'>>;
+export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string; lane?: string };
 type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
 type BotRoster = Awaited<ReturnType<OrcaAdapter['localBots']>>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
@@ -306,8 +306,8 @@ export class OrcaAdapter {
     if (matches[0]) return field(matches[0], 'path');
   }
 
-  async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void, beforeMutation: () => void): Promise<ProjectResources> {
-    const { projectId, repository, path, checkoutKey } = input;
+  async provisionProject(input: ProvisionInput, save: (resources: LaneResources) => void, beforeMutation: () => void): Promise<ProjectResources> {
+    const { projectId, repository, path, checkoutKey, lane = 'default' } = input;
     validateGitCheckout(input, repository);
     const mutate = (...args: string[]) => { beforeMutation(); return this.command(...args); };
     const matches = rows((await this.command('repo', 'list')).repos, 'repos').filter(repo => repo.path === path || (record(repo.gitRemoteIdentity) && repo.gitRemoteIdentity.canonicalKey === `github.com/${repository.toLowerCase()}`));
@@ -316,7 +316,7 @@ export class OrcaAdapter {
     const repoId = field(repo, 'id');
     save({ repoId });
     const worktree = `id:${repoId}::${path}`;
-    const suffix = checkoutKey ? ` [${checkoutKey}]` : '';
+    const suffix = (lane === 'default' ? '' : ` / ${lane}`) + (checkoutKey ? ` [${checkoutKey}]` : '');
     const title = `Pod: ${projectId}${suffix}`;
     const listTerminals = async () => {
       const listing = await this.command('terminal', 'list', '--worktree', worktree, '--include-visual-layouts');

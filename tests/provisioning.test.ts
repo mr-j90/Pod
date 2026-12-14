@@ -47,6 +47,7 @@ test("each lane requires its own card proof and uses its own Run", async () => {
   try {
     const path = join(f.home, "lanes.yaml");
     writeFileSync(path, JSON.stringify(laneManifest([apiLane, webLane])));
+    expect(f.json(["project", "plan", path])).toMatchObject({ valid: true, actions: ["register draft", "post Orca bot cards"] });
     const env = f.register("alpha", path);
     const deploy = ["project", "deploy", "alpha"];
     const status = () => f.json(["project", "status", "alpha"]);
@@ -74,6 +75,13 @@ test("each lane requires its own card proof and uses its own Run", async () => {
       { name: "api", state: "active", bot: { id: "accepted-api" }, runId: "run-1", workerCount: 0 },
       { name: "web", state: "awaiting_owner_acceptance", workerCount: 0 },
     ] });
+    const firstRun = f.store.provisioningRuns("alpha")[0]!;
+    f.store.db.query("UPDATE provisioning_runs SET state='provisioning', owner=2147483647 WHERE id=?").run(firstRun.id);
+    f.store.db.query("UPDATE projects SET state='provisioning' WHERE id='alpha'").run();
+    await cycle();
+    expect(status().state).toBe("active");
+    expect(f.state().runs).toHaveLength(1);
+
     f.save({ ...f.state(), bots: [f.state().bots[0]!] });
     f.accept("pod-alpha-web");
     await cycle();

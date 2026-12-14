@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 import { version } from "../package.json";
-import { readManifest } from "./core";
+import { readManifest, specFor } from "./core";
 import { Store } from "./store";
 import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
 import { startGateway } from "./gateway";
 import { tick } from "./scheduler";
-import { deployProject, dispatchIssues, listWorkers, syncWorkers } from "./orchestrator";
+import { deployProject, dispatchIssues, laneStatus, listWorkers, syncWorkers } from "./orchestrator";
 import { atlasStatus, deployAtlas, runAtlasMcp } from "./atlas";
 import { down, runService, serviceSettings, serviceStatus, up } from "./service";
 
@@ -18,7 +18,7 @@ Commands:
   atlas deploy [--dry-run]         Post the Atlas card from an Orca bot chat
   project plan <manifest>          Validate and preview a project manifest
   project register <manifest>      Register a draft project (no deployment)
-  project deploy <id> [--dry-run]  Post a project bot card in Orca
+  project deploy <id> [--dry-run]  Post bot cards for a project in Orca
   project dispatch <id>            Dispatch workers for stored GitHub issues
   project status <id>              Show a project
   project pause|resume|archive <id> Change lifecycle state
@@ -70,7 +70,8 @@ export async function runCli(args = process.argv.slice(2)) {
         finally { store.close(); }
       } else if (command === "project plan") {
         requireCount(3); const project = readManifest(arg(2));
-        output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", "post an Orca bot card"] });
+        const cardAction = specFor(project).orchestrators === undefined ? "post an Orca bot card" : "post Orca bot cards";
+        output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", cardAction] });
       } else {
         const store = new Store();
         try {
@@ -112,11 +113,11 @@ export async function runCli(args = process.argv.slice(2)) {
             }
             case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
             case "projects list": requireCount(2); output(store.projects()); break;
-            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
+            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, lanes: laneStatus(store, project), provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
             case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
             case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
             case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects(), dependencies: store.dependencies() }); break;
+            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects().map(project => ({ ...project, lanes: laneStatus(store, project) })), dependencies: store.dependencies() }); break;
             case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
             case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
             case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;

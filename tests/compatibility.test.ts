@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,6 +9,8 @@ import { serviceCycle } from "../src/service";
 import { OrcaAdapter } from "../src/orca";
 import { startGateway } from "../src/gateway";
 import { readManifest } from "../src/core";
+import { runCli } from "../src/cli";
+import * as service from "../src/service";
 
 test("database selection preserves legacy data and honors explicit configuration", () => {
   const home = mkdtempSync(join(tmpdir(), "pod-home-"));
@@ -125,6 +127,22 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     expect(JSON.parse(status.stdout).lanes).toEqual([expect.objectContaining({
       name: "default", state: "active", bot: { name: "pod-pod", id: "pod-pod-id", state: "active" }, runId: "run_ee00963046ab", workerCount: 2,
     })]);
+    const previous = process.env.POD_DB;
+    process.env.POD_DB = path;
+    const health = spyOn(service, "serviceStatus").mockResolvedValue({ loaded: true, running: true, healthy: true, url: "", log: "" });
+    const output = spyOn(process.stdout, "write").mockReturnValue(true);
+    let summary: string;
+    try {
+      await runCli(["status"]);
+      summary = String(output.mock.calls[0]?.[0]);
+    } finally {
+      output.mockRestore(); health.mockRestore();
+      if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    }
+    expect(JSON.parse(summary)).toMatchObject({
+      atlas: { state: "active", bot: { id: atlasId } },
+      projects: [{ id: "pod", lanes: JSON.parse(status.stdout).lanes }],
+    });
     expect(calls).toEqual(["bot tools", "bot tools rm", "bot tools add", "orchestration task-create"]);
     expect(tool).toContain(resolve("src/cli.ts"));
     const portfolio = await fetch(`http://127.0.0.1:${server.port}/v1/portfolio/status`, { headers: { Authorization: `Bearer ${token}` } });
@@ -160,6 +178,10 @@ test("the event envelope is readable for rows created before its metadata was st
         occurredAt, receivedAt, correlationId: JSON.stringify([projectId, source, payload.sourceId]),
         deduplicationKey: JSON.stringify([projectId, source, payload.sourceId, occurredAt]), priority: "normal", payload,
       }]);
+      const [first] = store.events();
+      const withLabels = { ...payload, labels: ["api"] };
+      store.ingestIssues(projectId, source, [withLabels], occurredAt);
+      expect(store.events()).toEqual([{ ...first, payload: withLabels }]);
     } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
