@@ -62,6 +62,10 @@ const deploymentColumns = "id, project_id, manifest_hash, state, resources, erro
 const deploymentSchema = "id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), manifest_hash TEXT NOT NULL, state TEXT NOT NULL, resources TEXT NOT NULL, error TEXT, owner INTEGER NOT NULL, updated_at TEXT NOT NULL";
 const atlasColumns = "singleton, state, mcp_url, bot, error, owner";
 const atlasSchema = "singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL, mcp_url TEXT NOT NULL, bot TEXT, error TEXT, owner INTEGER, chat TEXT, handoff_at INTEGER";
+const taskRefColumns = "id, project_id, event_id, source, source_id, task_id";
+const taskRefSchema = "id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, retired INTEGER NOT NULL DEFAULT 0";
+const workerColumns = "id, task_ref_id, run_id, dispatch_id, state, worktree, evidence, starting_at, lane, launch_pending, lookup_error";
+const workerSchema = (taskRefs: string) => `id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES ${taskRefs}(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default', launch_pending INTEGER NOT NULL DEFAULT 0, lookup_error TEXT`;
 
 export const offerWaitMs = 5 * 60_000;
 
@@ -85,8 +89,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS source_cursors (project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(project_id, source));
       CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
-      CREATE TABLE IF NOT EXISTS task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
-      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default', launch_pending INTEGER NOT NULL DEFAULT 0, lookup_error TEXT);`);
+      CREATE TABLE IF NOT EXISTS task_refs (${taskRefSchema});
+      CREATE TABLE IF NOT EXISTS worker_runs (${workerSchema("task_refs")});`);
       const columns = (table: string) => this.db.query<{ name: string; notnull: number }, []>(`PRAGMA table_info(${table})`).all();
       const addColumn = (table: string, name: string, type: string) => {
         if (columns(table).some(column => column.name === name)) return false;
@@ -102,6 +106,17 @@ export class Store {
         this.db.exec(`UPDATE worker_runs SET launch_pending=1 WHERE state='starting'
           AND task_ref_id IN (SELECT id FROM task_refs WHERE task_id IS NOT NULL)`);
       }
+      if (!columns("task_refs").some(column => column.name === "retired")) {
+        this.db.exec(`CREATE TABLE task_refs_new (${taskRefSchema});
+          CREATE TABLE worker_runs_new (${workerSchema("task_refs_new")});
+          INSERT INTO task_refs_new (${taskRefColumns}) SELECT ${taskRefColumns} FROM task_refs ORDER BY rowid;
+          INSERT INTO worker_runs_new (${workerColumns}) SELECT ${workerColumns} FROM worker_runs ORDER BY rowid;
+          DROP TABLE worker_runs;
+          DROP TABLE task_refs;
+          ALTER TABLE task_refs_new RENAME TO task_refs;
+          ALTER TABLE worker_runs_new RENAME TO worker_runs;`);
+      }
+      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS task_refs_current_issue ON task_refs(project_id, source, source_id) WHERE retired=0");
       for (const [table, schema, fields, approvalTable] of [
         ["provisioning_runs", deploymentSchema, deploymentColumns, "approvals"],
         ["atlas_deployment", atlasSchema, atlasColumns, "atlas_approvals"],
@@ -154,6 +169,7 @@ export class Store {
             }
             this.db.query(`INSERT INTO provisioning_runs (${deploymentColumns}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`)
               .run(crypto.randomUUID(), project.id, manifestHash(project.manifest), deploymentState, JSON.stringify(resources), process.pid, new Date().toISOString());
+            this.retireQueuedWorkers(project.id, resources);
           }
         }
       }
@@ -223,6 +239,7 @@ export class Store {
         const initial = { repoPath: checkout?.path, checkoutIdentity: checkout?.identity, checkoutKey: replacement ? id.slice(0, 16) : resources.checkoutKey };
         this.db.query(`INSERT INTO provisioning_runs (${deploymentColumns}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`)
           .run(id, project.id, hash, state, JSON.stringify(initial), owner, updatedAt);
+        if (latest) this.retireQueuedWorkers(project.id, initial);
       }
       if (!resume || !ready) this.db.query("UPDATE projects SET state='provisioning' WHERE id=?").run(project.id);
       this.audit("project.deploy.start", id);
@@ -389,11 +406,25 @@ export class Store {
   workers(project?: string): WorkerRun[] {
     return project ? this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE t.project_id=? ORDER BY w.rowid`).all(project) : this.db.query<WorkerRun, []>(`${workerSelect} ORDER BY w.rowid`).all();
   }
+  private retireQueuedWorkers(project: string, resources: DeploymentResources) {
+    const evidence = JSON.stringify({ error: "The lane's Run was retired before launch. Pod will route the issue again if it remains eligible." });
+    for (const worker of this.workers(project)) {
+      if (worker.state !== "queued" || laneResources(resources, worker.lane).runId === worker.runId) continue;
+      const retired = this.db.query<{ taskRefId: string }, [string, string]>(`UPDATE worker_runs SET state='failed', evidence=?
+        WHERE id=? AND dispatch_id IS NULL AND launch_pending=0 RETURNING task_ref_id AS taskRefId`).get(evidence, worker.id);
+      if (!retired) continue;
+      this.db.query("UPDATE task_refs SET retired=1 WHERE id=?").run(retired.taskRefId);
+      this.audit("worker.retire", worker.id);
+    }
+  }
   reserveWorker(project: Project, event: StoredEvent, runId: string, limit: number, lane = { name: "default", maxConcurrentWorkers: limit }, deploymentId?: string): { id: string; taskId: string | null; retryOf?: string } | undefined {
     return this.db.transaction(() => {
       const current = this.project(project.id);
       if (current?.state !== "active" || current.manifest !== project.manifest) throw new Error(`Dispatch requires an active deployment of ${project.id}`);
       if (deploymentId && this.latestProvisioning(project.id)?.id !== deploymentId) throw new Error(`Deployment changed for ${project.id}`);
+      const latest = this.db.query<{ id: string }, [string, string, string]>(`SELECT id FROM events
+        WHERE project_id=? AND source=? AND source_id=? ORDER BY occurred_at DESC LIMIT 1`).get(project.id, event.source, event.sourceId);
+      if (latest?.id !== event.id) return;
       const workers = this.workers(project.id);
       const active = workers.filter(worker => ["starting", "running", "unknown"].includes(worker.state));
       if (active.length >= limit || active.filter(worker => worker.lane === lane.name).length >= lane.maxConcurrentWorkers) return;
@@ -404,9 +435,8 @@ export class Store {
       }
       const ref = crypto.randomUUID(), id = crypto.randomUUID();
       const inserted = this.db.query(`INSERT INTO task_refs(id, project_id, event_id, source, source_id)
-        SELECT ?, project_id, id, source, source_id FROM events e WHERE id=? AND project_id=? AND NOT EXISTS (
-          SELECT 1 FROM events newer WHERE newer.project_id=e.project_id AND newer.source=e.source AND newer.source_id=e.source_id AND newer.occurred_at>e.occurred_at
-        ) ON CONFLICT(project_id, source, source_id) DO NOTHING`).run(ref, event.id, project.id);
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id, source, source_id) WHERE retired=0 DO NOTHING`)
+        .run(ref, project.id, event.id, event.source, event.sourceId);
       if (!inserted.changes) return;
       this.db.query("INSERT INTO worker_runs(id, task_ref_id, run_id, state, starting_at, lane) VALUES (?, ?, ?, 'starting', ?, ?)").run(id, ref, runId, Date.now(), lane.name);
       this.audit("worker.reserve", id);
