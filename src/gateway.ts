@@ -3,20 +3,23 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod';
 import { readFileSync, statSync } from 'node:fs';
 import { timingSafeEqual } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { dirname, isAbsolute } from 'node:path';
 import { readAtlasToken } from './atlas';
-import type { ApprovalSigner } from './approvals';
-import { parseManifest } from './core';
+import { defaultProject, githubRepository, parseManifest } from './core';
+import { findOrCloneCheckout, type cloneRepository } from './checkout';
 import { OrcaAdapter } from './orca';
 import { deployProject, planProjectProposal } from './orchestrator';
-import { DeploymentApprovalError, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
+import { manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
 type Config = { principals: Principal[] };
 type ProjectSummary = Pick<Project, 'id' | 'name' | 'state'> & { bot?: Pick<Extract<ProjectBot, { state: 'active' }>, 'id' | 'state'> };
 const dependencyInput = z.strictObject({ dependsOn: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/), description: z.string().min(1) });
-const deployInput = z.strictObject({ repoPath: z.string().max(4096).refine(path => isAbsolute(path) && !path.includes('\0'), 'Expected an absolute checkout path').optional() });
-const proposalInput = deployInput.extend({ manifest: z.record(z.string(), z.unknown()) });
+const repositoryInput = z.strictObject({ repository: z.string().refine(githubRepository, 'Expected a GitHub owner/repo') });
+const manifestInput = z.strictObject({
+  manifest: z.record(z.string(), z.unknown()),
+  repoPath: z.string().max(4096).refine(path => isAbsolute(path) && !path.includes('\0'), 'Expected an absolute checkout path').optional(),
+});
 
 function loadConfig(path: string): Config {
   const info = statSync(path);
@@ -80,9 +83,14 @@ function portfolioStatus(store: Store, principal: Principal) {
   })();
 }
 
-export function startGateway(configPath: string, port = 0, orca: Parameters<typeof deployProject>[1] = new OrcaAdapter(), approvalSigner?: ApprovalSigner) {
+export function startGateway(configPath: string, port = 0, options: {
+  database?: string;
+  orca?: Parameters<typeof deployProject>[1] & Pick<OrcaAdapter, 'registeredCheckout'>;
+  clone?: typeof cloneRepository;
+} = {}) {
   const config = loadConfig(configPath);
-  const openStore = () => new Store(undefined, approvalSigner);
+  const openStore = () => new Store(options.database);
+  const orca = options.orca ?? new OrcaAdapter();
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
   const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, idleTimeout: 120, async fetch(request) {
     const url = new URL(request.url);
@@ -108,7 +116,9 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
     if (!principal) return reply({ error: 'Unauthorized' }, 401);
     if (request.method === 'GET' && url.pathname === '/v1/atlas/health') return principal.role === 'atlas' ? reply({ ok: true }) : reply({ error: 'Forbidden' }, 403);
     if (url.pathname === '/mcp') {
-      const mcp = new McpServer({ name: 'pod', version: '0.1.0' });
+      const mcp = new McpServer({ name: 'pod', version: '0.1.0' }, { instructions:
+        'To add a repository, Atlas calls pod_add_project once and directs the owner to the card in Atlas’s Home Chat. Pod activates the project after the owner accepts in Orca.',
+      });
       // Tool calls return through the same authenticated HTTP handler as direct clients.
       const call = async (path: string, method = 'GET', body?: unknown) => {
         const result = await fetch(`http://${host}${path}`, { method, redirect: 'error', proxy: false, headers: { Authorization: authorization, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
@@ -127,8 +137,8 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
       }
       if (principal.role === 'atlas') {
         mcp.registerTool('pod_get_portfolio_status', { description: 'Brief Atlas on visible projects and their open dependencies', inputSchema: {} }, () => call('/v1/portfolio/status'));
-        mcp.registerTool('pod_propose_project', { description: 'Register a draft Project manifest and request human deployment approval', inputSchema: proposalInput }, data => call('/v1/projects/propose', 'POST', data));
-        mcp.registerTool('pod_deploy_project', { description: 'Provision a project after the CLI approves its current manifest. Repeat after owner acceptance in Atlas’s Home Chat.', inputSchema: deployInput.extend({ id: z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/) }) }, ({ id, ...data }) => call(`/v1/projects/${id}/deploy`, 'POST', data));
+        mcp.registerTool('pod_add_project', { description: 'Add a GitHub owner/repo with defaults and post an owner card in Atlas’s Home Chat. Pod completes setup after the owner accepts.', inputSchema: repositoryInput }, data => call('/v1/projects/propose', 'POST', data));
+        mcp.registerTool('pod_propose_project', { description: 'Add a project from a custom manifest and post the owner card in Atlas’s Home Chat. Pod completes setup automatically after acceptance.', inputSchema: manifestInput }, data => call('/v1/projects/propose', 'POST', data));
       }
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       await mcp.connect(transport);
@@ -136,42 +146,50 @@ export function startGateway(configPath: string, port = 0, orca: Parameters<type
     }
     if (request.method === 'POST' && url.pathname === '/v1/projects/propose') {
       if (principal.role !== 'atlas') return reply({ error: 'Forbidden' }, 403);
-      const input = proposalInput.safeParse(await request.json().catch(() => undefined));
-      if (!input.success) return reply({ error: 'Invalid request' }, 400);
-      let project: Project;
-      try { project = parseManifest(input.data.manifest); }
-      catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid manifest' }, 400); }
+      const input = z.union([repositoryInput, manifestInput]).safeParse(await request.json().catch(() => undefined));
+      if (!input.success) return reply({ error: 'Expected a GitHub owner/repo or Project manifest' }, 400);
       const store = openStore();
       try {
-        return store.db.transaction(() => {
+        const data = input.data;
+        let project: Project, repository: string | undefined;
+        try {
+          if ('repository' in data) {
+            repository = data.repository.toLowerCase();
+            project = defaultProject(repository);
+            const usesRepository = (record: Project) => {
+              const first: unknown = JSON.parse(record.manifest)?.spec?.integrations?.github?.repositories?.[0];
+              return typeof first === 'string' && first.toLowerCase() === repository;
+            };
+            const existing = store.projects().find(record => projectInScope(record, principal) && usesRepository(record));
+            if (existing) project = existing;
+            else if (store.project(project.id)) project = defaultProject(repository, `${project.id}-${manifestHash(repository).slice(0, 8)}`);
+          } else project = parseManifest(data.manifest);
+        } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid manifest' }, 400); }
+        const allowed = () => {
           const existing = store.project(project.id);
-          if ((!existing && !principal.discoverProjects) || (existing && !projectInScope(existing, principal)) || !projectInScope(project, principal)) return reply({ error: 'Forbidden' }, 403);
-          let proposal: ReturnType<typeof planProjectProposal>;
-          try { proposal = planProjectProposal(project, input.data.repoPath); }
-          catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid deployment plan' }, 400); }
-          const approvalId = store.propose(project, proposal.checkout);
-          return reply({ project: projectSummary(project), plan: proposal.plan, approvalId }, 201);
-        }).immediate();
-      } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Proposal rejected' }, 409); }
-      finally { store.close(); }
-    }
-    const deployment = /^\/v1\/projects\/([a-z0-9]+(?:-[a-z0-9]+)*)\/deploy$/.exec(url.pathname);
-    if (request.method === 'POST' && deployment) {
-      if (principal.role !== 'atlas') return reply({ error: 'Forbidden' }, 403);
-      const input = deployInput.safeParse(await request.json().catch(() => undefined));
-      if (!input.success) return reply({ error: 'Invalid request' }, 400);
-      const id = deployment[1]!;
-      const store = openStore();
-      try {
-        const project = store.project(id);
-        if (!project) return principal.discoverProjects || !principal.projects.includes(id) ? reply({ error: 'Forbidden' }, 403) : reply({ error: 'Project not found' }, 404);
-        if (!projectInScope(project, principal)) return reply({ error: 'Forbidden' }, 403);
+          return (existing ? projectInScope(existing, principal) : principal.discoverProjects) && projectInScope(project, principal);
+        };
+        if (!allowed()) return reply({ error: 'Forbidden' }, 403);
         const atlas = store.activeAtlas();
-        if (!atlas) return reply({ error: 'Deploy Atlas before provisioning a project from its chat' }, 409);
-        return reply(await deployProject(store, orca, project, { ...input.data, offerFromBot: atlas.bot.id }));
-      } catch (error) {
-        return reply({ error: error instanceof Error ? error.message : 'Deployment failed' }, error instanceof DeploymentApprovalError ? 403 : 409);
-      } finally { store.close(); }
+        if (!atlas) return reply({ error: 'Run pod up and connect Atlas before adding a project' }, 409);
+        const previous = store.provisioningRuns(project.id)[0];
+        const savedPath: string | undefined = previous && JSON.parse(previous.resources).repoPath;
+        const repoPath = 'manifest' in data ? data.repoPath ?? savedPath : savedPath ??
+          await findOrCloneCheckout(repository!, dirname(store.path), await orca.registeredCheckout(repository!), options.clone);
+        let checkout: ReturnType<typeof planProjectProposal>['checkout'];
+        try { ({ checkout } = planProjectProposal(project, repoPath)); }
+        catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid deployment plan' }, 400); }
+        const registered = store.db.transaction(() => {
+          if (!allowed()) return false;
+          const old = store.project(project.id);
+          if (old && old.manifest !== project.manifest && old.state !== 'draft') throw new Error(`Project ${project.id} is already ${old.state}`);
+          if (!old || old.manifest !== project.manifest) store.register(project);
+          return true;
+        }).immediate();
+        if (!registered) return reply({ error: 'Forbidden' }, 403);
+        return reply(await deployProject(store, orca, project, { repoPath: checkout.path, offerFromBot: atlas.bot.id }), previous ? 200 : 201);
+      } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Project setup failed' }, 409); }
+      finally { store.close(); }
     }
     if (request.method === 'POST' && url.pathname === '/v1/messages') {
       if (principal.role !== 'project') return reply({ error: 'Forbidden' }, 403);

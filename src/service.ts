@@ -1,0 +1,183 @@
+import { execFile } from "node:child_process";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { atlasMcpUrl, ensureAtlasToken, reconcileAtlas, requestAtlas } from "./atlas";
+import { startGateway } from "./gateway";
+import { pollGithubIssues } from "./beat";
+import { OrcaAdapter } from "./orca";
+import { deployProject, dispatchIssues, syncWorkers } from "./orchestrator";
+import { tick } from "./scheduler";
+import type { Store } from "./store";
+
+const execFileAsync = promisify(execFile);
+const label = "com.pod.service";
+const cli = resolve(import.meta.dir, "cli.ts");
+const wrapper = resolve(import.meta.dir, "../pod");
+
+export function serviceSettings(store: Store, {
+  home = homedir(), path = process.env.PATH ?? "", orcaCommand = process.env.ORCA_CLI_COMMAND || "orca",
+} = {}) {
+  const database = resolve(store.path);
+  const bin = join(home === homedir() ? process.env.BUN_INSTALL || join(home, ".bun") : join(home, ".bun"), "bin");
+  const domain = `gui/${process.getuid?.()}`;
+  const origin = new URL(atlasMcpUrl(store)).origin;
+  return {
+    home, database, bin, path, orca: Bun.which(orcaCommand, { PATH: path }) ?? orcaCommand, origin, port: Number(new URL(origin).port || 80),
+    config: `${database}.gateway.json`, log: `${database}.service.log`,
+    plist: join(home, "Library", "LaunchAgents", `${label}.plist`), domain, target: `${domain}/${label}`,
+  };
+}
+
+type Settings = ReturnType<typeof serviceSettings>;
+type Launchctl = (args: string[]) => Promise<{ ok: boolean; output: string }>;
+
+const launchctl: Launchctl = async args => {
+  if (process.platform !== "darwin") throw new Error("The Pod background service requires macOS");
+  try { return { ok: true, output: (await execFileAsync("/bin/launchctl", args, { timeout: 10_000 })).stdout }; }
+  catch (error) {
+    const failure = error as { stdout?: string; stderr?: string; message: string };
+    return { ok: false, output: failure.stderr?.trim() || failure.stdout?.trim() || failure.message };
+  }
+};
+
+async function launchState(settings: Settings, run: Launchctl) {
+  const result = await run(["print", settings.target]);
+  if (!result.ok && !/could not find service|no such process/i.test(result.output)) throw new Error(result.output);
+  return { loaded: result.ok, running: result.ok && /^\s*state = running\s*$/m.test(result.output) };
+}
+
+export async function serviceStatus(settings: Settings, run: Launchctl = launchctl) {
+  const state = await launchState(settings, run);
+  const healthy = state.running && await fetch(`${settings.origin}/v1/health`, {
+    proxy: false, redirect: "error", signal: AbortSignal.timeout(1000),
+  }).then(response => response.ok, () => false);
+  return { ...state, healthy, url: settings.origin, log: settings.log };
+}
+
+const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+function installCommand(settings: Settings) {
+  const path = join(settings.bin, "pod");
+  mkdirSync(settings.bin, { recursive: true });
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  const target = existing?.isSymbolicLink() ? resolve(settings.bin, readlinkSync(path)) : undefined;
+  if (target !== wrapper) {
+    if (existing) {
+      const installedRoot = target && (target.endsWith("/src/cli.ts") ? dirname(dirname(target)) : dirname(target));
+      const pkg = installedRoot && join(installedRoot, "package.json");
+      if (!pkg || !existsSync(pkg) || JSON.parse(readFileSync(pkg, "utf8")).bin?.pod !== "./src/cli.ts") {
+        throw new Error(`Cannot install pod over ${path}. Move that command aside and retry.`);
+      }
+    }
+    const temporary = `${path}.${crypto.randomUUID()}`;
+    symlinkSync(wrapper, temporary);
+    try { renameSync(temporary, path); } finally { rmSync(temporary, { force: true }); }
+  }
+  if (settings.path.split(":").includes(settings.bin)) return { command: path };
+  const profiles = (process.env.SHELL?.endsWith("/bash") ? [".bash_profile", ".bash_login", ".profile"] : [".zprofile"])
+    .map(file => join(settings.home, file));
+  const profile = profiles.find(existsSync) ?? profiles[0];
+  const exportPath = `export PATH=${shellQuote(settings.bin)}:"$PATH"`;
+  if (!existsSync(profile) || !readFileSync(profile, "utf8").includes(exportPath)) appendFileSync(profile, `\n${exportPath}\n`);
+  return { command: path, pathUpdate: `Open a new login shell to use pod on PATH (${profile}).` };
+}
+
+function installPlist(settings: Settings) {
+  const xml = (value: string) => `<string>${value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}</string>`;
+  const argv = [process.execPath, cli, "service", "run", settings.database, settings.config, String(settings.port)];
+  const path = [...new Set([settings.bin, ...settings.path.split(":").filter(part => part.startsWith("/")), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"])].join(":");
+  const source = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+<key>Label</key>${xml(label)}
+<key>ProgramArguments</key><array>${argv.map(xml).join("")}</array>
+<key>WorkingDirectory</key>${xml(dirname(dirname(cli)))}
+<key>EnvironmentVariables</key><dict><key>PATH</key>${xml(path)}<key>ORCA_CLI_COMMAND</key>${xml(settings.orca)}</dict>
+<key>KeepAlive</key><true/>
+<key>StandardOutPath</key>${xml(settings.log)}
+<key>StandardErrorPath</key>${xml(settings.log)}
+</dict>
+</plist>
+`;
+  if (existsSync(settings.plist) && readFileSync(settings.plist, "utf8") === source) return false;
+  mkdirSync(dirname(settings.plist), { recursive: true });
+  const temporary = `${settings.plist}.${crypto.randomUUID()}`;
+  try {
+    writeFileSync(temporary, source, { mode: 0o600, flag: "wx" });
+    renameSync(temporary, settings.plist);
+  } finally { rmSync(temporary, { force: true }); }
+  return true;
+}
+
+export async function up(store: Store, orca: OrcaAdapter, settings = serviceSettings(store), run: Launchctl = launchctl) {
+  if (store.path === ":memory:") throw new Error("pod up requires a persistent Pod database");
+  if (run === launchctl && process.platform !== "darwin") throw new Error("pod up requires macOS");
+  const command = installCommand(settings);
+  ensureAtlasToken(store.path);
+  try { writeFileSync(settings.config, '{"principals":[]}\n', { flag: "wx", mode: 0o600 }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  const changed = installPlist(settings);
+  let state = await launchState(settings, run);
+  if (changed && state.loaded) {
+    await down(settings, run);
+    state = { loaded: false, running: false };
+  }
+  if (!state.running) {
+    const result = await run(state.loaded ? ["kickstart", settings.target] : ["bootstrap", settings.domain, settings.plist]);
+    if (!result.ok && !(await launchState(settings, run)).running) throw new Error(result.output);
+  }
+  let next: string;
+  try { next = await requestAtlas(store, orca); }
+  catch (error) { next = `Open the Orca app and run pod up again to request the Atlas card. ${error instanceof Error ? error.message : String(error)}`; }
+  return { ...command, service: state.running ? "already running" : "started", config: settings.config, url: settings.origin, next };
+}
+
+export async function down(settings: Settings, run: Launchctl = launchctl) {
+  if ((await launchState(settings, run)).loaded) {
+    const result = await run(["bootout", settings.target]);
+    if (!result.ok && (await launchState(settings, run)).loaded) throw new Error(result.output);
+  }
+  return { service: "stopped" };
+}
+
+export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Parameters<typeof tick>[1] = {}, refreshAtlasTool = false) {
+  const run = async (operation: string, work: () => Promise<unknown>) => {
+    try { await work(); return true; }
+    catch (error) { console.error(`${operation}: ${error instanceof Error ? error.message : String(error)}`); return false; }
+  };
+  const atlasReady = await run("Atlas", () => reconcileAtlas(store, orca, refreshAtlasTool));
+  for (const project of store.projects()) {
+    if (["awaiting_owner_acceptance", "provisioning", "degraded"].includes(project.state)) {
+      await run(project.id, () => deployProject(store, orca, project, { reconcile: true }));
+    }
+  }
+  const projects = store.projects();
+  await run("Beat", async () => {
+    let token = options.token ?? process.env.GITHUB_TOKEN;
+    const poll: typeof pollGithubIssues = options.poll ?? (async params => {
+      token ??= (await execFileAsync("gh", ["auth", "token", "--hostname", "github.com"], { timeout: 5000 })).stdout.trim();
+      return pollGithubIssues({ ...params, token });
+    });
+    for (const result of await tick(store, { now: options.now, poll })) {
+      if (result.status === "failed") console.error(`Beat ${result.projectId}: ${result.error}`);
+    }
+  });
+  for (const project of projects) {
+    await run(project.id, () => project.state === "active" ? dispatchIssues(store, orca, project.id) : syncWorkers(store, orca, project.id));
+  }
+  return atlasReady;
+}
+
+export async function runService(store: Store, config: string, port: number) {
+  const orca = new OrcaAdapter();
+  const gateway = startGateway(config, port, { database: store.path, orca });
+  console.log(`Pod gateway listening at http://127.0.0.1:${gateway.port}`);
+  let refreshAtlasTool = true;
+  for (;;) {
+    const atlasReady = await serviceCycle(store, orca, {}, refreshAtlasTool);
+    refreshAtlasTool &&= !atlasReady;
+    await Bun.sleep(5000);
+  }
+}

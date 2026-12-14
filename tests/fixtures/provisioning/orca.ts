@@ -28,7 +28,7 @@ const reject = (code: string, message: string) => {
 if (flag("--environment") !== "local" || !args.includes("--json")) throw new Error("Expected a local JSON Orca command");
 switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
   case "status": {
-    const capabilities = ["orchestration.contract.v1", "project-host-setup.v1", "bots.create.v1"];
+    const capabilities = ["orchestration.contract.v1", "project-host-setup.v1", "bots.create.v1", "worktree.create-idempotency.v1"];
     if (!process.env.POD_TEST_UNSUPPORTED) capabilities.push("bots.create-offer-agent.v1", "bots.create-offer-launch.v1");
     reply({ app: { running: true }, runtime: { state: "ready", reachable: true, capabilities } });
     break;
@@ -62,7 +62,7 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
   }
   case "orchestration run-list": reply({ runs: state.runs }); break;
   case "orchestration run-create": {
-    if (!process.env.POD_TEST_SHELL) {
+    if (process.env.ORCA_AGENT_SESSION_ID || !process.env.POD_TEST_OWNER_SERVICE) {
       reject("consumer_fenced", "This session cannot create a Run for another caller.");
       break;
     }
@@ -94,8 +94,8 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
   }
   case "bot create": {
     if (!args.includes("--offer") || flag("--agent") !== "codex") throw new Error("Expected a Codex bot offer");
-    const chatId = process.env.POD_TEST_ATLAS_GATEWAY ? process.env.ORCA_AGENT_SESSION_ID : undefined;
-    if (process.env.POD_TEST_SHELL && chatId !== "home-bot-1") {
+    const chatId = process.env.ORCA_AGENT_SESSION_ID;
+    if (!chatId) {
       reject("invalid_argument", "Run this from a bot's chat.");
       break;
     }

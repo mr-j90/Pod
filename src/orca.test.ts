@@ -19,7 +19,7 @@ describe('Orca adapter', () => {
     if (exists) await expect(result).resolves.toEqual({ id: 'atlas-id', name: 'Atlas', state: 'active' });
     else await expect(result).rejects.toThrow('failed without a receipt');
     expect(calls).toEqual(['bot list', 'bot create', 'bot list']);
-    expect(saves).toEqual(exists ? [{ name: 'Atlas', state: 'requesting' }] : [{ name: 'Atlas', state: 'requesting' }, undefined]);
+    expect(saves).toEqual([{ name: 'Atlas', state: 'requesting' }]);
   });
   test('a bot offer whose command could not start can be retried without a receipt', async () => {
     const calls: string[] = [];

@@ -87,10 +87,19 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     } finally { legacy.close(); }
     store = new Store(path);
     const calls: string[] = [];
+    let tool = `/old/bun /old/Pod/src/cli.ts atlas mcp ${path}`;
     const encode = (result: object) => JSON.stringify({ ok: true, result });
     const orca = new OrcaAdapter(async () => encode({ app: { running: true }, runtime: { state: "ready", reachable: true,
       capabilities: ["orchestration.contract.v1", "worktree.create-idempotency.v1"] } }), undefined, undefined, async args => {
-      calls.push(args.slice(0, 2).join(" "));
+      const command = args.slice(0, 2).join(" ");
+      if (command === "bot tools") {
+        expect(args).toContain(atlasId);
+        calls.push(args[2]?.startsWith("--") ? command : `${command} ${args[2]}`);
+        if (args[2] === "rm") { tool = ""; return encode({ removed: "pod" }); }
+        if (args[2] === "add") { tool = args[3]!; return encode({ tool: { detail: tool } }); }
+        return encode({ own: [{ name: "pod", detail: tool }] });
+      }
+      calls.push(command);
       expect(args).toContain("run_ee00963046ab");
       return encode({ task: { id: "task-new" } });
     });
@@ -102,14 +111,15 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     await serviceCycle(store, orca, { now: new Date(timestamp), poll: async ({ owner, repo }) => {
       expect(`${owner}/${repo}`).toBe("mr-j90/Pod");
       return { issues: [{ sourceId: "99", number: 99, title: "[pod-e2e] New issue", state: "open", updatedAt: timestamp, url: "https://github.com/mr-j90/Pod/issues/99" }] };
-    } });
+    } }, true);
     await serviceCycle(store, orca, { now: new Date(timestamp), poll: async () => { throw new Error("Beat should wait for the next interval"); } });
     expect(store.activeAtlas()?.bot.id).toBe(atlasId);
     expect(store.provisioningRuns("pod")).toEqual([expect.objectContaining({ id: "provision-pod", state: "active", resources: JSON.stringify(resources) })]);
     expect(store.workers("pod").map(worker => [worker.dispatchId, worker.state])).toEqual([
       ["dispatch-legacy", "succeeded"], ["dispatch-task-new", "succeeded"],
     ]);
-    expect(calls).toEqual(["orchestration task-create"]);
+    expect(calls).toEqual(["bot tools", "bot tools rm", "bot tools add", "orchestration task-create"]);
+    expect(tool).toContain(resolve("src/cli.ts"));
     const portfolio = await fetch(`http://127.0.0.1:${server.port}/v1/portfolio/status`, { headers: { Authorization: `Bearer ${token}` } });
     expect(await portfolio.json()).toMatchObject({ projects: [{ id: "pod", state: "active", bot: { id: "pod-pod-id" }, workerStatus: { succeeded: 2 } }] });
     expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);

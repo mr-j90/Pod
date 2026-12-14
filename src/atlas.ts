@@ -3,7 +3,6 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, linkSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import type { ApprovalSigner } from './approvals';
 import type { OrcaAdapter } from './orca';
 import { requireCapabilities } from './orchestrator';
 import { Store } from './store';
@@ -11,8 +10,8 @@ import { Store } from './store';
 const atlas = {
   name: 'Atlas',
   purpose: 'Coordinate the Pod project portfolio.',
-  does: 'Use the Pod tools to brief the owner and propose new projects. Show the owner the plan and approval ID. After CLI approval, use pod_deploy_project from your Home Chat. Ask the owner to accept the card, then repeat the deploy.',
-  reports: 'Report portfolio status and approval requests to the owner.',
+  does: 'When the owner says add owner/repo, call pod_add_project with that repository. Ask them to accept the project bot card here. Pod activates it in the background. Use the Pod tools to brief the owner on the portfolio.',
+  reports: 'Report portfolio status to the owner.',
 };
 
 export function readAtlasToken(database: string) {
@@ -28,7 +27,7 @@ export function readAtlasToken(database: string) {
   } finally { closeSync(fd); }
 }
 
-function ensureAtlasToken(database: string) {
+export function ensureAtlasToken(database: string) {
   if (readAtlasToken(database)) return;
   const tokenFile = `${database}.atlas-token`;
   const temporary = `${tokenFile}.${crypto.randomUUID()}`;
@@ -41,7 +40,7 @@ function ensureAtlasToken(database: string) {
 function loopbackMcpUrl(mcpUrl: string) {
   if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}\/mcp$/.test(mcpUrl)) throw new Error('POD_ATLAS_MCP_URL must be a loopback Pod MCP endpoint');
   const url = new URL(mcpUrl);
-  if (url.port === '0') throw new Error('POD_ATLAS_MCP_URL must use a listening port');
+  if (!url.port || url.port === '0') throw new Error('POD_ATLAS_MCP_URL must use a non-default listening port');
   return mcpUrl;
 }
 
@@ -61,36 +60,92 @@ export async function atlasStatus(store: Store) {
   } catch { return degraded('Atlas gateway is unreachable or its configuration could not be verified'); }
 }
 
-export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discoverCapabilities' | 'ensurePersistentBot' | 'ensureBotTool'>, dryRun: boolean) {
-  const mcpUrl = loopbackMcpUrl(process.env.POD_ATLAS_MCP_URL ?? store.atlasStatus()?.mcpUrl ?? 'http://127.0.0.1:8787/mcp');
-  if (dryRun) return { name: atlas.name, mcpUrl, actions: ['request deployment approval', 'reconcile persistent bot and owner acceptance', 'configure Pod MCP tool'], dryRun: true };
-  if (store.path === ':memory:') throw new Error('Atlas requires a persistent Pod database');
-  const deployment = store.beginAtlasDeployment(mcpUrl);
-  if (deployment.state === 'active') {
-    ensureAtlasToken(store.path);
-    return atlasStatus(store);
-  }
-  if (deployment.state !== 'provisioning') return deployment;
-  let bot = deployment.bot ?? undefined;
+export function atlasMcpUrl(store: Store) {
+  return loopbackMcpUrl(store.atlasStatus()?.mcpUrl ?? process.env.POD_ATLAS_MCP_URL ?? 'http://127.0.0.1:8787/mcp');
+}
+
+const atlasNext = 'Open Atlas in Orca and tell it “add owner/repo”.';
+
+export async function requestAtlas(store: Store, orca: Pick<OrcaAdapter, 'localBots' | 'requestBotOffer'>) {
+  const current = store.atlasStatus();
+  if (current?.state === 'active') return atlasNext;
+  if (current?.chat) return atlasCardNext(current.chat);
+  const deployment = store.beginAtlasDeployment(atlasMcpUrl(store));
+  if (deployment.state === 'active') return atlasNext;
+  const bot = deployment.bot ?? undefined;
   try {
-    await requireCapabilities(orca, 'ensureBot');
-    bot = await orca.ensurePersistentBot(atlas, bot, progress => { bot = progress; store.saveAtlasDeployment(bot); });
-    if (bot.state === 'active') {
-      const accepted = bot;
-      store.saveAtlasDeployment(accepted);
-      ensureAtlasToken(store.path);
-      await orca.ensureBotTool(accepted.id, 'pod', [process.execPath, resolve(import.meta.dir, 'cli.ts'), 'atlas', 'mcp', resolve(store.path)], () => store.saveAtlasDeployment(accepted));
+    const roster = await orca.localBots();
+    const exists = roster.some(bot => bot.name.toLowerCase() === 'atlas');
+    const recipient = exists || bot ? undefined : (roster.find(bot => bot.name === 'pod-pod') ?? roster[0])?.name;
+    if (recipient) {
+      const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+      const command = `POD_DB=${quote(resolve(store.path))} ${quote(process.execPath)} ${quote(resolve(import.meta.dir, 'cli.ts'))} atlas deploy`;
+      try { await orca.requestBotOffer(recipient, command); }
+      catch (error) {
+        store.saveAtlasDeployment(bot, 'degraded', error instanceof Error ? error.message : String(error));
+        return `Open the ${recipient} chat in Orca and ask it to run ${command}. Accept the Atlas card there.`;
+      }
     }
-    const saved = store.saveAtlasDeployment(bot, bot.state);
-    return saved.state === 'active' ? atlasStatus(store) : saved;
+    store.saveAtlasDeployment(bot, 'awaiting_owner_acceptance', undefined, recipient);
+    if (recipient) return atlasCardNext(recipient);
+    if (exists) return `Pod is connecting Atlas. ${atlasNext}`;
+    return 'Create a Codex bot named Atlas in Orca. Pod will connect it automatically. Then tell Atlas “add owner/repo”.';
   } catch (error) {
     store.saveAtlasDeployment(bot, 'degraded', error instanceof Error ? error.message : String(error));
     throw error;
   }
 }
 
-export async function runAtlasMcp(database: string, approvalSigner?: ApprovalSigner) {
-  const store = new Store(database, approvalSigner);
+function atlasCardNext(chat: string) {
+  return `In the ${chat} chat, accept the Atlas card when it appears. If the bot asks, tell it to post the card. Then tell Atlas “add owner/repo”.`;
+}
+
+export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discoverCapabilities' | 'ensurePersistentBot'>, dryRun: boolean) {
+  const mcpUrl = atlasMcpUrl(store);
+  if (dryRun) return { name: atlas.name, mcpUrl, actions: ['post the Atlas card', 'wait for owner acceptance', 'connect the Pod MCP tool'], dryRun: true };
+  if (store.path === ':memory:') throw new Error('Atlas requires a persistent Pod database');
+  const deployment = store.beginAtlasDeployment(mcpUrl);
+  if (deployment.state === 'active') return atlasStatus(store);
+  let bot = deployment.bot ?? undefined;
+  try {
+    await requireCapabilities(orca, 'ensureBot');
+    bot = await orca.ensurePersistentBot(atlas, bot, progress => { bot = progress; store.saveAtlasDeployment(bot); });
+    return store.saveAtlasDeployment(bot, 'awaiting_owner_acceptance');
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    store.saveAtlasDeployment(bot, 'degraded', message);
+    if (/Run this from (a bot's|your) chat/.test(message)) throw new Error('Run pod up to request the Atlas card in an existing Orca bot chat');
+    throw error;
+  }
+}
+
+export async function reconcileAtlas(store: Store, orca: Pick<OrcaAdapter, 'findBot' | 'ensureBotTool'>, refreshTool = false) {
+  const current = store.atlasStatus();
+  if (!current) return;
+  const command = [process.execPath, resolve(import.meta.dir, 'cli.ts'), 'atlas', 'mcp', resolve(store.path)];
+  if (current.state === 'active') {
+    if (refreshTool && current.bot?.state === 'active') {
+      ensureAtlasToken(store.path);
+      await orca.ensureBotTool(current.bot.id, 'pod', command);
+    }
+    return;
+  }
+  const bot = await orca.findBot(atlas.name, undefined, current.bot?.state === 'active' ? current.bot.id : undefined);
+  if (!bot) return;
+  const deployment = store.beginAtlasDeployment(current.mcpUrl);
+  if (deployment.state === 'active') return;
+  try {
+    ensureAtlasToken(store.path);
+    await orca.ensureBotTool(bot.id, 'pod', command, () => store.saveAtlasDeployment(bot));
+    store.saveAtlasDeployment(bot, 'active');
+  } catch (error) {
+    store.saveAtlasDeployment(bot, 'degraded', error instanceof Error ? error.message : String(error));
+    throw error;
+  }
+}
+
+export async function runAtlasMcp(database: string) {
+  const store = new Store(database);
   let atlas: ReturnType<Store['activeAtlas']>;
   try { atlas = store.activeAtlas(); }
   finally { store.close(); }

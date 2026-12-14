@@ -8,21 +8,22 @@ import { startGateway } from "./gateway";
 import { tick } from "./scheduler";
 import { deployProject, dispatchIssues, listWorkers, syncWorkers } from "./orchestrator";
 import { atlasStatus, deployAtlas, runAtlasMcp } from "./atlas";
-import { resolveCheckout } from "./checkout";
-import type { ApprovalSigner } from "./approvals";
+import { down, runService, serviceSettings, serviceStatus, up } from "./service";
 
 const help = `Usage: pod [--help] [--version] [--json] <command>
 
 Commands:
-  atlas deploy [--dry-run]         Provision the approved Atlas bot in local Orca
+  up                               Install and start Pod on macOS
+  down                             Stop the background service
+  atlas deploy [--dry-run]         Post the Atlas card from an Orca bot chat
   project plan <manifest>          Validate and preview a project manifest
   project register <manifest>      Register a draft project (no deployment)
-  project deploy <id> [--dry-run]  Provision an approved project in local Orca
+  project deploy <id> [--dry-run]  Post a project bot card in Orca
   project dispatch <id>            Dispatch workers for stored GitHub issues
   project status <id>              Show a project
   project pause|resume|archive <id> Change lifecycle state
   projects list                    List projects
-  status                           Show portfolio status
+  status                           Show service health and portfolio status
   gateway serve <config> [port]    Serve scoped loopback HTTP (default port 8787)
   doctor                           Check Orca status
   orca projects                    List Orca projects without registering them
@@ -39,15 +40,10 @@ Commands:
   dependencies create <project> <depends-on> <description>
   dependencies list
   dependencies resolve <id>
-  approvals request <project> <action>
-  approvals list
-  approvals resolve <id> <approved|rejected>
-  audit list
-
-Approval decisions require macOS user presence.`;
+  audit list`;
 
 function output(value: unknown) { process.stdout.write(`${JSON.stringify(value, null, 2)}\n`); }
-export async function runCli(args = process.argv.slice(2), approvalSigner?: ApprovalSigner) {
+export async function runCli(args = process.argv.slice(2)) {
   const words = args.filter(arg => arg !== "--json");
   function requireCount(n: number) { if (words.length !== n) throw new Error("Wrong number of arguments; use --help for usage"); }
   function arg(index: number): string { const value = words[index]; if (!value) throw new Error("Missing argument; use --help for usage"); return value; }
@@ -57,7 +53,7 @@ export async function runCli(args = process.argv.slice(2), approvalSigner?: Appr
     else if (words[0] === "gateway" && words[1] === "serve") {
       if (words.length < 3 || words.length > 4) throw new Error("Usage: pod gateway serve <config> [port]");
       const port = words[3] === undefined ? 8787 : Number(words[3]);
-      const server = startGateway(arg(2), port, undefined, approvalSigner);
+      const server = startGateway(arg(2), port);
       output({ listening: `http://127.0.0.1:${server.port}` });
     }
     else if (words.length === 2 && words[0] === "orca" && words[1] === "projects") { output(await new OrcaAdapter().listProjects()); }
@@ -66,14 +62,21 @@ export async function runCli(args = process.argv.slice(2), approvalSigner?: Appr
       const command = `${words[0]} ${words[1] ?? ""}`;
       if (command === "atlas mcp") {
         requireCount(3);
-        await runAtlasMcp(arg(2), approvalSigner);
+        await runAtlasMcp(arg(2));
+      } else if (command === "service run") {
+        requireCount(5);
+        const store = new Store(arg(2));
+        try { await runService(store, arg(3), Number(arg(4))); }
+        finally { store.close(); }
       } else if (command === "project plan") {
         requireCount(3); const project = readManifest(arg(2));
-        output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", "request deployment approval"] });
+        output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", "post an Orca bot card"] });
       } else {
-        const store = new Store(undefined, approvalSigner);
+        const store = new Store();
         try {
           switch (command) {
+            case "up ": requireCount(1); output(await up(store, new OrcaAdapter())); break;
+            case "down ": requireCount(1); output(await down(serviceSettings(store))); break;
             case "atlas deploy": {
               const dryRun = words[2] === "--dry-run";
               requireCount(dryRun ? 3 : 2);
@@ -83,7 +86,7 @@ export async function runCli(args = process.argv.slice(2), approvalSigner?: Appr
             case "project deploy": {
               const dryRun = words[3] === "--dry-run";
               requireCount(dryRun ? 4 : 3);
-              output(await deployProject(store, new OrcaAdapter(), arg(2), { dryRun })); break;
+              output(await deployProject(store, new OrcaAdapter(), arg(2), { dryRun, offerFromBot: store.activeAtlas()?.bot.id })); break;
             }
             case "project dispatch": requireCount(3); output(await dispatchIssues(store, new OrcaAdapter(), arg(2))); break;
             case "workers list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(listWorkers(store, words[2])); break;
@@ -113,7 +116,7 @@ export async function runCli(args = process.argv.slice(2), approvalSigner?: Appr
             case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
             case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
             case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-            case "status ": requireCount(1); output({ atlas: await atlasStatus(store), projects: store.projects(), dependencies: store.dependencies() }); break;
+            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects(), dependencies: store.dependencies() }); break;
             case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
             case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
             case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;
@@ -122,13 +125,6 @@ export async function runCli(args = process.argv.slice(2), approvalSigner?: Appr
             case "messages expire": requireCount(4); store.finishMessage(arg(2), arg(3), "expired"); output({ expired: arg(2) }); break;
             case "messages ack": requireCount(4); store.ack(arg(2), arg(3)); output({ acknowledged: arg(2) }); break;
             case "dependencies create": { requireCount(5); const { created } = store.dependency(arg(2), arg(3), arg(4)); output({ created }); break; }
-            case "approvals request": {
-              requireCount(4);
-              const action = arg(3), checkout = action === "deploy" ? resolveCheckout() : undefined;
-              output({ id: store.requestApproval(arg(2), action, checkout), ...(checkout ? { repoPath: checkout.path } : {}) }); break;
-            }
-            case "approvals list": requireCount(2); output(store.approvals()); break;
-            case "approvals resolve": { requireCount(4); const decision = arg(3); if (decision !== "approved" && decision !== "rejected") throw new Error("Decision must be approved or rejected"); store.resolveApproval(arg(2), decision); output({ id: arg(2), decision }); break; }
             case "audit list": requireCount(2); output(store.auditLog()); break;
             case "dependencies list": requireCount(2); output(store.dependencies()); break;
             case "dependencies resolve": requireCount(3); store.resolveDependency(arg(2)); output({ resolved: arg(2) }); break;

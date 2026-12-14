@@ -115,7 +115,7 @@ test("with no existing bot, up gives a single Orca UI step and the service binds
   f.orca.ensureBotTool = async id => { attached.push(id); };
   try {
     expect(await up(f.store, f.orca, settings, launchctl)).toMatchObject({ next: expect.stringMatching(/create.*Atlas.*Orca/i) });
-    expect(readFileSync(join(f.home, ".zprofile"), "utf8")).toContain(".bun/bin");
+    expect(readFileSync(join(f.home, process.env.SHELL?.endsWith("/bash") ? ".bash_profile" : ".zprofile"), "utf8")).toContain(".bun/bin");
     expect(f.mutations()).toEqual([]);
     await serviceCycle(f.store, f.orca);
     expect(attached).toEqual([]);
