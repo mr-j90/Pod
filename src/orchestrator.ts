@@ -185,7 +185,8 @@ export async function syncWorkers(store: Store, adapter: Adapter, projectId?: st
       store.recordWorkerLookup(worker, error instanceof Error ? error.message : String(error));
       continue;
     }
-    if (result) store.settleWorker(worker.id, result.state, result.evidence);
+    if (!worker.dispatchId && result?.dispatchId) store.startWorker(worker.id, result.dispatchId, worker.worktree);
+    if (result?.state) store.settleWorker(worker.id, result.state, result.evidence);
     else store.recordWorkerLookup(worker, null);
   }
   return listWorkers(store, projectId);
@@ -279,7 +280,7 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
       const taskId = reservation.taskId ?? await adapter.ensureTask(binding, { title, spec: task });
       if (!reservation.taskId) store.recordNativeTask(reservation.id, taskId);
       const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf,
-        () => store.markWorkerLaunching(reservation.id));
+        worktree => store.markWorkerLaunching(reservation.id, worktree));
       store.startWorker(reservation.id, worker.dispatchId, worker.worktree);
     } catch (error) {
       const receiptCode = error instanceof OrcaAdapterError ? error.receiptCode : undefined;

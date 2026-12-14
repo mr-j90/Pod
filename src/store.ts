@@ -454,8 +454,9 @@ export class Store {
   recordNativeTask(workerId: string, taskId: string) {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);
   }
-  markWorkerLaunching(id: string) {
-    const result = this.db.query("UPDATE worker_runs SET launch_pending=1 WHERE id=? AND state='starting' AND launch_pending=0").run(id);
+  markWorkerLaunching(id: string, worktree?: string) {
+    const result = this.db.query("UPDATE worker_runs SET launch_pending=1, worktree=? WHERE id=? AND state='starting' AND launch_pending=0")
+      .run(worktree ?? null, id);
     if (!result.changes) throw new Error("Worker reservation expired before launch");
   }
   failWorkerStart(id: string, error: string, retryable: boolean, commandDidNotStart: boolean) {
@@ -470,11 +471,15 @@ export class Store {
   }
   startWorker(id: string, dispatchId: string, worktree: string | null) {
     this.db.transaction(() => {
-      const result = this.db.query(`UPDATE worker_runs SET dispatch_id=?, worktree=?, launch_pending=0, lookup_error=NULL,
+      const result = this.db.query(`UPDATE worker_runs SET dispatch_id=?, worktree=COALESCE(?, worktree), launch_pending=0, lookup_error=NULL,
         state=CASE WHEN state IN ('succeeded', 'failed') THEN state ELSE 'running' END,
         evidence=CASE WHEN state IN ('succeeded', 'failed') THEN evidence END
         WHERE id=? AND (state='starting' OR (launch_pending=1 AND state IN ('unknown', 'succeeded', 'failed')))`).run(dispatchId, worktree, id);
-      if (!result.changes) throw new Error("Cannot record the Orca receipt for this reservation");
+      if (!result.changes) {
+        const recorded = this.db.query("SELECT 1 FROM worker_runs WHERE id=? AND dispatch_id=?").get(id, dispatchId);
+        if (recorded) return;
+        throw new Error("Cannot record the Orca receipt for this reservation");
+      }
       this.audit("worker.dispatch", id);
     }).immediate();
   }

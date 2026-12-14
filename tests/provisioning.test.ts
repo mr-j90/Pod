@@ -577,6 +577,7 @@ test("a lost worker receipt recovers the dispatch by task and collects a file-on
     const worktree = mkdtempSync(join(f.home, "worker-"));
     const encode = (result: object) => JSON.stringify({ ok: true, result });
     const calls: string[] = [];
+    let exited = false;
     const orca = new OrcaAdapter(async () => encode({ app: { running: true }, runtime: {
       state: "ready", reachable: true, capabilities: ["orchestration.contract.v1", "worktree.create-idempotency.v1"],
     } }), undefined, undefined, async args => {
@@ -595,7 +596,8 @@ test("a lost worker receipt recovers the dispatch by task and collects a file-on
       }
       if (op === "orchestration worker-show") {
         expect(args.slice(2, 4)).toEqual(["--dispatch", "lost-dispatch"]);
-        return encode({ projection: { stage: { activity: "done" }, liveness: { verdict: "exited" } }, observation: { exactWorker: true } });
+        return encode({ projection: { stage: { activity: exited ? "done" : "working" }, liveness: { verdict: exited ? "exited" : "live" } },
+          observation: { exactWorker: true } });
       }
       throw new Error(`Unexpected fake command ${op}`);
     });
@@ -607,12 +609,17 @@ test("a lost worker receipt recovers the dispatch by task and collects a file-on
     const reopened = new Store(f.db);
     try {
       expect(await syncWorkers(reopened, orca, "alpha")).toEqual([expect.objectContaining({
+        id: unknown!.id, state: "running", dispatchId: "lost-dispatch", worktree,
+      })]);
+      exited = true;
+      expect(await syncWorkers(reopened, orca, "alpha")).toEqual([expect.objectContaining({
         id: unknown!.id, state: "succeeded", dispatchId: "lost-dispatch", worktree,
         evidence: { kind: "worker_report", report: expect.objectContaining({ summary: "File-only result" }) },
       })]);
       f.store.startWorker(unknown!.id, "lost-dispatch", worktree);
       expect(reopened.workers("alpha")[0]?.state).toBe("succeeded");
       expect(calls.filter(op => op === "orchestration worker-start")).toHaveLength(1);
+      expect(calls.filter(op => op === "orchestration dispatch-show")).toHaveLength(1);
     } finally { reopened.close(); }
   } finally { f.close(); }
 });
