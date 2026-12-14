@@ -1,7 +1,19 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { Project } from "./store";
 
 export const maxBotNameLength = 512;
+export const laneLabelPrefix = "pod:lane:";
+
+export function laneLabel(name: string) {
+  const label = laneLabelPrefix + name;
+  if (label.length <= 50) return label;
+  return `${label.slice(0, 33)}:${createHash("sha256").update(name).digest("hex").slice(0, 16)}`;
+}
+
+export function routingLabels(labels: unknown): string[] {
+  return Array.isArray(labels) ? labels.filter(label => typeof label === "string" && label.toLowerCase().startsWith(laneLabelPrefix)) : [];
+}
 const projectBotPrefix = "pod-";
 
 function object(value: unknown, name: string): Record<string, unknown> {
@@ -65,6 +77,7 @@ export type ProjectSpec = {
   beat?: { enabled?: boolean; pollingInterval?: string };
   lifecycle?: { desiredState?: string };
   orchestrator?: { template?: string; version?: string; provider?: string; model?: string };
+  triage?: { model?: string };
   orchestrators?: unknown;
   defaultLane?: unknown;
   integrations?: { github?: { repositories?: string[]; issueTitlePrefix?: string } };
@@ -113,6 +126,7 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
     const match = object(lane.match, `${field} match`);
     if (match.labels !== undefined && !Array.isArray(match.labels)) throw new Error(`${field} match.labels must be an array`);
     const labels = (match.labels ?? []).map(label => string(label, `${field} match.labels entry`).toLowerCase());
+    if (labels.some(label => label.startsWith(laneLabelPrefix))) throw new Error(`${field} match.labels uses the reserved ${laneLabelPrefix} prefix`);
     const titlePrefix = match.titlePrefix === undefined ? undefined : string(match.titlePrefix, `${field} match.titlePrefix`);
     if (!labels.length && !titlePrefix) throw new Error(`${field} match needs labels or a titlePrefix`);
     for (const other of lanes) {
@@ -157,6 +171,7 @@ export function parseManifest(parsed: unknown): Project {
   const orchestrator = object(spec.orchestrator, "spec.orchestrator");
   for (const key of ["template", "version", "provider"]) string(orchestrator[key], `spec.orchestrator.${key}`);
   orchestratorModel(orchestrator.model);
+  if (spec.triage !== undefined) orchestratorModel(object(spec.triage, "spec.triage").model, "spec.triage.model");
   if (spec.beat !== undefined) {
     const beat = object(spec.beat, "spec.beat");
     if (beat.enabled === true || beat.pollingInterval !== undefined) nextBeatPollAt(beat.pollingInterval);

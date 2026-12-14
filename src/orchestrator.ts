@@ -1,10 +1,10 @@
 import { resolve } from "node:path";
 import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } from "./checkout";
-import { githubRepository, githubSource, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, specFor, type Lane, type ProjectSpec } from "./core";
+import { githubRepository, githubSource, issueTitlePrefix, laneLabel, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, routingLabels, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
-import { activeLane, canReleaseWorker, laneResources, manifestHash, type DeploymentResources, type LaneResources, type Project, type Store, type StoredEvent, type WorkerRun } from "./store";
+import { activeLane, canReleaseWorker, laneResources, manifestHash, waitForTriage, type DeploymentResources, type LaneResources, type Project, type Store, type StoredEvent, type WorkerRun } from "./store";
 import type { GithubIssue } from "./beat";
-import { classifyIssue, defaultTriage, laneLabel, sameIssueForTriage, type TriageOptions } from "./triage";
+import { classifyIssue, defaultTriage, sameIssueForTriage, type TriageOptions } from "./triage";
 
 type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findAcceptedBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
 
@@ -202,6 +202,7 @@ export function listWorkers(store: Store, projectId?: string) {
 }
 
 export function projectExecutionStatus(store: Store, project: Project) {
+  const spec = specFor(project);
   const latest = store.latestProvisioning(project.id);
   const deployed = latest?.manifestHash === manifestHash(project.manifest);
   const resources: DeploymentResources = deployed ? JSON.parse(latest.resources) : {};
@@ -211,7 +212,8 @@ export function projectExecutionStatus(store: Store, project: Project) {
     ({ workerId: id, lane, runId, taskId, releaseCommand: `pod workers release ${id}` }));
   const workerLookupErrors = workers.flatMap(({ id, lane, runId, lookupError }) =>
     lookupError === null ? [] : [{ workerId: id, lane, runId, error: lookupError }]);
-  const lanes = projectLanes(project.id, specFor(project)).map(({ name, focus }) => {
+  const configured = projectLanes(project.id, spec);
+  const lanes = configured.map(({ name, focus }) => {
     const { bot, runId, error } = laneResources(resources, name);
     const workerStatus: Partial<Record<WorkerRun["state"], number>> = {};
     const assigned = workers.filter(worker => worker.lane === name);
@@ -222,18 +224,34 @@ export function projectExecutionStatus(store: Store, project: Project) {
       name: bot.name, state: bot.state, ...(bot.state === "active" && { id: bot.id }),
     }, runId, error, workerCount: assigned.length, workerStatus };
   });
-  return { lanes, ...(workerLookupErrors.length && { workerLookupErrors }), ...(stuckWorkers.length && { stuckWorkers }) };
+  const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
+  const routingConflicts = [...latestIssues(store, project.id)].flatMap(({ source, payload }) => {
+    const route = eligibleIssue(payload, prefix) && explicitRoute(configured, payload);
+    return route && route.conflict ? [{ number: payload.number, source, state: "routing conflict", labels: route.labels }] : [];
+  });
+  return { lanes, ...(routingConflicts.length ? { routingConflicts } : {}), ...(workerLookupErrors.length && { workerLookupErrors }), ...(stuckWorkers.length && { stuckWorkers }) };
+}
+
+function latestIssues(store: Store, projectId: string) {
+  const latest = new Map<string, StoredEvent>();
+  for (const event of store.events(projectId)) {
+    if ((latest.get(event.correlationId)?.occurredAt ?? "") < event.occurredAt) latest.set(event.correlationId, event);
+  }
+  return latest.values();
+}
+
+function explicitRoute(lanes: Lane[], issue: GithubIssue) {
+  const labels = routingLabels(issue.labels);
+  if (!labels.length) return;
+  const label = labels[0].toLowerCase();
+  const lane = lanes.find(lane => laneLabel(lane.name) === label);
+  return { labels, lane, conflict: labels.length !== 1 || (!lane && label !== laneLabel("default")) };
 }
 
 function routeIssue(lanes: Lane[], issue: GithubIssue, focused: boolean): { lane?: Lane; triage?: boolean } {
   const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : undefined;
   const fallback = lanes.find(lane => lane.name === "default");
-  if (focused) {
-    if (!labels) return {};
-    const selected = lanes.find(lane => labels.includes(laneLabel(lane.name)));
-    if (selected) return { lane: selected };
-    if (labels.includes(laneLabel("default"))) return { lane: fallback };
-  }
+  if (focused && !labels) return {};
   const matches: Lane[] = [];
   for (const lane of lanes) {
     if (lane.name === "default" || (lane.titlePrefix && !issue.title.startsWith(lane.titlePrefix))) continue;
@@ -259,42 +277,26 @@ function verifyTriageIssue(event: StoredEvent, issue: GithubIssue) {
   return issue;
 }
 
-async function refreshTriageWrite(store: Store, triage: TriageOptions, repository: string, event: StoredEvent) {
-  let observed: GithubIssue;
-  try { observed = verifyTriageIssue(event, await triage.github.readIssue(repository, event.payload.number)); }
-  catch {
-    store.finishIssueTriage(event, undefined, true);
-    return;
-  }
-  return store.finishIssueTriage(event, observed);
-}
-
-async function tryTriage(store: Store, triage: TriageOptions, repository: string, lanes: Lane[], project: Project, event: StoredEvent, deploymentId: string) {
+async function tryTriage(store: Store, triage: TriageOptions, repository: string, lanes: Lane[], project: Project, event: StoredEvent, deploymentId: string, model?: string) {
   let fresh: GithubIssue | undefined;
-  let observed: GithubIssue | undefined;
-  let writePending = false;
+  let attempted = false;
   const read = async () => verifyTriageIssue(event, await triage.github.readIssue(repository, event.payload.number));
   try {
     fresh = await read();
-    if (!sameIssueForTriage(event.payload, fresh)) {
-      observed = fresh;
-      return false;
-    }
-    const { label, comment } = await classifyIssue(triage, fresh, lanes);
-    if (!store.beginTriageWrite(project, event, deploymentId)) return false;
-    writePending = true;
-    observed = verifyTriageIssue(event, await triage.github.recordDecision(repository, fresh, label, comment));
+    if (!sameIssueForTriage(event.payload, fresh, false)) return false;
+    const { label, comment } = await classifyIssue(triage, fresh, lanes, model);
+    await triage.github.recordDecision(repository, fresh, label, comment, () => {
+      if (!store.markTriageWrite(project, deploymentId, attempted ? undefined : event)) return false;
+      attempted = true;
+      return true;
+    });
     return false;
   } catch {
     store.audit("issue.triage.failed", `${project.id}:${event.source}#${event.payload.number}`);
-    if (writePending) return false;
+    if (attempted) return false;
     const latest = fresh && await read().catch(() => undefined);
-    if (latest && !sameIssueForTriage(event.payload, latest)) {
-      observed = latest;
-      return false;
-    }
-    return true;
-  } finally { store.finishIssueTriage(event, observed, writePending); }
+    return !latest || sameIssueForTriage(event.payload, latest, false);
+  } finally { store.finishIssueTriage(project.id); }
 }
 
 export async function dispatchIssues(store: Store, adapter: Adapter, id: string, { triage = defaultTriage }: { triage?: TriageOptions } = {}) {
@@ -306,7 +308,9 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string,
   const source = githubSource(repository);
   const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
   const limit = projectWorkerLimit(spec.orchestrators, spec.execution?.maxConcurrentWorkers);
-  const lanes = projectLanes(id, spec, orchestratorModel(spec.orchestrator?.model), limit);
+  const baseModel = orchestratorModel(spec.orchestrator?.model);
+  const triageModel = orchestratorModel(spec.triage?.model, "spec.triage.model") ?? baseModel;
+  const lanes = projectLanes(id, spec, baseModel, limit);
   const focused = lanes.some(lane => lane.focus !== undefined);
   const resources: DeploymentResources = JSON.parse(deployment.resources);
   if (spec.orchestrators === undefined && deployment.state !== "active") throw new Error(`Dispatch requires an active deployment of ${id}`);
@@ -323,33 +327,23 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string,
   if (!bindings.size) return workers;
   await requireCapabilities(adapter, "ensureTask", "dispatchWorker");
   store.reapIssueTriage(id);
-  const latest = new Map<string, StoredEvent>();
-  for (const event of store.events(id)) {
-    if (event.source !== source) continue;
-    if ((latest.get(event.sourceId)?.occurredAt ?? "") < event.occurredAt) latest.set(event.sourceId, event);
-  }
   let failure: { error: unknown } | undefined;
   let canTriage = true;
-  for (let event of latest.values()) {
-    if (!eligibleIssue(event.payload, prefix)) continue;
-    const attempt = store.issueTriage(event);
-    if (attempt?.owner != null) continue;
-    if (attempt?.writePending) {
-      if (!store.claimIssueTriage(project, event, deployment.id, limit, true)) continue;
-      const confirmed = await refreshTriageWrite(store, triage, repository, event);
-      if (!confirmed || !eligibleIssue(confirmed.payload, prefix)) continue;
-      event = confirmed;
-    }
-    const assigned = queued.get(event.sourceId);
+  for (const event of latestIssues(store, id)) {
     const issue = event.payload;
-    const route = assigned === undefined ? routeIssue(lanes, issue, focused) : { lane: lanes.find(lane => lane.name === assigned) };
-    if (route.triage && !attempt) {
-      if (!canTriage || !store.claimIssueTriage(project, event, deployment.id, limit, false)) continue;
+    if (event.source !== source || !eligibleIssue(issue, prefix)) continue;
+    const explicit = explicitRoute(lanes, issue);
+    const attempt = store.issueTriage(event);
+    if (explicit?.conflict || waitForTriage(attempt, !!explicit)) continue;
+    const assigned = queued.get(event.sourceId);
+    const route = explicit ?? routeIssue(lanes, issue, focused);
+    if ("triage" in route && route.triage && !attempt && assigned === undefined) {
+      if (!canTriage || !store.claimIssueTriage(project, event, deployment.id, limit)) continue;
       canTriage = false;
-      const useFallback = await tryTriage(store, triage, repository, lanes, project, event, deployment.id);
+      const useFallback = await tryTriage(store, triage, repository, lanes, project, event, deployment.id, triageModel);
       if (!useFallback) continue;
     }
-    const lane = route.lane;
+    const lane = assigned !== undefined && !explicit && !focused ? lanes.find(lane => lane.name === assigned) : route.lane;
     if (!lane) continue;
     const binding = bindings.get(lane.name);
     if (!binding) continue;
