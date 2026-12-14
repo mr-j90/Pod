@@ -71,10 +71,37 @@ const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS even
   w.lookup_error AS lookupError, w.starting_at AS startingAt
   FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
 
-function defaultDatabasePath(): string {
+export function defaultDatabasePath(): string {
   const current = join(homedir(), ".pod", "pod.sqlite");
   const legacy = join(homedir(), ".fleet", "fleet.sqlite");
   return process.env.POD_DB ?? process.env.FLEET_DB ?? (existsSync(current) || !existsSync(legacy) ? current : legacy);
+}
+
+const schemaVersion = 1;
+
+function schemaState(db: Database) {
+  const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
+  const empty = version === 0 && !db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get();
+  return { version, needsUpgrade: !empty && version < schemaVersion };
+}
+
+export function inspectDatabase(path: string) {
+  if (!existsSync(path)) return { version: 0, needsUpgrade: false, atlasMcpUrl: undefined };
+  const db = new Database(path, { readonly: true });
+  try {
+    const hasAtlas = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='atlas_deployment'").get();
+    const atlas = hasAtlas ? db.query<{ mcp_url: string }, []>("SELECT mcp_url FROM atlas_deployment WHERE singleton=1").get() : null;
+    return { ...schemaState(db), atlasMcpUrl: atlas?.mcp_url };
+  } finally { db.close(); }
+}
+
+function checkSchema({ version, needsUpgrade }: ReturnType<typeof schemaState>, migrate: boolean) {
+  if (version > schemaVersion) throw new Error("This database requires a newer version of Pod");
+  if (needsUpgrade && !migrate) throw new Error("Run pod up to stop the previous Pod service and upgrade the database");
+}
+
+export function assertDatabaseReady(path: string) {
+  checkSchema(inspectDatabase(path), false);
 }
 
 const deploymentColumns = "id, project_id, manifest_hash, state, resources, error, owner, updated_at";
@@ -88,24 +115,70 @@ const workerSchema = (taskRefs: string) => `id TEXT PRIMARY KEY, task_ref_id TEX
 
 export const offerWaitMs = 5 * 60_000;
 
-function ownerRunning(pid: number) {
+export function processRunning(pid: number) {
   try { process.kill(pid, 0); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
 }
 
+function migrateGithubSources(db: Database) {
+  const duplicates = db.query<{ id: string; keeper: string }, []>(`SELECT id, keeper FROM (
+    SELECT id, first_value(id) OVER (
+      PARTITION BY project_id, lower(source), source_id, occurred_at ORDER BY received_at, rowid
+    ) AS keeper FROM events WHERE source LIKE 'github:%'
+  ) WHERE id<>keeper`).all();
+  for (const { id, keeper } of duplicates) {
+    db.query(`UPDATE events SET payload=json_set(payload, '$.labels', json_extract((SELECT payload FROM events WHERE id=?), '$.labels'))
+      WHERE id=? AND json_type(payload, '$.labels') IS NULL
+        AND json_type((SELECT payload FROM events WHERE id=?), '$.labels')='array'`).run(id, keeper, id);
+    db.query("UPDATE task_refs SET event_id=? WHERE event_id=?").run(keeper, id);
+    db.query("DELETE FROM events WHERE id=?").run(id);
+  }
+  db.exec(`UPDATE events SET source=lower(source), envelope_metadata=NULL WHERE source LIKE 'github:%' AND source<>lower(source);
+    WITH ranked AS (
+      SELECT t.id, row_number() OVER (
+        PARTITION BY t.project_id, lower(t.source), t.source_id ORDER BY w.state IS 'queued', t.rowid
+      ) AS rank FROM task_refs t LEFT JOIN worker_runs w ON w.task_ref_id=t.id
+      WHERE t.source LIKE 'github:%' AND t.retired=0
+    ) UPDATE task_refs SET retired=1 WHERE id IN (SELECT id FROM ranked WHERE rank>1);
+    UPDATE worker_runs SET state='failed', evidence='{"error":"A GitHub case alias already reserved this issue."}'
+      WHERE state='queued' AND dispatch_id IS NULL AND launch_pending=0
+        AND task_ref_id IN (SELECT id FROM task_refs WHERE retired=1 AND source LIKE 'github:%');
+    UPDATE task_refs SET source=lower(source) WHERE source LIKE 'github:%' AND source<>lower(source);`);
+  for (const [table, timestamp] of [["source_cursors", "cursor"], ["beat_schedule", "next_at"]]) {
+    db.exec(`INSERT INTO ${table} (project_id, source, ${timestamp})
+      SELECT project_id, lower(source), MAX(${timestamp}) FROM ${table}
+      WHERE source LIKE 'github:%' AND source<>lower(source) GROUP BY project_id, lower(source)
+      ON CONFLICT(project_id, source) DO UPDATE SET ${timestamp}=MAX(${table}.${timestamp}, excluded.${timestamp});
+      DELETE FROM ${table} WHERE source LIKE 'github:%' AND source<>lower(source);`);
+  }
+}
+
 export class Store {
   readonly db: Database;
-  constructor(readonly path = defaultDatabasePath()) {
+  constructor(readonly path = defaultDatabasePath(), { migrate = false } = {}) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path, { create: true });
-    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;");
+    try {
+      this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+      const schema = schemaState(this.db);
+      checkSchema(schema, migrate);
+      if (schema.version === schemaVersion) return;
+      this.db.exec("PRAGMA journal_mode = WAL;");
+      this.initializeSchema(migrate);
+    } catch (error) { this.db.close(); throw error; }
+  }
+  private initializeSchema(migrate: boolean) {
     this.db.transaction(() => {
+      const schema = schemaState(this.db);
+      checkSchema(schema, migrate);
+      if (schema.version === schemaVersion) return;
       this.db.exec(`CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, sender TEXT NOT NULL, recipient TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS dependencies (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), depends_on TEXT NOT NULL REFERENCES projects(id), description TEXT NOT NULL, state TEXT NOT NULL, UNIQUE(project_id, depends_on, description));
       CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, source_id TEXT NOT NULL, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(project_id, source, source_id, occurred_at));
       CREATE TABLE IF NOT EXISTS source_cursors (project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(project_id, source));
+      CREATE TABLE IF NOT EXISTS beat_schedule (project_id TEXT NOT NULL, source TEXT NOT NULL, next_at TEXT NOT NULL, PRIMARY KEY(project_id, source));
       CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS task_refs (${taskRefSchema});
@@ -150,6 +223,8 @@ export class Store {
           ALTER TABLE ${table}_new RENAME TO ${table};`);
       }
       addColumn("atlas_deployment", "handoff_at", "INTEGER");
+      if (schema.needsUpgrade) migrateGithubSources(this.db);
+      this.db.exec(`PRAGMA user_version = ${schemaVersion}`);
     }).immediate();
   }
   close() { this.db.close(); }
@@ -212,7 +287,7 @@ export class Store {
   }
   private assertNoStartingOperation(project: Project) {
     const latest = this.latestProvisioning(project.id);
-    if ((latest?.state === "provisioning" && ownerRunning(latest.owner)) ||
+    if ((latest?.state === "provisioning" && processRunning(latest.owner)) ||
         this.workers(project.id).some(worker => worker.state === "starting")) throw new Error(`Project ${project.id} has an operation in progress`);
   }
   provisioningRuns(project: string) {
@@ -242,7 +317,7 @@ export class Store {
       if (resume && current.state === "active" && latest.state === "active" && ready === lanes.length) {
         return { run: latest, unchanged: true };
       }
-      if (latest?.state === "provisioning" && ownerRunning(latest.owner)) throw new Error(`Project ${project.id} is already provisioning`);
+      if (latest?.state === "provisioning" && processRunning(latest.owner)) throw new Error(`Project ${project.id} is already provisioning`);
       if (replacement && latest?.state !== "active") throw new Error("Deployment checkout was replaced while awaiting acceptance");
       if (!resume && current.state === "active") this.assertNoStartingOperation(current);
       const id = resume ? latest.id : crypto.randomUUID();
@@ -294,7 +369,7 @@ export class Store {
   claimAtlasHandoff(mcpUrl: string, chat: string, now: number) {
     return this.db.transaction(() => {
       const row = this.atlasRow();
-      if (row?.state === "provisioning" && row.owner !== null && ownerRunning(row.owner)) return false;
+      if (row?.state === "provisioning" && row.owner !== null && processRunning(row.owner)) return false;
       const current = this.atlasStatus();
       if (current?.state === "active" || (current?.handoffAt ?? -Infinity) > now - offerWaitMs ||
           (current?.bot?.offer?.offeredAt ?? -Infinity) > now - offerWaitMs) return false;
@@ -309,7 +384,7 @@ export class Store {
       const current = this.atlasRow();
       if (current?.state === "active") return this.atlasStatus()!;
       if (acceptedOffer && this.atlasStatus()?.bot?.offer?.purpose !== acceptedOffer) throw new Error("The Atlas offer has changed");
-      if (current?.state === "provisioning" && current.owner !== null && ownerRunning(current.owner)) throw new Error("Atlas is already provisioning");
+      if (current?.state === "provisioning" && current.owner !== null && processRunning(current.owner)) throw new Error("Atlas is already provisioning");
       this.db.query(`INSERT INTO atlas_deployment (singleton, state, mcp_url, owner) VALUES (1, 'provisioning', ?, ?)
         ON CONFLICT(singleton) DO UPDATE SET state='provisioning', error=NULL, owner=excluded.owner`).run(mcpUrl, process.pid);
       this.audit("atlas.deploy.start", "Atlas");

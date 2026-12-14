@@ -9,20 +9,20 @@ import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
 import { deployProject, dispatchIssues, syncWorkers } from "./orchestrator";
 import { tick } from "./scheduler";
-import type { Store } from "./store";
+import { inspectDatabase, processRunning, Store } from "./store";
 
 const execFileAsync = promisify(execFile);
 const label = "com.pod.service";
 const cli = resolve(import.meta.dir, "cli.ts");
 const wrapper = resolve(import.meta.dir, "../pod");
 
-export function serviceSettings(store: Store, {
+export function serviceSettings(databasePath: string, {
   home = homedir(), path = process.env.PATH ?? "", orcaCommand = process.env.ORCA_CLI_COMMAND || "orca",
 } = {}) {
-  const database = resolve(store.path);
+  const database = resolve(databasePath);
   const bin = join(home === homedir() ? process.env.BUN_INSTALL || join(home, ".bun") : join(home, ".bun"), "bin");
   const domain = `gui/${process.getuid?.()}`;
-  const origin = new URL(atlasMcpUrl(store)).origin;
+  const origin = new URL(atlasMcpUrl(inspectDatabase(database).atlasMcpUrl)).origin;
   return {
     home, database, bin, path, orca: Bun.which(orcaCommand, { PATH: path }) ?? orcaCommand, origin, port: Number(new URL(origin).port || 80),
     config: `${database}.gateway.json`, log: `${database}.service.log`,
@@ -45,7 +45,8 @@ const launchctl: Launchctl = async args => {
 async function launchState(settings: Settings, run: Launchctl) {
   const result = await run(["print", settings.target]);
   if (!result.ok && !/could not find service|no such process/i.test(result.output)) throw new Error(result.output);
-  return { loaded: result.ok, running: result.ok && /^\s*state = running\s*$/m.test(result.output) };
+  const pid = result.ok ? /^\s*pid = ([1-9]\d*)\s*$/m.exec(result.output)?.[1] : undefined;
+  return { loaded: result.ok, running: result.ok && /^\s*state = running\s*$/m.test(result.output), pid: pid === undefined ? undefined : Number(pid) };
 }
 
 function portConflict(port: number) {
@@ -132,38 +133,56 @@ function installPlist(settings: Settings) {
   return true;
 }
 
-export async function up(store: Store, orca: OrcaAdapter, settings = serviceSettings(store), run: Launchctl = launchctl) {
-  if (store.path === ":memory:") throw new Error("pod up requires a persistent Pod database");
+export async function up(database: string, orca: OrcaAdapter, settings = serviceSettings(database), run: Launchctl = launchctl) {
+  if (database === ":memory:") throw new Error("pod up requires a persistent Pod database");
   if (run === launchctl && process.platform !== "darwin") throw new Error("pod up requires macOS");
+  const { needsUpgrade } = inspectDatabase(database);
+  let state = await launchState(settings, run);
+  if (needsUpgrade && state.loaded) {
+    if (state.running && !state.pid) throw new Error("Could not identify the previous Pod service process. Run pod down before upgrading.");
+    await stopLoadedService(settings, run, state.pid);
+    state = { loaded: false, running: false, pid: undefined };
+  }
   const port = await probeGateway(settings);
   if (port.error) throw new Error(port.error);
-  const command = installCommand(settings);
-  ensureAtlasToken(store.path);
-  try { writeFileSync(settings.config, '{"principals":[]}\n', { flag: "wx", mode: 0o600 }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-  const changed = installPlist(settings);
-  let state = await launchState(settings, run);
-  if (changed && state.loaded) {
-    await down(settings, run);
-    state = { loaded: false, running: false };
+  if (needsUpgrade && port.healthy) throw new Error("Stop the running Pod service and run pod up again to upgrade the database");
+  const store = new Store(database, { migrate: needsUpgrade });
+  try {
+    const command = installCommand(settings);
+    ensureAtlasToken(store.path);
+    try { writeFileSync(settings.config, '{"principals":[]}\n', { flag: "wx", mode: 0o600 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    const changed = installPlist(settings);
+    if (changed && state.loaded) {
+      await stopLoadedService(settings, run, state.pid);
+      state = { loaded: false, running: false, pid: undefined };
+    }
+    if (!state.running) {
+      const result = await run(state.loaded ? ["kickstart", settings.target] : ["bootstrap", settings.domain, settings.plist]);
+      if (!result.ok && !(await launchState(settings, run)).running) throw new Error(result.output);
+    }
+    const readiness = await probeGateway(settings);
+    if (readiness.error) throw new Error(readiness.error);
+    let next: string;
+    try { next = await requestAtlas(store, orca); }
+    catch (error) { next = `Open the Orca app and run pod up again to request the Atlas card. ${error instanceof Error ? error.message : String(error)}`; }
+    return { ...command, service: state.running ? "already running" : "started", healthy: readiness.healthy, config: settings.config, url: settings.origin, next };
+  } finally { store.close(); }
+}
+
+async function stopLoadedService(settings: Settings, run: Launchctl, pid?: number) {
+  const result = await run(["bootout", settings.target]);
+  const deadline = Date.now() + 10_000;
+  while (pid && processRunning(pid)) {
+    if (Date.now() >= deadline) throw new Error(`Pod service process ${pid} is still running. Run pod up again after it exits.`);
+    await Bun.sleep(50);
   }
-  if (!state.running) {
-    const result = await run(state.loaded ? ["kickstart", settings.target] : ["bootstrap", settings.domain, settings.plist]);
-    if (!result.ok && !(await launchState(settings, run)).running) throw new Error(result.output);
-  }
-  const readiness = await probeGateway(settings);
-  if (readiness.error) throw new Error(readiness.error);
-  let next: string;
-  try { next = await requestAtlas(store, orca); }
-  catch (error) { next = `Open the Orca app and run pod up again to request the Atlas card. ${error instanceof Error ? error.message : String(error)}`; }
-  return { ...command, service: state.running ? "already running" : "started", healthy: readiness.healthy, config: settings.config, url: settings.origin, next };
+  if ((await launchState(settings, run)).loaded) throw new Error(result.ok ? "The Pod service is still loaded" : result.output);
 }
 
 export async function down(settings: Settings, run: Launchctl = launchctl) {
-  if ((await launchState(settings, run)).loaded) {
-    const result = await run(["bootout", settings.target]);
-    if (!result.ok && (await launchState(settings, run)).loaded) throw new Error(result.output);
-  }
+  const state = await launchState(settings, run);
+  if (state.loaded) await stopLoadedService(settings, run, state.pid);
   return { service: "stopped" };
 }
 

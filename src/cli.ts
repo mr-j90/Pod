@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { version } from "../package.json";
 import { githubRepository, githubSource, readManifest, specFor } from "./core";
-import { Store } from "./store";
+import { defaultDatabasePath, Store } from "./store";
 import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
 import { startGateway } from "./gateway";
@@ -64,6 +64,10 @@ export async function runCli(args = process.argv.slice(2)) {
       if (command === "atlas mcp") {
         requireCount(3);
         await runAtlasMcp(arg(2));
+      } else if (command === "up ") {
+        requireCount(1); output(await up(defaultDatabasePath(), new OrcaAdapter()));
+      } else if (command === "down ") {
+        requireCount(1); output(await down(serviceSettings(defaultDatabasePath())));
       } else if (command === "service run") {
         requireCount(5);
         const store = new Store(arg(2));
@@ -77,8 +81,6 @@ export async function runCli(args = process.argv.slice(2)) {
         const store = new Store();
         try {
           switch (command) {
-            case "up ": requireCount(1); output(await up(store, new OrcaAdapter())); break;
-            case "down ": requireCount(1); output(await down(serviceSettings(store))); break;
             case "atlas deploy": {
               const dryRun = words[2] === "--dry-run";
               requireCount(dryRun ? 3 : 2);
@@ -116,7 +118,7 @@ export async function runCli(args = process.argv.slice(2)) {
             case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
             case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
             case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects().map(project => ({ ...project, ...projectExecutionStatus(store, project) })), dependencies: store.dependencies() }); break;
+            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store.path)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects().map(project => ({ ...project, ...projectExecutionStatus(store, project) })), dependencies: store.dependencies() }); break;
             case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
             case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
             case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;

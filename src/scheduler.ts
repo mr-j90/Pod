@@ -6,7 +6,6 @@ type Poller = typeof pollGithubIssues;
 export async function tick(store: Store, options: { now?: Date; poll?: Poller; token?: string } = {}) {
   const now = options.now ?? new Date();
   const poll = options.poll ?? pollGithubIssues;
-  store.db.exec("CREATE TABLE IF NOT EXISTS beat_schedule (project_id TEXT NOT NULL, source TEXT NOT NULL, next_at TEXT NOT NULL, PRIMARY KEY(project_id, source))");
   const results: { projectId: string; source: string; status: "polled" | "failed"; error?: string }[] = [];
   for (const project of store.projects()) {
     if (project.state !== "active") continue;

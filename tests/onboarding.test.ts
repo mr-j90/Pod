@@ -23,7 +23,7 @@ async function unusedSettings(store: Store, home: string, path = "/usr/bin") {
   const listener = ephemeral();
   const { port } = listener;
   await listener.stop(true);
-  return { ...serviceSettings(store, { home, path, orcaCommand: fixtureOrca }), origin: `http://127.0.0.1:${port}`, port };
+  return { ...serviceSettings(store.path, { home, path, orcaCommand: fixtureOrca }), origin: `http://127.0.0.1:${port}`, port };
 }
 
 function fixture() {
@@ -88,7 +88,7 @@ test("up installs one private login service, repairs it and requests the Atlas c
   };
   try {
     f.bots.push({ id: "existing", name: "pod-pod" });
-    const start = () => up(f.store, f.orca, settings, launchctl);
+    const start = () => up(f.store.path, f.orca, settings, launchctl);
     expect(await start()).toMatchObject({ next: expect.stringContaining("pod-pod") });
     expect(await start()).toMatchObject({ next: expect.stringContaining("pod-pod") });
     const tokenPath = `${f.store.path}.atlas-token`;
@@ -124,6 +124,8 @@ test("up installs one private login service, repairs it and requests the Atlas c
 test("only up upgrades an old service database after its in-flight dispatcher exits", async () => {
   const f = fixture();
   const settings = await unusedSettings(f.store, f.home);
+  await up(f.store.path, f.orca, settings, async ([verb]) => verb === "print" ? missing : running);
+  const plist = readFileSync(settings.plist, "utf8");
   const project = { ...readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")), state: "active" as const };
   f.store.register(project);
   const { run } = f.store.beginDeployment(project);
@@ -193,6 +195,7 @@ test("only up upgrades an old service database after its in-flight dispatcher ex
     };
     expect(await up(f.store.path, f.orca, settings, launch)).toMatchObject({ service: "started" });
     expect(commands).toEqual(["bootout", "bootstrap"]);
+    expect(readFileSync(settings.plist, "utf8")).toBe(plist);
     expect(f.store.latestProvisioning("alpha")).toMatchObject({ id: run.id, resources: JSON.stringify(resources) });
     const dispatched: string[] = [];
     f.orca.ensureTask = async (_, { title }) => title;
@@ -217,7 +220,7 @@ test("with no existing bot, up explains how to post an Atlas card from a setup b
   const attached: string[] = [];
   f.orca.ensureBotTool = async id => { attached.push(id); };
   try {
-    expect(await up(f.store, f.orca, settings, launchctl)).toMatchObject({ next: expect.stringMatching(/create.*Pod Setup.*Orca.*atlas deploy/i) });
+    expect(await up(f.store.path, f.orca, settings, launchctl)).toMatchObject({ next: expect.stringMatching(/create.*Pod Setup.*Orca.*atlas deploy/i) });
     expect(f.mutations()).toEqual([]);
     f.bots.push({ name: "Pod Setup", id: "setup" });
     await deployAtlas(f.store, f.orca, false);
@@ -403,10 +406,10 @@ test("gateway readiness rejects an unrelated listener that returns HTTP 200 and 
   const f = fixture();
   const other = ephemeral();
   try {
-    const settings = { ...serviceSettings(f.store, { home: f.home }), origin: `http://127.0.0.1:${other.port}`, port: other.port! };
+    const settings = { ...serviceSettings(f.store.path, { home: f.home }), origin: `http://127.0.0.1:${other.port}`, port: other.port! };
     const launchctl = async () => running;
     expect(await serviceStatus(settings, launchctl)).toMatchObject({ running: true, healthy: false, error: expect.stringMatching(/port.*in use/i) });
-    await expect(up(f.store, f.orca, settings, launchctl)).rejects.toThrow(/port.*in use/i);
+    await expect(up(f.store.path, f.orca, settings, launchctl)).rejects.toThrow(/port.*in use/i);
     expect(f.mutations()).toEqual([]);
   } finally { await other.stop(true); f.close(); }
 });
@@ -419,8 +422,8 @@ test("pod up appends an active PATH export when the login profile has only a com
   try {
     writeFileSync(profile, `# ${exportPath}\n`);
     const launchctl = async ([verb]: string[]) => verb === "print" ? missing : running;
-    await up(f.store, f.orca, settings, launchctl);
-    await up(f.store, f.orca, settings, launchctl);
+    await up(f.store.path, f.orca, settings, launchctl);
+    await up(f.store.path, f.orca, settings, launchctl);
     expect(readFileSync(profile, "utf8").split("\n").filter(line => line === exportPath)).toEqual([exportPath]);
   } finally { f.close(); }
 });

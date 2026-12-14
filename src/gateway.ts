@@ -9,7 +9,7 @@ import { canUpdateLanes, defaultProject, githubRepository, parseManifest, projec
 import { findOrCloneCheckout, type cloneRepository } from './checkout';
 import { OrcaAdapter } from './orca';
 import { deployProject, planProjectProposal, projectExecutionStatus } from './orchestrator';
-import { activeLane, laneResources, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
+import { activeLane, assertDatabaseReady, defaultDatabasePath, laneResources, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
 type Config = { principals: Principal[] };
@@ -100,7 +100,9 @@ export function startGateway(configPath: string, port = 0, options: {
   clone?: typeof cloneRepository;
 } = {}) {
   const config = loadConfig(configPath);
-  const openStore = () => new Store(options.database);
+  const database = options.database ?? defaultDatabasePath();
+  assertDatabaseReady(database);
+  const openStore = () => new Store(database);
   const orca = options.orca ?? new OrcaAdapter();
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
   const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, idleTimeout: 120, async fetch(request) {

@@ -90,7 +90,7 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
         INSERT INTO task_refs VALUES ('ref-prelaunch', 'pod', 'event-prelaunch', 'github:mr-j90/Pod', '43', NULL);
         INSERT INTO worker_runs VALUES ('worker-prelaunch', 'ref-prelaunch', 'run_ee00963046ab', NULL, 'starting', NULL, NULL);`);
     } finally { legacy.close(); }
-    store = new Store(path);
+    store = new Store(path, { migrate: true });
     expect(store.db.query("SELECT launch_pending FROM worker_runs WHERE id='worker-prelaunch'").get()).toEqual({ launch_pending: 0 });
     // An earlier migration could have set the launch bit even without a native task.
     store.db.exec("UPDATE worker_runs SET launch_pending=1 WHERE id='worker-prelaunch'");
@@ -117,7 +117,7 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     };
     orca.getExecutionStatus = async worker => ({ state: "succeeded", evidence: { kind: "worker_report", report: worker.dispatchId } });
     await serviceCycle(store, orca, { now: new Date(timestamp), poll: async ({ owner, repo }) => {
-      expect(`${owner}/${repo}`).toBe("mr-j90/Pod");
+      expect(`${owner}/${repo}`).toBe("mr-j90/pod");
       return { issues: [{ sourceId: "99", number: 99, title: "[pod-e2e] New issue", state: "open", updatedAt: timestamp, url: "https://github.com/mr-j90/Pod/issues/99" }] };
     } }, true);
     await serviceCycle(store, orca, { now: new Date(timestamp), poll: async () => { throw new Error("Beat should wait for the next interval"); } });
@@ -178,7 +178,7 @@ test("the event envelope is readable for rows created before its metadata was st
       legacy.query("INSERT INTO events VALUES ('event-42', ?, ?, ?, ?, ?, ?)").run(projectId, source, payload.sourceId, occurredAt, receivedAt, JSON.stringify(payload));
     } finally { legacy.close(); }
 
-    const store = new Store(path);
+    const store = new Store(path, { migrate: true });
     try {
       store.ingestIssues(projectId, source, [payload], occurredAt);
       expect(store.events()).toEqual([{

@@ -60,8 +60,8 @@ export async function atlasStatus(store: Store) {
   } catch { return degraded('Atlas gateway is unreachable or its configuration could not be verified'); }
 }
 
-export function atlasMcpUrl(store: Store) {
-  return loopbackMcpUrl(store.atlasStatus()?.mcpUrl ?? process.env.POD_ATLAS_MCP_URL ?? 'http://127.0.0.1:8787/mcp');
+export function atlasMcpUrl(recorded?: string) {
+  return loopbackMcpUrl(recorded ?? process.env.POD_ATLAS_MCP_URL ?? 'http://127.0.0.1:8787/mcp');
 }
 
 const atlasNext = 'Open Atlas in Orca and tell it “add owner/repo”.';
@@ -82,7 +82,7 @@ export async function requestAtlas(store: Store, orca: Pick<OrcaAdapter, 'localB
   const command = `POD_DB=${quote(resolve(store.path))} ${quote(process.execPath)} ${quote(resolve(import.meta.dir, 'cli.ts'))} atlas deploy`;
   const recipient = (roster.find(bot => bot.name === 'pod-pod') ?? roster[0])?.name;
   if (!recipient) return `Create a Codex bot named Pod Setup in Orca and ask it to run ${command}. Accept the Atlas card in that chat.`;
-  if (!store.claimAtlasHandoff(atlasMcpUrl(store), recipient, now)) return atlasCardNext(store.atlasStatus()?.chat ?? recipient);
+  if (!store.claimAtlasHandoff(atlasMcpUrl(current?.mcpUrl), recipient, now)) return atlasCardNext(store.atlasStatus()?.chat ?? recipient);
   try { await orca.requestBotOffer(recipient, command); }
   catch {
     return `Open the ${recipient} chat in Orca and ask it to run ${command}. Accept the Atlas card there.`;
@@ -95,7 +95,7 @@ function atlasCardNext(chat: string) {
 }
 
 export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discoverCapabilities' | 'ensurePersistentBot'>, dryRun: boolean) {
-  const mcpUrl = atlasMcpUrl(store);
+  const mcpUrl = atlasMcpUrl(store.atlasStatus()?.mcpUrl);
   if (dryRun) return { name: atlas.name, mcpUrl, actions: ['post the Atlas card', 'wait for owner acceptance', 'connect the Pod MCP tool'], dryRun: true };
   if (store.path === ':memory:') throw new Error('Atlas requires a persistent Pod database');
   const deployment = store.beginAtlasDeployment(mcpUrl);

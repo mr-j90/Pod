@@ -943,7 +943,7 @@ test("the service CLI keeps its gateway available and reconnects Atlas on an int
     expect(origin).toBeDefined();
     expect(await (await fetch(`${origin}/v1/health`)).json()).toEqual({ ok: true });
 
-    const settings = { ...serviceSettings(f.store, { home: f.home }), origin, port: Number(new URL(origin).port) };
+    const settings = { ...serviceSettings(f.store.path, { home: f.home }), origin, port: Number(new URL(origin).port) };
     expect(await serviceStatus(settings, async () => ({ ok: true, output: "state = running" }))).toMatchObject({ healthy: true });
     expect(f.store.activeAtlas()).toBeNull();
     f.json(["atlas", "deploy"], { POD_ATLAS_MCP_URL: `${origin}/mcp`, ORCA_AGENT_SESSION_ID: "setup" });
