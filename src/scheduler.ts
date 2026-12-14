@@ -8,14 +8,12 @@ export async function pollRepository(store: Store, project: string, repository: 
   poll = pollGithubIssues, token, nextAt,
 }: { poll?: Poller; token?: string; nextAt?: string } = {}) {
   const source = githubSource(repository), [owner, repo] = repository.toLowerCase().split("/");
-  const skip = (skipped: string) => ({ project, source, detected: 0, cursor: store.cursor(project, source), skipped });
-  const lease = store.beginIssuePoll(project, source);
-  if (!lease) return skip("A poll is already running");
+  if (!store.beginIssuePoll(project, source)) return { project, source, detected: 0, cursor: store.cursor(project, source), skipped: "A poll is already running" };
   try {
     const result = await poll({ owner, repo, token, cursor: store.cursor(project, source) });
-    if (!store.ingestIssues(project, source, result.issues, result.cursor, { lease, nextAt })) return skip("Another poll took over the lease");
+    store.ingestIssues(project, source, result.issues, result.cursor, nextAt);
     return { project, source, detected: result.issues.length, cursor: result.cursor };
-  } finally { store.finishIssuePoll(project, source, lease); }
+  } finally { store.finishIssuePoll(project, source); }
 }
 
 export async function tick(store: Store, options: { now?: Date; poll?: Poller; token?: string } = {}) {

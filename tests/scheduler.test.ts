@@ -134,24 +134,19 @@ test("a manual CLI poll skips a live scheduled poll and later sees a same-second
   }
 });
 
-test("a poll lease can be taken over after expiry or owner exit without reviving the old poll", () => {
+test("a poll guard remains held while its owner is alive and clears after owner exit", () => {
   const store = new Store(":memory:");
   const project = defaultProject("org/repo"), source = "github:org/repo";
   const start = new Date("2026-01-01T00:00:00.000Z");
   try {
     store.register(project);
     setSystemTime(start);
-    const expired = store.beginIssuePoll(project.id, source)!;
+    expect(store.beginIssuePoll(project.id, source)).toBe(true);
     setSystemTime(new Date(start.getTime() + 2 * 60_000));
-    const replacement = store.beginIssuePoll(project.id, source)!;
-    expect(replacement.expiresAt).toBeGreaterThan(expired.expiresAt);
-    expect(store.ingestIssues(project.id, source, [], start.toISOString(), { lease: expired })).toBe(false);
-    store.finishIssuePoll(project.id, source, expired);
-    expect(store.beginIssuePoll(project.id, source)).toBeUndefined();
-
+    expect(store.beginIssuePoll(project.id, source)).toBe(false);
     store.db.query("UPDATE beat_schedule SET poll_pid=2147483647 WHERE project_id=? AND source=?").run(project.id, source);
-    const recovered = store.beginIssuePoll(project.id, source);
-    expect(recovered?.pid).toBe(process.pid);
-    expect(store.cursor(project.id, source)).toBeUndefined();
+    expect(store.beginIssuePoll(project.id, source)).toBe(true);
+    store.finishIssuePoll(project.id, source);
+    expect(store.beginIssuePoll(project.id, source)).toBe(true);
   } finally { setSystemTime(); store.close(); }
 });
