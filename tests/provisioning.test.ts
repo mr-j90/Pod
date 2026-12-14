@@ -176,6 +176,55 @@ test("adding and removing lanes keeps the live default binding and collects reti
   } finally { await server.stop(true); f.close(); }
 });
 
+test("adding a lane after changing only repository case keeps the default Run and issue reservation", async () => {
+  const f = fixture();
+  try {
+    const path = join(f.home, "project.yaml");
+    const env = { POD_ORCA_REPO_PATH: prepareCheckout(join(f.home, "alpha"), "fixture/project"), ORCA_AGENT_SESSION_ID: "existing-bot-chat" };
+    const manifest = load => {
+      writeFileSync(path, JSON.stringify(load));
+      f.json(["project", "register", path]);
+    };
+    const original = laneManifest([]);
+    delete original.spec.orchestrators;
+    original.spec.integrations = { github: { repositories: ["fixture/project"] } };
+    original.spec.execution = { maxConcurrentWorkers: 1, requireReview: true };
+    manifest(original);
+    f.json(["project", "deploy", "alpha"], env);
+    f.accept("pod-alpha");
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    const issue = { sourceId: "123", number: 123, title: "API task", labels: ["api"], state: "open" as const,
+      url: "https://github.com/fixture/project/issues/123", updatedAt: "2026-01-01T00:00:00.000Z" };
+    const polls: [string, string | undefined][] = [], started: string[] = [];
+    orca.ensureTask = async ({ runId }) => `task-${runId}`;
+    orca.dispatchWorker = async ({ runId }, id) => {
+      started.push(runId);
+      return { dispatchId: id, worktree: f.home };
+    };
+    orca.getExecutionStatus = async () => ({ state: "succeeded", evidence: { kind: "worker_report", report: "done" } });
+    const cycle = (now: string) => serviceCycle(f.store, orca, { now: new Date(now), poll: async ({ owner, repo, cursor }) => {
+      polls.push([`${owner}/${repo}`, cursor]);
+      return { issues: [issue], cursor: issue.updatedAt };
+    } });
+    await cycle("2026-01-01T00:00:00Z");
+    const initialBot = f.state().bots[0]!.id;
+    const revised = laneManifest([apiLane]);
+    revised.spec.integrations = { github: { repositories: ["fixture/Project"] } };
+    manifest(revised);
+    f.json(["project", "deploy", "alpha"], env);
+    expect(f.state().offers.map(offer => offer.name)).toEqual(["pod-alpha", "pod-alpha-api"]);
+    f.accept("pod-alpha-api");
+    await cycle("2026-01-01T00:02:00Z");
+    expect(polls).toEqual([["fixture/project", undefined], ["fixture/project", issue.updatedAt]]);
+    expect(started).toEqual(["run-1"]);
+    expect(f.store.workers("alpha")).toEqual([expect.objectContaining({ sourceId: "123", source: "github:fixture/project", runId: "run-1" })]);
+    expect(f.json(["project", "status", "alpha"]).lanes).toEqual([
+      expect.objectContaining({ name: "default", bot: expect.objectContaining({ id: initialBot }), runId: "run-1", state: "active" }),
+      expect.objectContaining({ name: "api", runId: "run-2", state: "active" }),
+    ]);
+  } finally { f.close(); }
+});
+
 test("routing and atomic reservations enforce lane and project caps across concurrent dispatches", async () => {
   const f = fixture();
   try {
@@ -621,6 +670,42 @@ test("a lost worker receipt recovers the dispatch by task and collects a file-on
       expect(calls.filter(op => op === "orchestration worker-start")).toHaveLength(1);
       expect(calls.filter(op => op === "orchestration dispatch-show")).toHaveLength(1);
     } finally { reopened.close(); }
+  } finally { f.close(); }
+});
+
+test("an owner can release a timed-out unknown start, with dispatch and completion guards", async () => {
+  const f = fixture();
+  try {
+    const { orca, ingest } = await activeLanes(f, [apiLane], 1);
+    ingest(1, "The dispatcher crashed before invoking Orca", ["api"]);
+    ingest(2, "Next eligible issue", ["api"]);
+    const project = f.store.project("alpha")!;
+    const event = f.store.events("alpha")[0]!;
+    const reserved = f.store.reserveWorker(project, event, "run-2", 1, { name: "api", maxConcurrentWorkers: 1 })!;
+    f.store.recordNativeTask(reserved.id, "intent-only-task");
+    f.store.markWorkerLaunching(reserved.id, f.home);
+    f.store.db.query("UPDATE worker_runs SET starting_at=0 WHERE id=?").run(reserved.id);
+    f.store.expireStartingWorkers(new Date());
+    expect(await dispatchIssues(f.store, orca, "alpha")).toEqual([expect.objectContaining({ id: reserved.id, state: "unknown" })]);
+    const status = () => f.json(["project", "status", "alpha"]);
+    expect(status().stuckWorkers).toEqual([expect.objectContaining({
+      workerId: reserved.id, lane: "api", runId: "run-2", releaseCommand: `pod workers release ${reserved.id}`,
+    })]);
+    const release = ["workers", "release", reserved.id];
+    f.store.db.query("UPDATE worker_runs SET dispatch_id='recorded-dispatch' WHERE id=?").run(reserved.id);
+    expect(f.run(release).stderr).toMatch(/dispatch id/i);
+    f.store.db.query("UPDATE worker_runs SET dispatch_id=NULL, evidence=? WHERE id=?")
+      .run(JSON.stringify({ kind: "worker_report", report: "done" }), reserved.id);
+    expect(f.run(release).stderr).toMatch(/completion evidence/i);
+    f.store.db.query("UPDATE worker_runs SET evidence=NULL, starting_at=? WHERE id=?").run(Date.now(), reserved.id);
+    expect(f.run(release).stderr).toMatch(/timed out/i);
+    expect(status().stuckWorkers).toBeUndefined();
+    f.store.db.query("UPDATE worker_runs SET starting_at=0 WHERE id=?").run(reserved.id);
+    expect(f.json(release)).toMatchObject({ state: "failed", evidence: { error: "released by owner" } });
+    expect(status().stuckWorkers).toBeUndefined();
+    expect((await dispatchIssues(f.store, orca, "alpha")).map(({ sourceId, state }) => [sourceId, state])).toEqual([
+      ["1", "failed"], ["2", "running"],
+    ]);
   } finally { f.close(); }
 });
 
