@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { githubIssue, type GithubIssue } from "./beat";
+import { githubIssue, sameIssueForTriage, type GithubIssue } from "./beat";
 import { githubRepository, laneLabel, type Lane } from "./core";
 
 const execFileAsync = promisify(execFile);
@@ -17,16 +17,6 @@ type TriageGithub = {
   recordDecision(repository: string, expected: GithubIssue, label: string, comment: string, beforeWrite: () => boolean): Promise<void>;
 };
 export type TriageOptions = { classify: Classifier; github: TriageGithub; timeoutMs?: number };
-
-function labelNames(issue: GithubIssue) {
-  return Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()).sort() : undefined;
-}
-
-export function sameIssueForTriage(before: GithubIssue, after: GithubIssue, compareBody = true) {
-  return before.sourceId === after.sourceId && before.number === after.number && before.state === after.state &&
-    before.title === after.title && (!compareBody || (before.body ?? "") === (after.body ?? "")) &&
-    JSON.stringify(labelNames(before)) === JSON.stringify(labelNames(after));
-}
 
 export async function classifyIssue({ classify, timeoutMs = modelTimeoutMs }: TriageOptions, issue: GithubIssue, lanes: Lane[], model?: string) {
   const controller = new AbortController();

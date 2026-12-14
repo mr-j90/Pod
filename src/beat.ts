@@ -17,6 +17,16 @@ export interface GithubPollOptions {
   fetch?: (input: URL, init: RequestInit) => Promise<Response>;
 }
 
+function labelNames(issue: GithubIssue) {
+  return Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()).sort() : undefined;
+}
+
+export function sameIssueForTriage(before: GithubIssue, after: GithubIssue, compareBody = true) {
+  return before.sourceId === after.sourceId && before.number === after.number && before.state === after.state &&
+    before.title === after.title && (!compareBody || (before.body ?? "") === (after.body ?? "")) &&
+    JSON.stringify(labelNames(before)) === JSON.stringify(labelNames(after));
+}
+
 function hasNextPage(header: string | null): boolean {
   if (header === null) return false;
   let next = false;

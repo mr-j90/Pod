@@ -3,7 +3,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
-import type { GithubIssue } from "./beat";
+import { sameIssueForTriage, type GithubIssue } from "./beat";
 import type { Checkout } from "./checkout";
 import { canUpdateLanes, eligibleIssue, issueTitlePrefix, laneLabel, projectLanes, routeIssue, routingLabels, specFor } from "./core";
 
@@ -568,7 +568,9 @@ export class Store {
   }
   markTriageWrite(project: Project, deploymentId: string, event: StoredEvent) {
     return this.db.transaction(() => {
-      if (this.dispatchError(project, deploymentId) || !this.currentIssue(event)) return false;
+      if (this.dispatchError(project, deploymentId)) return false;
+      const latest = this.latestIssue(event);
+      if (!latest || !sameIssueForTriage(event.payload, JSON.parse(latest.payload))) return false;
       return this.db.query(`UPDATE issue_triage SET write_attempted_at=COALESCE(write_attempted_at, ?) WHERE project_id=? AND owner=?`)
         .run(Date.now(), project.id, process.pid).changes === 1;
     }).immediate();

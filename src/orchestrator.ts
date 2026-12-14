@@ -3,8 +3,8 @@ import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } f
 import { eligibleIssue, githubRepository, githubSource, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, routeIssue, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
 import { activeLane, canReleaseWorker, laneResources, manifestHash, waitForTriage, type DeploymentResources, type LaneResources, type Project, type Store, type StoredEvent, type WorkerRun } from "./store";
-import type { GithubIssue } from "./beat";
-import { classifyIssue, defaultTriage, sameIssueForTriage, type TriageOptions } from "./triage";
+import { sameIssueForTriage, type GithubIssue } from "./beat";
+import { classifyIssue, defaultTriage, type TriageOptions } from "./triage";
 
 type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findAcceptedBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
 

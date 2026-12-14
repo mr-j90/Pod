@@ -370,8 +370,12 @@ test("a delayed POST cannot route a worker until Beat observes its label", async
   } finally { other.close(); f.close(); }
 });
 
-test.each([["same-second owner label", ["pod:lane:web"], updatedAt], ["newer issue event", [], "2026-01-01T00:00:01.000Z"]] as const)(
-  "an already observed %s stops a later label POST even if its GitHub read was stale", async (_, labels, observedAt) => {
+test.each([
+  ["same-second owner label", { labels: ["pod:lane:web"] }, false],
+  ["newer body edit", { body: "Changed while triage was writing", updatedAt: "2026-01-01T00:00:01.000Z" }, false],
+  ["timestamp-only update", { updatedAt: "2026-01-01T00:00:01.000Z" }, true],
+] as const)(
+  "a stored %s is checked against content before the label POST", async (_, update, shouldLabel) => {
     const f = fixture();
     const other = new Store(f.store.path);
     const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
@@ -392,11 +396,12 @@ test.each([["same-second owner label", ["pod:lane:web"], updatedAt], ["newer iss
       try {
         await Promise.race([parked.promise, pending]);
         expect(sent).toEqual([`${path}/comments`]);
-        other.ingestIssues(f.project.id, source, [{ ...issue, labels: [...labels], updatedAt: observedAt }], undefined);
+        other.ingestIssues(f.project.id, source, [{ ...issue, ...update }], undefined);
       } finally { resume.resolve(); await pending; }
-      expect(sent).toEqual([`${path}/comments`]);
+      expect(sent).toEqual(shouldLabel ? [`${path}/comments`, `${path}/labels`] : [`${path}/comments`]);
+      if (shouldLabel) other.ingestIssues(f.project.id, source, [{ ...issue, ...update, labels: ["pod:lane:web"] }], undefined);
       await f.dispatch(other);
-      expect(f.workers()).toEqual(labels.length ? [["1", "web"]] : []);
+      expect(f.workers()).toEqual(shouldLabel || "labels" in update ? [["1", "web"]] : []);
     } finally { other.close(); f.close(); }
   });
 
