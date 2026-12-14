@@ -8,16 +8,19 @@ export async function pollRepository(store: Store, project: string, repository: 
   poll = pollGithubIssues, token, nextAt,
 }: { poll?: Poller; token?: string; nextAt?: string } = {}) {
   const source = githubSource(repository), [owner, repo] = repository.toLowerCase().split("/");
-  const generation = store.beginIssuePoll(project, source);
-  const result = await poll({ owner, repo, token, cursor: store.cursor(project, source) });
-  const accepted = store.ingestIssues(project, source, result.issues, result.cursor, { generation, nextAt });
-  if (!accepted) return { project, source, detected: 0, cursor: store.cursor(project, source), superseded: true };
-  return { project, source, detected: result.issues.length, cursor: result.cursor };
+  const skip = (skipped: string) => ({ project, source, detected: 0, cursor: store.cursor(project, source), skipped });
+  const lease = store.beginIssuePoll(project, source);
+  if (!lease) return skip("A poll is already running");
+  try {
+    const result = await poll({ owner, repo, token, cursor: store.cursor(project, source) });
+    if (!store.ingestIssues(project, source, result.issues, result.cursor, { lease, nextAt })) return skip("Another poll took over the lease");
+    return { project, source, detected: result.issues.length, cursor: result.cursor };
+  } finally { store.finishIssuePoll(project, source, lease); }
 }
 
 export async function tick(store: Store, options: { now?: Date; poll?: Poller; token?: string } = {}) {
   const now = options.now ?? new Date();
-  const results: { projectId: string; source: string; status: "polled" | "failed" | "superseded"; error?: string }[] = [];
+  const results: { projectId: string; source: string; status: "polled" | "failed" | "skipped"; error?: string }[] = [];
   for (const project of store.projects()) {
     if (project.state !== "active") continue;
     const manifest: unknown = JSON.parse(project.manifest);
@@ -33,7 +36,7 @@ export async function tick(store: Store, options: { now?: Date; poll?: Poller; t
       if (typeof row === "object" && row !== null && "nextAt" in row && typeof row.nextAt === "string" && row.nextAt > now.toISOString()) continue;
       try {
         const result = await pollRepository(store, project.id, repo, { poll: options.poll, token: options.token, nextAt });
-        results.push({ projectId: project.id, source, status: result.superseded ? "superseded" : "polled" });
+        results.push({ projectId: project.id, source, status: "skipped" in result ? "skipped" : "polled" });
       } catch (error) { results.push({ projectId: project.id, source, status: "failed", error: error instanceof Error ? error.message : String(error) }); }
     }
   }

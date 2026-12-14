@@ -27,7 +27,9 @@ export type WorkerRun = { id: string; projectId: string; eventId: string; source
 
 const startupTimeoutMs = 10 * 60_000;
 const triageWriteWaitMs = 10 * 60_000;
+const issuePollLeaseMs = 2 * 60_000;
 type IssueTriage = { owner: number | null; attemptedAt: number | null };
+type IssuePollLease = { pid: number; expiresAt: number };
 
 export function waitForTriage(attempt: IssueTriage | null, labelled: boolean) {
   return !!attempt && (attempt.owner !== null || (!labelled && attempt.attemptedAt !== null && Date.now() < attempt.attemptedAt + triageWriteWaitMs));
@@ -101,7 +103,7 @@ export function defaultDatabasePath(): string {
   return process.env.POD_DB ?? process.env.FLEET_DB ?? (existsSync(current) || !existsSync(legacy) ? current : legacy);
 }
 
-const schemaVersion = 5;
+const schemaVersion = 6;
 
 function schemaState(db: Database) {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
@@ -208,7 +210,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, source_id TEXT NOT NULL, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(project_id, source, source_id, occurred_at));
       CREATE TABLE IF NOT EXISTS source_cursors (project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(project_id, source));
       CREATE TABLE IF NOT EXISTS beat_schedule (project_id TEXT NOT NULL, source TEXT NOT NULL, next_at TEXT NOT NULL,
-        generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id, source));
+        poll_pid INTEGER, poll_expires_at INTEGER, PRIMARY KEY(project_id, source));
       CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS task_refs (${taskRefSchema});
@@ -227,7 +229,9 @@ export class Store {
         this.db.query("UPDATE issue_triage SET owner=NULL, write_attempted_at=? WHERE write_pending=1").run(Date.now());
         this.db.exec("DELETE FROM issue_triage WHERE write_attempted_at IS NULL; ALTER TABLE issue_triage DROP COLUMN write_pending");
       }
-      addColumn("beat_schedule", "generation", "INTEGER NOT NULL DEFAULT 0");
+      addColumn("beat_schedule", "poll_pid", "INTEGER");
+      addColumn("beat_schedule", "poll_expires_at", "INTEGER");
+      if (columns("beat_schedule").some(column => column.name === "generation")) this.db.exec("ALTER TABLE beat_schedule DROP COLUMN generation");
       addColumn("messages", "attempts", "INTEGER NOT NULL DEFAULT 0");
       addColumn("events", "envelope_metadata", "TEXT");
       addColumn("worker_runs", "starting_at", "INTEGER");
@@ -508,14 +512,29 @@ export class Store {
     return undefined;
   }
   beginIssuePoll(project: string, source: string) {
-    return this.db.query<{ generation: number }, [string, string]>(`INSERT INTO beat_schedule (project_id, source, next_at, generation) VALUES (?, ?, '', 1)
-      ON CONFLICT(project_id, source) DO UPDATE SET generation=generation+1 RETURNING generation`).get(project, canonicalSource(source))!.generation;
-  }
-  ingestIssues(project: string, source: string, issues: { sourceId: string; updatedAt: string }[], cursor: string | undefined,
-    poll?: { generation: number; nextAt?: string }) {
     source = canonicalSource(source);
     return this.db.transaction(() => {
-      if (poll && !this.db.query("SELECT 1 FROM beat_schedule WHERE project_id=? AND source=? AND generation=?").get(project, source, poll.generation)) return false;
+      const now = Date.now();
+      const held = this.db.query<IssuePollLease, [string, string]>(`SELECT poll_pid AS pid, poll_expires_at AS expiresAt
+        FROM beat_schedule WHERE project_id=? AND source=? AND poll_pid IS NOT NULL`).get(project, source);
+      if (held && held.expiresAt > now && processRunning(held.pid)) return;
+      const lease = { pid: process.pid, expiresAt: now + issuePollLeaseMs };
+      this.db.query(`INSERT INTO beat_schedule (project_id, source, next_at, poll_pid, poll_expires_at) VALUES (?, ?, '', ?, ?)
+        ON CONFLICT(project_id, source) DO UPDATE SET poll_pid=excluded.poll_pid, poll_expires_at=excluded.poll_expires_at`)
+        .run(project, source, lease.pid, lease.expiresAt);
+      return lease;
+    }).immediate();
+  }
+  finishIssuePoll(project: string, source: string, lease: IssuePollLease) {
+    this.db.query(`UPDATE beat_schedule SET poll_pid=NULL, poll_expires_at=NULL WHERE project_id=? AND source=? AND poll_pid=? AND poll_expires_at=?`)
+      .run(project, canonicalSource(source), lease.pid, lease.expiresAt);
+  }
+  ingestIssues(project: string, source: string, issues: { sourceId: string; updatedAt: string }[], cursor: string | undefined,
+    poll?: { lease: IssuePollLease; nextAt?: string }) {
+    source = canonicalSource(source);
+    return this.db.transaction(() => {
+      if (poll && !this.db.query("SELECT 1 FROM beat_schedule WHERE project_id=? AND source=? AND poll_pid=? AND poll_expires_at=?")
+        .get(project, source, poll.lease.pid, poll.lease.expiresAt)) return false;
       const record = this.project(project);
       if (!record) throw new Error(`Unknown project: ${project}`);
       if (record.state === "paused" || record.state === "archived") throw new Error("Paused or archived projects cannot ingest events");

@@ -7,6 +7,7 @@ import { defaultProject, parseManifest } from "../src/core";
 import { OrcaAdapter, OrcaAdapterError } from "../src/orca";
 import { dispatchIssues, projectExecutionStatus } from "../src/orchestrator";
 import { serviceCycle } from "../src/service";
+import { tick } from "../src/scheduler";
 import { inspectDatabase, Store } from "../src/store";
 import { classifyIssue, githubTriage, type TriageOptions } from "../src/triage";
 
@@ -404,6 +405,31 @@ test.each([
       expect(f.workers()).toEqual(shouldLabel || "labels" in update ? [["1", "web"]] : []);
     } finally { other.close(); f.close(); }
   });
+
+test("a contender cannot discard a successful Beat observation by starting a failing poll", async () => {
+  const f = fixture();
+  const other = new Store(f.store.path);
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const issue = f.add(1, "Billing dashboard", ["pod:lane:api"]);
+  const correction = { ...issue, labels: ["pod:lane:web"], updatedAt: "2026-01-01T00:00:01.000Z" };
+  const now = new Date(correction.updatedAt);
+  const inFlight = tick(f.store, { now, poll: async () => {
+    parked.resolve();
+    await resume.promise;
+    return { issues: [correction], cursor: correction.updatedAt };
+  } });
+  let failedCalls = 0;
+  try {
+    await Promise.race([parked.promise, inFlight]);
+    const contender = await tick(other, { now, poll: async () => { failedCalls++; throw new Error("Fake GitHub HTTP 403"); } });
+    expect(contender).toEqual([{ projectId: f.project.id, source, status: "skipped" }]);
+    expect(failedCalls).toBe(0);
+    resume.resolve();
+    expect(await inFlight).toEqual([{ projectId: f.project.id, source, status: "polled" }]);
+    await f.dispatch(other);
+    expect(f.workers()).toEqual([["1", "web"]]);
+  } finally { resume.resolve(); await inFlight; other.close(); f.close(); }
+});
 
 test("an unobserved mutation can fall back after ten minutes without another write", async () => {
   const f = fixture();

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -76,11 +76,15 @@ test("tick isolates failures, skips paused projects and catches up only when due
   store.close();
 });
 
-test("a manual CLI poll fences an overlapping older Beat response even when issue timestamps tie", async () => {
+test("a manual CLI poll skips a live scheduled poll and later sees a same-second correction", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pod-beat-overlap-"));
   const database = join(dir, "pod.sqlite");
   const previous = new Store(database);
-  previous.db.exec("ALTER TABLE beat_schedule DROP COLUMN generation; PRAGMA user_version = 4");
+  previous.db.exec(`DROP TABLE beat_schedule;
+    CREATE TABLE beat_schedule (project_id TEXT NOT NULL, source TEXT NOT NULL, next_at TEXT NOT NULL,
+      generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id, source));
+    INSERT INTO beat_schedule VALUES ('repo', 'github:org/repo', '2025-12-31T00:00:00.000Z', 7);
+    PRAGMA user_version = 5`);
   previous.close();
   const store = new Store(database, { migrate: true });
   const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
@@ -92,10 +96,9 @@ test("a manual CLI poll fences an overlapping older Beat response even when issu
   const older = tick(store, { now: new Date(timestamp), poll: async () => {
     parked.resolve();
     await resume.promise;
-    return { issues: [issue], cursor: "2026-01-01T00:01:00.000Z" };
+    return { issues: [issue], cursor: timestamp };
   } });
-  try {
-    await Promise.race([parked.promise, older]);
+  async function manualPoll() {
     const manual = Bun.spawn([process.execPath, "-e", `
       import { runCli } from "./src/cli";
       globalThis.fetch = async input => {
@@ -107,17 +110,48 @@ test("a manual CLI poll fences an overlapping older Beat response even when issu
     `], { cwd: join(import.meta.dir, ".."), env: { ...process.env, POD_DB: store.path, HOME: dir }, stdout: "pipe", stderr: "pipe" });
     const [code, stdout, stderr] = await Promise.all([manual.exited, manual.stdout.text(), manual.stderr.text()]);
     if (code !== 0) throw new Error(stderr);
-    expect(JSON.parse(stdout).detected).toBe(1);
-    expect(store.events()[0]?.payload.labels).toEqual(["pod:lane:web"]);
+    return JSON.parse(stdout);
+  }
+  try {
+    await Promise.race([parked.promise, older]);
+    expect(store.db.query("SELECT next_at FROM beat_schedule WHERE project_id=? AND source=?").get(project.id, source))
+      .toEqual({ next_at: "2025-12-31T00:00:00.000Z" });
+    expect(await manualPoll()).toMatchObject({ detected: 0, skipped: "A poll is already running" });
+    expect(store.events()).toEqual([]);
     resume.resolve();
-    expect(await older).toEqual([{ projectId: project.id, source, status: "superseded" }]);
+    expect(await older).toEqual([{ projectId: project.id, source, status: "polled" }]);
+    expect(store.events()[0]?.payload.labels).toEqual(["pod:lane:api"]);
+    expect(await manualPoll()).toMatchObject({ detected: 1 });
     expect(store.events()[0]?.payload.labels).toEqual(["pod:lane:web"]);
     expect(store.cursor(project.id, source)).toBe(timestamp);
-    expect(store.db.query("SELECT next_at FROM beat_schedule WHERE project_id=? AND source=?").get(project.id, source)).toEqual({ next_at: "" });
+    expect(store.db.query("SELECT next_at FROM beat_schedule WHERE project_id=? AND source=?").get(project.id, source))
+      .toEqual({ next_at: "2026-01-01T00:01:00.000Z" });
   } finally {
     resume.resolve();
     await older;
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("a poll lease can be taken over after expiry or owner exit without reviving the old poll", () => {
+  const store = new Store(":memory:");
+  const project = defaultProject("org/repo"), source = "github:org/repo";
+  const start = new Date("2026-01-01T00:00:00.000Z");
+  try {
+    store.register(project);
+    setSystemTime(start);
+    const expired = store.beginIssuePoll(project.id, source)!;
+    setSystemTime(new Date(start.getTime() + 2 * 60_000));
+    const replacement = store.beginIssuePoll(project.id, source)!;
+    expect(replacement.expiresAt).toBeGreaterThan(expired.expiresAt);
+    expect(store.ingestIssues(project.id, source, [], start.toISOString(), { lease: expired })).toBe(false);
+    store.finishIssuePoll(project.id, source, expired);
+    expect(store.beginIssuePoll(project.id, source)).toBeUndefined();
+
+    store.db.query("UPDATE beat_schedule SET poll_pid=2147483647 WHERE project_id=? AND source=?").run(project.id, source);
+    const recovered = store.beginIssuePoll(project.id, source);
+    expect(recovered?.pid).toBe(process.pid);
+    expect(store.cursor(project.id, source)).toBeUndefined();
+  } finally { setSystemTime(); store.close(); }
 });
