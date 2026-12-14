@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } from "./checkout";
 import { eligibleIssue, githubRepository, githubSource, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, routeIssue, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
-import { activeLane, canReleaseWorker, laneResources, manifestHash, waitForTriage, type DeploymentResources, type LaneResources, type Project, type Store, type StoredEvent, type WorkerRun } from "./store";
+import { activeLane, canReleaseWorker, laneResources, manifestHash, waitForTriage, type DeploymentResources, type LaneResources, type LiveLaunchRoute, type Project, type Store, type StoredEvent, type WorkerRun } from "./store";
 import { sameIssueForTriage, type GithubIssue } from "./beat";
 import { classifyIssue, defaultTriage, type TriageOptions } from "./triage";
 
@@ -294,7 +294,7 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string,
     const route = routeIssue(lanes, issue);
     const attempt = focused ? store.issueTriage(event) : null;
     if (route.conflict || waitForTriage(attempt, !!route.explicit)) continue;
-    if (route.triage && !attempt && !queued.has(event.sourceId)) {
+    if (route.triage && !attempt) {
       if (!canTriage || !store.claimIssueTriage(project, event, deployment.id, limit)) continue;
       canTriage = false;
       await tryTriage(store, triage, repository, lanes, project, event, deployment.id, triageModel);
@@ -319,16 +319,18 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string,
     try {
       const taskId = reservation.taskId ?? await adapter.ensureTask(binding, { title, spec: task });
       if (!reservation.taskId) store.recordNativeTask(reservation.id, taskId);
+      let live: LiveLaunchRoute | undefined;
+      const verificationError = () => new OrcaAdapterError("worker_preflight", `Could not verify ${title} before launch`);
+      const verifyRoute = focused ? async () => {
+        try { live = { issue: verifyTriageIssue(event, await triage.github.readIssue(repository, issue.number)), requireLabel: !!route.explicit }; }
+        catch { throw verificationError(); }
+        store.verifyWorkerLaunch(reservation.id, live);
+      } : undefined;
       const beforeStart = (worktree?: string) => {
-        if (!focused) return store.markWorkerLaunching(reservation.id, worktree);
-        return async () => {
-          let live: GithubIssue;
-          try { live = verifyTriageIssue(event, await triage.github.readIssue(repository, issue.number)); }
-          catch { throw new OrcaAdapterError("worker_preflight", `Could not verify ${title} before launch`); }
-          store.markWorkerLaunching(reservation.id, worktree, { issue: live, requireLabel: !!route.explicit })();
-        };
+        if (focused && !live) throw verificationError();
+        return store.markWorkerLaunching(reservation.id, worktree, live);
       };
-      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf, beforeStart);
+      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf, beforeStart, verifyRoute);
       store.startWorker(reservation.id, worker.dispatchId, worker.worktree);
     } catch (error) {
       const receiptCode = error instanceof OrcaAdapterError ? error.receiptCode : undefined;

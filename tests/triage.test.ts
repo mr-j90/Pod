@@ -1,7 +1,7 @@
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { GithubIssue } from "../src/beat";
 import { runCli } from "../src/cli";
 import { defaultProject, parseManifest } from "../src/core";
@@ -41,7 +41,8 @@ function fixture({ focus = true, limit = 8, defaultLane = true, apiLimit = 4, mo
     state: "ready", capabilities: ["orchestration.contract.v1", "worktree.create-idempotency.v1"] } } }), undefined, undefined,
     async args => { throw new Error(`Unexpected Orca command ${args.join(" ")}`); });
   orca.ensureTask = async ({ runId }, { title }) => { calls.push({ task: title, lane: runId }); return `${runId}:${title}:${calls.length}`; };
-  orca.dispatchWorker = async (_, task, _name, _model, _retry, beforeStart) => {
+  orca.dispatchWorker = async (_, task, _name, _model, _retry, beforeStart, verifyRoute) => {
+    await verifyRoute?.();
     await beforeStart?.(dir)();
     return { dispatchId: task, worktree: dir };
   };
@@ -209,7 +210,8 @@ test.each([
       await f.dispatch();
       f.observe();
     }
-    const start: typeof f.orca.dispatchWorker = async ({ runId }, task, _name, _model, _retry, beforeStart) => {
+    const start: typeof f.orca.dispatchWorker = async ({ runId }, task, _name, _model, _retry, beforeStart, verifyRoute) => {
+      await verifyRoute?.();
       await beforeStart!(f.store.path)();
       starts.push(runId);
       return { dispatchId: task, worktree: f.store.path };
@@ -235,6 +237,33 @@ test.each([
       await f.dispatch(other);
       expect(starts).toEqual(["web"]);
     }
+  } finally { other.close(); f.close(); }
+});
+
+test.each([updatedAt, "2026-01-01T00:00:01.000Z"])("a delayed live read cannot override Beat's owner correction at %s", async correctionAt => {
+  const f = fixture(), other = new Store(f.store.path);
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  try {
+    const initial = f.add(1, "Dashboard", ["pod:lane:api"]);
+    const read = f.triage.github.readIssue;
+    f.triage.github.readIssue = async (...args) => {
+      const response = await read(...args);
+      parked.resolve();
+      await resume.promise;
+      return response;
+    };
+    const pending = f.dispatch().catch(error => error);
+    try {
+      await Promise.race([parked.promise, pending]);
+      const corrected = { ...initial, labels: ["pod:lane:web"], updatedAt: correctionAt };
+      f.issues.set(1, corrected);
+      expect((await tick(other, { now: new Date(correctionAt), poll: async () => ({ issues: [corrected] }) }))[0]?.status).toBe("polled");
+    } finally { resume.resolve(); await pending; }
+    expect(await pending).toMatchObject({ message: "Issue routing changed before launch" });
+    expect(f.store.events().at(-1)?.payload.labels).toEqual(["pod:lane:web"]);
+    expect(f.store.workers()).toEqual([expect.objectContaining({ lane: "api", state: "failed", dispatchId: null, launchPid: null })]);
+    await f.dispatch(other);
+    expect(f.store.workers().filter(worker => worker.dispatchId).map(worker => worker.lane)).toEqual(["web"]);
   } finally { other.close(); f.close(); }
 });
 
@@ -518,6 +547,60 @@ test("a timed-out launch read defers an otherwise deterministic match", async ()
   } finally { f.close(); }
 });
 
+test("a queued retry is retired and triaged when the latest selectors become ambiguous", async () => {
+  const f = fixture();
+  try {
+    f.add(1, "[web] Dashboard", ["api"]);
+    const read = f.triage.github.readIssue;
+    f.triage.github.readIssue = async () => { throw new Error("Fake GitHub timeout"); };
+    await expect(f.dispatch()).rejects.toThrow("Could not verify");
+    expect(f.store.workers()[0]).toMatchObject({ lane: "api", state: "queued", dispatchId: null });
+    f.triage.github.readIssue = read;
+    f.add(1, "[web] Dashboard", ["api", "web"], { updatedAt: "2026-01-01T00:00:01.000Z" });
+    await f.dispatch();
+    expect(f.inputs.map(issue => issue.number)).toEqual([1]);
+    expect(f.store.workers()).toEqual([expect.objectContaining({ lane: "api", state: "failed", dispatchId: null })]);
+    f.observe();
+    await f.dispatch();
+    expect(f.store.workers().filter(worker => worker.dispatchId).map(worker => worker.lane)).toEqual(["web"]);
+  } finally { f.close(); }
+});
+
+test("GitHub launch verification failures prepare no Codex terminal on retry", async () => {
+  const f = fixture();
+  const commands: string[] = [];
+  let worktree: { id: string; branch: string; path: string } | undefined;
+  const orca = new OrcaAdapter(undefined, undefined, undefined, async args => {
+    const command = args.slice(0, 2).join(" ");
+    commands.push(command);
+    let result = {};
+    if (command === "worktree list") result = { worktrees: worktree ? [worktree] : [] };
+    if (command === "worktree create") result = { worktree: worktree = {
+      id: "tree", branch: `refs/heads/${args[args.indexOf("--branch") + 1]}`, path: dirname(f.store.path),
+    } };
+    if (command === "terminal create") result = { terminal: { handle: "terminal" } };
+    if (command === "terminal wait") f.add(1, "Billing", ["pod:lane:web"], { updatedAt: "2026-01-01T00:00:01.000Z" });
+    return JSON.stringify({ ok: true, result });
+  });
+  orca.discoverCapabilities = f.orca.discoverCapabilities.bind(f.orca);
+  orca.ensureTask = f.orca.ensureTask;
+  Object.assign(orca, { codexWorkerCommand: async () => { commands.push("prepare Codex"); return "fake Codex"; } });
+  const dispatch = () => dispatchIssues(f.store, orca, f.project.id, { triage: f.triage });
+  try {
+    f.add(1, "Billing", ["api"]);
+    const read = f.triage.github.readIssue;
+    f.triage.github.readIssue = async () => { throw new Error("Fake GitHub timeout"); };
+    for (let index = 0; index < 3; index++) await expect(dispatch()).rejects.toThrow("Could not verify");
+    expect(f.store.workers()).toEqual([expect.objectContaining({ state: "queued", dispatchId: null })]);
+    expect(commands).not.toContain("prepare Codex");
+    expect(commands).not.toContain("terminal create");
+    f.triage.github.readIssue = read;
+    await expect(dispatch()).rejects.toThrow("Issue routing changed before launch");
+    expect(commands.slice(-4)).toEqual(["prepare Codex", "terminal create", "terminal wait", "terminal close"]);
+    expect(commands).not.toContain("orchestration worker-start");
+  } finally { f.close(); }
+});
+
 test("a body restored to the original Beat snapshot cannot authorize a write for different classifier input", async () => {
   const f = fixture(), other = new Store(f.store.path);
   const issue = f.add(1, "Onboarding", [], { body: "Billing API" });
@@ -681,8 +764,11 @@ test.each([["known prelaunch failure", false], ["uncertain launch", true]] as co
   const f = fixture();
   try {
     const start = f.orca.dispatchWorker;
-    f.orca.dispatchWorker = async (_binding, _taskId, _name, _model, _retry, beforeLaunch) => {
-      if (uncertain) await beforeLaunch!(f.store.path)();
+    f.orca.dispatchWorker = async (_binding, _taskId, _name, _model, _retry, beforeLaunch, verifyRoute) => {
+      if (uncertain) {
+        await verifyRoute?.();
+        await beforeLaunch!(f.store.path)();
+      }
       throw new OrcaAdapterError("worker_preflight", "Fake start failed");
     };
     f.add(1, "Billing", ["pod:lane:api"]);

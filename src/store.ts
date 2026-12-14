@@ -23,6 +23,7 @@ type EventRow = { id: string; projectId: string; source: string; sourceId: strin
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
 export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
 type IssueKey = Pick<StoredEvent, "projectId" | "source" | "sourceId">;
+export type LiveLaunchRoute = { issue: GithubIssue; requireLabel: boolean };
 export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null; lookupError: string | null; startingAt: number | null; launchPid: number | null };
 
 const startupTimeoutMs = 10 * 60_000;
@@ -569,12 +570,15 @@ export class Store {
   }
   claimIssueTriage(project: Project, event: StoredEvent, deploymentId: string, limit: number) {
     return this.db.transaction(() => {
-      if (this.dispatchError(project, deploymentId) || !this.currentIssue(event) || this.triageOwner(project.id) !== undefined) return false;
+      if (this.dispatchError(project, deploymentId) || !this.currentIssue(event) || this.triageOwner(project.id) !== undefined || this.issueTriage(event)) return false;
+      if (this.workers(project.id).filter(holdsWorkerSlot).length >= limit) return false;
       const { source, sourceId } = event;
-      const task = this.db.query("SELECT 1 FROM task_refs WHERE project_id=? AND source=? AND source_id=? AND retired=0").get(project.id, source, sourceId);
-      if (task || this.workers(project.id).filter(holdsWorkerSlot).length >= limit) return false;
-      return this.db.query("INSERT OR IGNORE INTO issue_triage(project_id, source, source_id, owner) VALUES (?, ?, ?, ?)")
-        .run(project.id, source, sourceId, process.pid).changes === 1;
+      const task = this.db.query<{ workerId: string | null }, [string, string, string]>(`SELECT w.id AS workerId FROM task_refs t
+        LEFT JOIN worker_runs w ON w.task_ref_id=t.id WHERE t.project_id=? AND t.source=? AND t.source_id=? AND t.retired=0`)
+        .get(project.id, source, sourceId);
+      if (task && (!task.workerId || !this.retireWorkerBeforeLaunch(task.workerId, "The issue became ambiguous before launch."))) return false;
+      this.db.query("INSERT INTO issue_triage(project_id, source, source_id, owner) VALUES (?, ?, ?, ?)").run(project.id, source, sourceId, process.pid);
+      return true;
     }).immediate();
   }
   markTriageWrite(project: Project, deploymentId: string, source: string, classified: GithubIssue) {
@@ -670,30 +674,40 @@ export class Store {
   recordNativeTask(workerId: string, taskId: string) {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);
   }
-  private liveRouteMatches(worker: WorkerRun, project: Project, issue: GithubIssue, requireLabel: boolean) {
+  private launchRouteMatches(worker: WorkerRun, project: Project, issue: GithubIssue, requireLabel: boolean) {
     const spec = specFor(project);
     if (!eligibleIssue(issue, issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix))) return false;
     const route = routeIssue(projectLanes(project.id, spec), issue);
     return route.lane?.name === worker.lane && !route.conflict && (!requireLabel || !!route.explicit) &&
       !waitForTriage(this.issueTriage(worker), !!route.explicit);
   }
-  markWorkerLaunching(id: string, worktree?: string, live?: { issue: GithubIssue; requireLabel: boolean }) {
+  private checkWorkerLaunch(id: string, live?: LiveLaunchRoute, intent?: { worktree?: string }) {
     const changed = "Issue routing changed before launch";
-    const recorded = this.db.transaction(() => {
+    const allowed = this.db.transaction(() => {
       const worker = this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE w.id=? AND w.state='starting' AND w.launch_pending=0`).get(id);
       if (!worker) throw new Error("Worker reservation expired before launch");
       if (live) {
         const project = this.project(worker.projectId);
-        if (project?.state !== "active" || !this.liveRouteMatches(worker, project, live.issue, live.requireLabel)) {
-          if (project?.state === "active") this.ingestIssues(project.id, worker.source, [live.issue], undefined);
+        const latest = this.latestIssue(worker);
+        const storedMatches = project?.state === "active" && latest &&
+          this.launchRouteMatches(worker, project, JSON.parse(latest.payload), live.requireLabel);
+        if (!storedMatches || !this.launchRouteMatches(worker, project, live.issue, live.requireLabel)) {
+          // Beat may have stored a correction while the GitHub read was in flight.
+          if (storedMatches) this.ingestIssues(project.id, worker.source, [live.issue], undefined);
           this.retireWorkerBeforeLaunch(id, changed, "starting");
           return false;
         }
       }
-      this.db.query("UPDATE worker_runs SET launch_pending=1, launch_pid=?, worktree=? WHERE id=?").run(process.pid, worktree ?? null, id);
+      if (intent) this.db.query("UPDATE worker_runs SET launch_pending=1, launch_pid=?, worktree=? WHERE id=?").run(process.pid, intent.worktree ?? null, id);
       return true;
     }).immediate();
-    if (!recorded) throw new Error(changed);
+    if (!allowed) throw new Error(changed);
+  }
+  verifyWorkerLaunch(id: string, live: LiveLaunchRoute) {
+    this.checkWorkerLaunch(id, live);
+  }
+  markWorkerLaunching(id: string, worktree?: string, live?: LiveLaunchRoute) {
+    this.checkWorkerLaunch(id, live, { worktree });
     return this.db.transaction(() => {
       const allowed = this.db.query(`SELECT 1 FROM worker_runs
         WHERE id=? AND launch_pid=? AND launch_pending=1 AND state IN ('starting', 'unknown')`).get(id, process.pid);
