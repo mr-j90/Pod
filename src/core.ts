@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import type { GithubIssue } from "./beat";
 import type { Project } from "./store";
 
 export const maxBotNameLength = 512;
@@ -126,7 +127,6 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
     const match = object(lane.match, `${field} match`);
     if (match.labels !== undefined && !Array.isArray(match.labels)) throw new Error(`${field} match.labels must be an array`);
     const labels = (match.labels ?? []).map(label => string(label, `${field} match.labels entry`).toLowerCase());
-    if (labels.some(label => label.startsWith(laneLabelPrefix))) throw new Error(`${field} match.labels uses the reserved ${laneLabelPrefix} prefix`);
     const titlePrefix = match.titlePrefix === undefined ? undefined : string(match.titlePrefix, `${field} match.titlePrefix`);
     if (!labels.length && !titlePrefix) throw new Error(`${field} match needs labels or a titlePrefix`);
     for (const other of lanes) {
@@ -138,6 +138,34 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
   if (!names.has("default") && spec.defaultLane !== false) lanes.unshift(fallback);
   if (!lanes.length) throw new Error("spec.orchestrators must configure at least one lane");
   return lanes;
+}
+
+export function eligibleIssue(issue: GithubIssue, prefix?: string) {
+  return issue.state === "open" && Number.isSafeInteger(issue.number) && issue.number > 0 && typeof issue.title === "string" &&
+    (!prefix || issue.title.startsWith(prefix));
+}
+
+export function routeIssue(lanes: Lane[], issue: GithubIssue): { lane?: Lane; explicit?: string[]; conflict?: boolean; triage?: boolean } {
+  const explicit = routingLabels(issue.labels);
+  if (explicit.length) {
+    const label = explicit[0].toLowerCase();
+    const lane = lanes.find(lane => laneLabel(lane.name) === label);
+    return { explicit, lane, conflict: explicit.length !== 1 || (!lane && label !== laneLabel("default")) };
+  }
+  const focused = lanes.some(lane => lane.focus !== undefined);
+  const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : undefined;
+  if (focused && !labels) return {};
+  const matches: Lane[] = [];
+  for (const lane of lanes) {
+    if (lane.name === "default" || (lane.titlePrefix && !issue.title.startsWith(lane.titlePrefix))) continue;
+    if (lane.labels.length) {
+      if (!labels) return {};
+      if (!lane.labels.some(label => labels.includes(label))) continue;
+    }
+    if (!focused) return { lane };
+    matches.push(lane);
+  }
+  return { lane: matches[0] ?? lanes.find(lane => lane.name === "default"), triage: focused && matches.length !== 1 };
 }
 
 export function canUpdateLanes(previous: Project, project: Project) {
@@ -184,7 +212,9 @@ export function parseManifest(parsed: unknown): Project {
   for (const key of ["allowProductionDeploy", "allowProtectedBranchMerge", "allowCrossProjectAccess"]) if (typeof policies[key] !== "boolean") throw new Error(`spec.policies.${key} must be boolean`);
   const execution = object(spec.execution, "spec.execution");
   const limit = projectWorkerLimit(spec.orchestrators, execution.maxConcurrentWorkers);
-  projectLanes(id, spec, undefined, limit);
+  for (const { name, labels } of projectLanes(id, spec, undefined, limit)) {
+    if (routingLabels(labels).length) throw new Error(`Lane ${name} match.labels uses the reserved ${laneLabelPrefix} prefix`);
+  }
   if (typeof execution.requireReview !== "boolean") throw new Error("spec.execution.requireReview must be boolean");
   const lifecycle = object(spec.lifecycle, "spec.lifecycle");
   if (typeof lifecycle.desiredState !== "string" || !["active", "paused", "archived"].includes(lifecycle.desiredState)) throw new Error("spec.lifecycle.desiredState must be active, paused, or archived");

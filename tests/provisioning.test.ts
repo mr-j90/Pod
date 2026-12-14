@@ -349,7 +349,7 @@ test("a project can opt out of the default lane and leave the project cap unset"
   } finally { f.close(); }
 });
 
-test("the first matching lane wins with spare capacity and queued workers keep their original lane", async () => {
+test("the first matching lane wins and only started workers keep their original lane", async () => {
   const f = fixture();
   try {
     const { orca, ingest } = await activeLanes(f, [apiLane, webLane]);
@@ -368,15 +368,18 @@ test("the first matching lane wins with spare capacity and queued workers keep t
     expect(queued).toMatchObject({ sourceId: "2", state: "queued", lane: "api" });
     ingest(2, "[web] Now web only", [], "2026-01-02T00:00:00Z");
     orca.dispatchWorker = start;
-    expect((await dispatch())[1]).toMatchObject({ id: queued.id, taskId: queued.taskId, lane: "api", state: "running" });
+    orca.ensureTask = async ({ runId }, { title }) => `${title} in ${runId}`;
+    const rerouted = await dispatch();
+    expect(rerouted[1]).toMatchObject({ id: queued.id, taskId: queued.taskId, lane: "api", state: "failed" });
+    expect(rerouted[2]).toMatchObject({ sourceId: "2", lane: "web", state: "running" });
 
     const reordered = join(f.home, "reordered.yaml");
     writeFileSync(reordered, JSON.stringify(laneManifest([webLane, apiLane])));
     f.json(["project", "register", reordered]);
     ingest(3, "[web] Both selectors match", ["api"]);
-    expect((await dispatch())[2]).toMatchObject({ sourceId: "3", lane: "web", state: "running" });
+    expect((await dispatch()).at(-1)).toMatchObject({ sourceId: "3", lane: "web", state: "running" });
     ingest(4, "[web] Unknown labels");
-    expect((await dispatch())[3]).toMatchObject({ sourceId: "4", lane: "web", state: "running" });
+    expect((await dispatch()).at(-1)).toMatchObject({ sourceId: "4", lane: "web", state: "running" });
   } finally { f.close(); }
 });
 
@@ -639,7 +642,10 @@ test("a queued retry rechecks the latest event before launching", async () => {
       expect((await dispatch())[1]).toMatchObject({ id: second.id, state: "queued" });
       expect(launched).toEqual(["GitHub fixtures/alpha#1"]);
       ingest(2, "Reopened outside API", [], "2026-01-03T00:00:00Z");
-      expect((await dispatch())[1]).toMatchObject({ id: second.id, lane: "api", state: "running" });
+      orca.ensureTask = async ({ runId }, { title }) => `${title} in ${runId}`;
+      const rerouted = await dispatch();
+      expect(rerouted[1]).toMatchObject({ id: second.id, lane: "api", state: "failed" });
+      expect(rerouted[2]).toMatchObject({ sourceId: "2", lane: "default", state: "running" });
     } finally { concurrent.close(); }
   } finally { f.close(); }
 });

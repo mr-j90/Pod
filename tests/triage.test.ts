@@ -38,7 +38,7 @@ function fixture({ focus = true, limit = 8, defaultLane = true, apiLimit = 4, mo
   const orca = new OrcaAdapter(async () => JSON.stringify({ ok: true, result: { app: { running: true }, runtime: { reachable: true,
     state: "ready", capabilities: ["orchestration.contract.v1", "worktree.create-idempotency.v1"] } } }), undefined, undefined,
     async args => { throw new Error(`Unexpected Orca command ${args.join(" ")}`); });
-  orca.ensureTask = async ({ runId }, { title }) => { calls.push({ task: title, lane: runId }); return `${runId}:${title}`; };
+  orca.ensureTask = async ({ runId }, { title }) => { calls.push({ task: title, lane: runId }); return `${runId}:${title}:${calls.length}`; };
   orca.dispatchWorker = async (_, task) => ({ dispatchId: task, worktree: dir });
   orca.getExecutionStatus = async () => undefined;
 
@@ -186,6 +186,49 @@ test("dispatch cannot reserve an issue during classification or a GitHub label w
   } finally { resumeModel.resolve(); resumeWrite.resolve(); deliverReceipt.resolve(); await initial; other.close(); f.close(); }
 });
 
+test.each([
+  ["owner correction", ["pod:lane:web"], "web", true], ["label removal", [], undefined, true],
+  ["routing conflict", ["pod:lane:api", "pod:lane:web"], undefined, true], ["deterministic correction", ["web"], "web", false],
+  ["a label removal that leaves the same selector", ["api"], "api", false, ["api", "pod:lane:api"]],
+] as const)("launch intent rechecks the current route after %s", async (_, labels, expected, triaged, initial = ["api"]) => {
+  const f = fixture();
+  const other = new Store(f.store.path);
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const starts: string[] = [];
+  try {
+    f.add(1, "[web] Billing dashboard", triaged ? [] : [...initial]);
+    if (triaged) {
+      f.triage.classify = async () => ({ lane: "api", reason: "Billing work." });
+      await f.dispatch();
+      f.observe();
+    }
+    const start: typeof f.orca.dispatchWorker = async ({ runId }, task, _name, _model, _retry, beforeStart) => {
+      beforeStart!(f.store.path)();
+      starts.push(runId);
+      return { dispatchId: task, worktree: f.store.path };
+    };
+    f.orca.dispatchWorker = async (...args) => { parked.resolve(); await resume.promise; return start(...args); };
+    const pending = f.dispatch().catch(error => error);
+    try {
+      await Promise.race([parked.promise, pending]);
+      expect(other.workers()[0]).toMatchObject({ state: "starting", lane: "api" });
+      other.ingestIssues(f.project.id, source, [{ ...f.issues.get(1)!, labels: [...labels], updatedAt: "2026-01-01T00:00:01.000Z" }], undefined);
+      await f.dispatch(other);
+      expect(starts).toEqual([]);
+    } finally { resume.resolve(); await pending; }
+    expect(starts).toEqual([]);
+    expect(other.workers()[0]).toMatchObject({ state: "failed", dispatchId: null, launchPid: null });
+    f.orca.dispatchWorker = start;
+    await f.dispatch(other);
+    expect(starts).toEqual(expected ? [expected] : []);
+    if (!expected) {
+      other.ingestIssues(f.project.id, source, [{ ...f.issues.get(1)!, labels: ["pod:lane:web"], updatedAt: "2026-01-01T00:00:02.000Z" }], undefined);
+      await f.dispatch(other);
+      expect(starts).toEqual(["web"]);
+    }
+  } finally { other.close(); f.close(); }
+});
+
 test("a model failure rechecks for an owner's label before applying the fallback", async () => {
   const f = fixture();
   try {
@@ -326,6 +369,36 @@ test("a delayed POST cannot route a worker until Beat observes its label", async
     expect(f.calls).toHaveLength(1);
   } finally { other.close(); f.close(); }
 });
+
+test.each([["same-second owner label", ["pod:lane:web"], updatedAt], ["newer issue event", [], "2026-01-01T00:00:01.000Z"]] as const)(
+  "an already observed %s stops a later label POST even if its GitHub read was stale", async (_, labels, observedAt) => {
+    const f = fixture();
+    const other = new Store(f.store.path);
+    const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    try {
+      const issue = f.add(1, "Onboarding", []), path = `repos/${repository}/issues/1`;
+      const sent: string[] = [];
+      let reads = 0;
+      f.triage.github = githubTriage(async args => {
+        const [endpoint] = args;
+        if (args.length > 1) sent.push(endpoint!);
+        if (endpoint !== path) return "{}";
+        const snapshot = JSON.stringify({ id: 1, number: 1, title: issue.title, body: issue.body, state: "open", labels: [],
+          html_url: issue.url, updated_at: updatedAt });
+        if (++reads === 3) { parked.resolve(); await resume.promise; }
+        return snapshot;
+      });
+      const pending = f.dispatch();
+      try {
+        await Promise.race([parked.promise, pending]);
+        expect(sent).toEqual([`${path}/comments`]);
+        other.ingestIssues(f.project.id, source, [{ ...issue, labels: [...labels], updatedAt: observedAt }], undefined);
+      } finally { resume.resolve(); await pending; }
+      expect(sent).toEqual([`${path}/comments`]);
+      await f.dispatch(other);
+      expect(f.workers()).toEqual(labels.length ? [["1", "web"]] : []);
+    } finally { other.close(); f.close(); }
+  });
 
 test("an unobserved mutation can fall back after ten minutes without another write", async () => {
   const f = fixture();

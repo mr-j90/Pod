@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import type { GithubIssue } from "./beat";
 import type { Checkout } from "./checkout";
-import { canUpdateLanes, laneLabel, projectLanes, routingLabels, specFor } from "./core";
+import { canUpdateLanes, eligibleIssue, issueTitlePrefix, laneLabel, projectLanes, routeIssue, routingLabels, specFor } from "./core";
 
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
@@ -22,6 +22,7 @@ type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: numb
 type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
 export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
+type IssueKey = Pick<StoredEvent, "projectId" | "source" | "sourceId">;
 export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null; lookupError: string | null; startingAt: number | null; launchPid: number | null };
 
 const startupTimeoutMs = 10 * 60_000;
@@ -536,7 +537,7 @@ export class Store {
       : this.db.query<EventRow, []>(`${eventSelect} ${order}`).all();
     return rows.map(decodeEvent);
   }
-  issueTriage({ projectId, source, sourceId }: StoredEvent) {
+  issueTriage({ projectId, source, sourceId }: IssueKey) {
     return this.db.query<IssueTriage, [string, string, string]>(`SELECT owner, write_attempted_at AS attemptedAt
       FROM issue_triage WHERE project_id=? AND source=? AND source_id=?`).get(projectId, source, sourceId);
   }
@@ -547,7 +548,7 @@ export class Store {
     const owner = this.triageOwner(projectId);
     if (owner !== undefined && !processRunning(owner)) this.finishIssueTriage(projectId, owner);
   }
-  private latestIssue({ projectId, source, sourceId }: StoredEvent) {
+  private latestIssue({ projectId, source, sourceId }: IssueKey) {
     return this.db.query<EventRow, [string, string, string]>(`${eventSelect} WHERE project_id=? AND source=? AND source_id=?
       ORDER BY occurred_at DESC LIMIT 1`).get(projectId, source, sourceId);
   }
@@ -565,9 +566,9 @@ export class Store {
         .run(project.id, source, sourceId, process.pid).changes === 1;
     }).immediate();
   }
-  markTriageWrite(project: Project, deploymentId: string, event?: StoredEvent) {
+  markTriageWrite(project: Project, deploymentId: string, event: StoredEvent) {
     return this.db.transaction(() => {
-      if (this.dispatchError(project, deploymentId) || (event && !this.currentIssue(event))) return false;
+      if (this.dispatchError(project, deploymentId) || !this.currentIssue(event)) return false;
       return this.db.query(`UPDATE issue_triage SET write_attempted_at=COALESCE(write_attempted_at, ?) WHERE project_id=? AND owner=?`)
         .run(Date.now(), project.id, process.pid).changes === 1;
     }).immediate();
@@ -584,12 +585,12 @@ export class Store {
   private retireQueuedWorkers(project: string, resources: DeploymentResources) {
     for (const worker of this.workers(project)) {
       if (worker.state !== "queued" || laneResources(resources, worker.lane).runId === worker.runId) continue;
-      this.retireQueuedWorker(worker.id, "The lane's Run was retired before launch. Pod will route the issue again if it remains eligible.");
+      this.retireWorkerBeforeLaunch(worker.id, "The lane's Run was retired before launch. Pod will route the issue again if it remains eligible.");
     }
   }
-  private retireQueuedWorker(id: string, error: string) {
-    const retired = this.db.query<{ taskRefId: string }, [string, string]>(`UPDATE worker_runs SET state='failed', evidence=?
-      WHERE id=? AND state='queued' AND dispatch_id IS NULL AND launch_pending=0 RETURNING task_ref_id AS taskRefId`).get(JSON.stringify({ error }), id);
+  private retireWorkerBeforeLaunch(id: string, error: string, state: "queued" | "starting" = "queued") {
+    const retired = this.db.query<{ taskRefId: string }, [string, string, string]>(`UPDATE worker_runs SET state='failed', evidence=?
+      WHERE id=? AND state=? AND dispatch_id IS NULL AND launch_pending=0 RETURNING task_ref_id AS taskRefId`).get(JSON.stringify({ error }), id, state);
     if (!retired) return false;
     this.db.query("UPDATE task_refs SET retired=1 WHERE id=?").run(retired.taskRefId);
     this.audit("worker.retire", id);
@@ -617,7 +618,7 @@ export class Store {
         this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL, launch_pending=0, launch_pid=NULL, starting_at=? WHERE id=?").run(Date.now(), queued.id);
         return { id: queued.id, taskId: queued.taskId, retryOf: queued.dispatchId ?? undefined };
       }
-      if (queued && !this.retireQueuedWorker(queued.id, "The issue changed lanes before launch.")) return;
+      if (queued && !this.retireWorkerBeforeLaunch(queued.id, "The issue changed lanes before launch.")) return;
       const ref = crypto.randomUUID(), id = crypto.randomUUID();
       const inserted = this.db.query(`INSERT INTO task_refs(id, project_id, event_id, source, source_id)
         VALUES (?, ?, ?, ?, ?) ON CONFLICT(project_id, source, source_id) WHERE retired=0 DO NOTHING`)
@@ -659,10 +660,28 @@ export class Store {
   recordNativeTask(workerId: string, taskId: string) {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);
   }
-  markWorkerLaunching(id: string, worktree?: string) {
-    const result = this.db.query("UPDATE worker_runs SET launch_pending=1, launch_pid=?, worktree=? WHERE id=? AND state='starting' AND launch_pending=0")
-      .run(process.pid, worktree ?? null, id);
-    if (!result.changes) throw new Error("Worker reservation expired before launch");
+  private launchRouteIsCurrent(worker: WorkerRun, reservedRoute?: ReturnType<typeof routeIssue>) {
+    const project = this.project(worker.projectId), event = this.latestIssue(worker);
+    if (project?.state !== "active" || !event) return false;
+    const spec = specFor(project), issue = decodeEvent(event).payload;
+    if (!eligibleIssue(issue, issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix))) return false;
+    const route = routeIssue(projectLanes(project.id, spec), issue);
+    return route.lane?.name === worker.lane && !route.conflict && (!reservedRoute?.explicit || !!route.explicit) &&
+      (!route.triage || !!reservedRoute?.triage) && !waitForTriage(this.issueTriage(worker), !!route.explicit);
+  }
+  markWorkerLaunching(id: string, worktree?: string, reservedRoute?: ReturnType<typeof routeIssue>) {
+    const changed = "Issue routing changed before launch";
+    const recorded = this.db.transaction(() => {
+      const worker = this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE w.id=? AND w.state='starting' AND w.launch_pending=0`).get(id);
+      if (!worker) throw new Error("Worker reservation expired before launch");
+      if (!this.launchRouteIsCurrent(worker, reservedRoute)) {
+        this.retireWorkerBeforeLaunch(id, changed, "starting");
+        return false;
+      }
+      this.db.query("UPDATE worker_runs SET launch_pending=1, launch_pid=?, worktree=? WHERE id=?").run(process.pid, worktree ?? null, id);
+      return true;
+    }).immediate();
+    if (!recorded) throw new Error(changed);
     return this.db.transaction(() => {
       const allowed = this.db.query(`SELECT 1 FROM worker_runs
         WHERE id=? AND launch_pid=? AND launch_pending=1 AND state IN ('starting', 'unknown')`).get(id, process.pid);
