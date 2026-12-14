@@ -6,7 +6,7 @@ Pod coordinates GitHub issue work across local Orca agents. Atlas tracks the por
 
 Use a Mac with the Orca app open, [Bun](https://bun.sh), the Codex CLI signed in, and the GitHub CLI signed in to github.com.
 
-1. Run `./pod up` from a fresh Pod checkout. It installs dependencies, puts `pod` on PATH, starts the per-user service, and tells you where to find Atlas. On first setup, accept the Atlas card in the named Orca chat. If you have no bots, create a Codex bot named **Atlas** in Orca. Pod connects it automatically. Once the command is installed, use `pod up`.
+1. Run `./pod up` from a fresh Pod checkout. It installs dependencies, puts `pod` on PATH, starts the per-user service, and tells you where to find Atlas. On first setup, accept the Atlas card in the named Orca chat. If you have no bots, create a Codex bot named **Pod Setup** in Orca and ask it to run the command shown by `pod up`. Accept the Atlas card in that chat. Once the command is installed, use `pod up`.
 2. In Atlas’s Home Chat, say **add `owner/repo`**. Pod reuses a matching checkout or clones the repo and saves a manifest with one worker, a one-minute polling interval, and the issue title prefix `[pod-e2e]`.
 3. Accept the project bot card in Orca. Pod registers the checkout, creates the coordinator terminal and Run, and activates the project. Matching new issues dispatch automatically, and Pod collects the worker results.
 
@@ -14,13 +14,13 @@ Use a Mac with the Orca app open, [Bun](https://bun.sh), the Codex CLI signed in
 
 ## The Orca card
 
-The owner accepts bot cards in the Orca app. An agent can propose a project, and the proposal may leave a draft manifest and a local clone. Declining a card leaves the project unprovisioned. Pod waits for the matching bot in Orca’s roster before it changes the Orca checkout registry or creates a coordinator terminal or Run.
+The owner accepts bot cards in the Orca app. An agent can propose a project, and the proposal may leave a draft manifest and a local clone. Declining a card leaves the project unprovisioned. Pod waits for a new bot in Orca’s roster with the current card’s marker before it changes the Orca checkout registry or creates a coordinator terminal or Run. If you decline a project card, wait five minutes and repeat the request in Atlas to replace it. To replace an Atlas card or retry an unanswered handoff, wait five minutes and run `pod up` again. If Orca already has a bot using the proposed name, rename it before retrying.
 
 An agent running as the owner’s macOS user can edit Pod’s local database and affect recorded lifecycle, provisioning, and scheduling state. The card remains the owner’s authorization to create a bot in Orca.
 
 ## Advanced setup
 
-The service runs the loopback gateway, reconciles accepted cards, polls due sources, dispatches workers, and collects results. `pod up` writes a private gateway config beside the database and reuses the Atlas token stored there. Beat uses the GitHub CLI’s login for scheduled polling. The service log path appears in `pod status`.
+The service runs the loopback gateway, reconciles accepted cards, polls due sources, dispatches workers, and collects results. `pod up` writes a private gateway config beside the database and reuses the Atlas token stored there. Beat uses the GitHub CLI’s login for scheduled polling. The service log path appears in `pod status`. A dispatch that stays in startup for ten minutes is recorded as failed and releases its worker slot. Check Orca for an unrecorded dispatch before retrying that issue.
 
 Existing active Pod projects and Atlas keep their identities when you upgrade. If you started an older gateway by hand on the same port, stop that gateway before running `pod up`.
 
