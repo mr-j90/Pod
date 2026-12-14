@@ -213,7 +213,9 @@ export function startGateway(configPath: string, port = 0, options: {
           return true;
         }).immediate();
         if (!registered) return reply({ error: 'Forbidden' }, 403);
-        return reply(await deployProject(store, orca, project, { repoPath: checkout.path, offerFromBot: atlas.bot.id }), previous ? 200 : 201);
+        return reply(await deployProject(store, orca, project, {
+          repoPath: checkout.path, offerFromBot: atlas.bot.id, replaceMissingAccepted: false,
+        }), previous ? 200 : 201);
       } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Project setup failed' }, 409); }
       finally { store.close(); }
     }

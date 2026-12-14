@@ -56,7 +56,7 @@ export interface OrcaProject { id: string; name: string }
 export type ProjectResources = Required<Pick<LaneResources, 'repoId' | 'runId' | 'caller'>>;
 type RunCoordinator = { id: string; caller: string };
 export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string; lane?: string; existingRun?: RunCoordinator };
-type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
+type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string; replaceMissingAccepted?: boolean };
 type BotRoster = Awaited<ReturnType<OrcaAdapter['localBots']>>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
 type WorkerExecutionStatus = { dispatchId?: string; state: 'succeeded' | 'failed'; evidence: WorkerEvidence }
@@ -278,11 +278,14 @@ export class OrcaAdapter {
   }
 
   async ensurePersistentBot(input: BotOffer, previous: PersistentBot | undefined, save: (bot?: PersistentBot) => void): Promise<PersistentBot> {
-    if (previous?.state === 'accepted') return previous;
+    if (previous?.state === 'accepted' && !input.replaceMissingAccepted) return previous;
     const { name } = input;
-    const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
     const roster = await this.localBots();
     if (previous && await this.findAcceptedBot(previous, roster)) return previous;
+    if (previous?.state === 'accepted') {
+      save();
+      previous = undefined;
+    }
     this.assertBotNameAvailable(name, roster);
     const offeredAt = Date.now();
     if (previous?.offer && previous.offer.offeredAt > offeredAt - offerWaitMs) {
@@ -296,6 +299,7 @@ export class OrcaAdapter {
       '--agent', 'codex', '--does', input.does, '--reports', input.reports];
     const model = orchestratorModel(input.model);
     if (model !== undefined) args.push('--model', model);
+    const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
     // Persist the roster and marker before posting. Replacing the proof supersedes the old card.
     save({ name, state: 'requesting', offer });
     let result: Record<string, unknown>;

@@ -13,7 +13,7 @@ import * as service from "../src/service";
 import { runCli } from "../src/cli";
 import { Store } from "../src/store";
 import { parseManifest, readManifest } from "../src/core";
-import { dispatchIssues, syncWorkers } from "../src/orchestrator";
+import { deployProject, dispatchIssues, syncWorkers } from "../src/orchestrator";
 import type { OrcaFixture } from "./fixtures/provisioning/orca";
 import { prepareCheckout } from "./fixtures/provisioning/checkout";
 
@@ -1168,26 +1168,72 @@ test("a card accepted during adoption after the claim is orphaned in active proj
   } finally { f.close(); }
 });
 
-test("a recorded card acceptance wins over adoption even when Run setup failed", async () => {
+test("a failed lane setup reserves the accepted ID until explicit deploy confirms that it is gone", async () => {
   const f = adoptionFixture();
   try {
-    f.json(["project", "deploy", "alpha"], {
+    const args = ["project", "deploy", "alpha"];
+    const env = {
       POD_ORCA_REPO_PATH: join(f.home, "alpha"), ORCA_AGENT_SESSION_ID: "existing-bot-chat",
-    });
+    };
+    f.json(args, env);
     f.accept("pod-alpha-api");
+    const old = f.state().bots.find(bot => bot.name === "pod-alpha-api")!;
     const broken = f.adapter();
     broken.provisionProject = async () => { throw new Error("Run setup failed"); };
     await serviceCycle(f.store, broken, noIssues);
+    const offerCount = f.state().offers.length;
+    f.json(args, env);
+    expect(f.state().offers).toHaveLength(offerCount);
     f.save({ ...f.state(), bots: f.state().bots.filter(bot => bot.id === f.bot.id) });
     await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
     expect(f.state().runs).toEqual([]);
     const before = f.state();
-    f.json(["project", "deploy", "alpha"], {
-      POD_ORCA_REPO_PATH: join(f.home, "alpha"), ORCA_AGENT_SESSION_ID: "existing-bot-chat",
-    });
-    expect(f.state().offers).toEqual(before.offers);
     expect(f.runAdopt([...f.args, "--yes"]).stderr).toMatch(/already has a bot/i);
+    expect(f.run(args, { ...env, POD_TEST_ROSTER_UNAVAILABLE: "1" }).stderr).toContain("Bot roster is unavailable");
+    expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(expect.objectContaining({
+      name: "api", bot: { id: old.id, name: old.name, state: "accepted" },
+    }));
     expect(f.state()).toEqual(before);
+    await deployProject(f.store, f.adapter(), "alpha", { repoPath: env.POD_ORCA_REPO_PATH, replaceMissingAccepted: false });
+    expect(f.state()).toEqual(before);
+
+    f.json(args, env);
+    expect(f.state().offers).toHaveLength(offerCount + 1);
+    expect(f.state().offers.at(-1)!.purpose).not.toBe(before.offers.find(offer => offer.name === old.name)!.purpose);
+    f.save({ ...f.state(), bots: [...f.state().bots, { ...old, id: "replacement-api", specialty: f.state().offers.at(-1)!.purpose }] });
+    await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
+    expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(expect.objectContaining({
+      name: "api", bot: { id: "replacement-api", name: old.name, state: "active" },
+    }));
+  } finally { f.close(); }
+});
+
+test("Atlas deploy replaces a deleted accepted bot only after a successful roster read", async () => {
+  const f = adoptionFixture();
+  try {
+    const args = ["atlas", "deploy"];
+    const env = { ORCA_AGENT_SESSION_ID: "existing-bot-chat" };
+    f.json(args, env);
+    f.accept("Atlas");
+    const old = f.state().bots.find(bot => bot.name === "Atlas")!;
+    const broken = f.adapter();
+    broken.ensureBotTool = async () => { throw new Error("Atlas tool setup failed"); };
+    await serviceCycle(f.store, broken, noIssues);
+    f.json(args, env);
+    expect(f.state().offers).toHaveLength(1);
+
+    f.save({ ...f.state(), bots: f.state().bots.filter(bot => bot.id !== old.id) });
+    await serviceCycle(f.store, f.adapter(), noIssues);
+    expect(f.run(args, { ...env, POD_TEST_ROSTER_UNAVAILABLE: "1" }).stderr).toContain("Bot roster is unavailable");
+    expect(f.store.atlasStatus()?.bot).toMatchObject({ state: "accepted", id: old.id });
+    expect(f.state().offers).toHaveLength(1);
+
+    f.json(args, env);
+    expect(f.state().offers).toHaveLength(2);
+    expect(f.state().offers[1]!.purpose).not.toBe(f.state().offers[0]!.purpose);
+    f.save({ ...f.state(), bots: [...f.state().bots, { ...old, id: "replacement-atlas", specialty: f.state().offers[1]!.purpose }] });
+    await serviceCycle(f.store, f.adapter(), noIssues);
+    expect(f.store.activeAtlas()?.bot.id).toBe("replacement-atlas");
   } finally { f.close(); }
 });
 
@@ -1221,6 +1267,46 @@ test("card reconciliation orphans a bot ID already bound elsewhere, and bot tool
       for (const name of tools) expect((await client.callTool({ name })).isError).toBe(true);
     } finally { await client.close(); }
   } finally { f.close(); }
+});
+
+test("orphan diagnostics show the conflicting lane only in owner CLI status", async () => {
+  const f = adoptionFixture();
+  const client = new Client({ name: "orphan-status-test", version: "1" });
+  const token = "a".repeat(32), config = join(f.home, "gateway.json");
+  writeFileSync(config, JSON.stringify({ principals: [{ id: "alpha", role: "project", projects: ["alpha"], token }] }), { mode: 0o600 });
+  const server = startGateway(config, 0, { database: f.db, orca: f.adapter() });
+  try {
+    const env = f.register("beta");
+    f.json(["project", "deploy", "alpha"], {
+      POD_ORCA_REPO_PATH: join(f.home, "alpha"), ORCA_AGENT_SESSION_ID: "existing-bot-chat",
+    });
+    expect(f.runAdopt(["adopt", f.bot.id, "--project", "alpha", "--yes"]).status).toBe(0);
+    f.accept("pod-alpha-api");
+    const orphan = f.state().bots.find(bot => bot.name === "pod-alpha-api")!;
+    renameFakeBot(f, orphan.name);
+    const { run } = f.store.beginDeployment(f.store.project("beta")!, { path: env.POD_ORCA_REPO_PATH, identity: "beta-checkout" });
+    f.store.saveProvisioning(run, { bot: { name: orphan.name, id: orphan.id, state: "active", runId: "beta-run" },
+      caller: "beta-caller", repoId: "beta-repo", runId: "beta-run" }, "active");
+    await serviceCycle(f.store, f.adapter({ POD_TEST_OWNER_SERVICE: "1" }), noIssues);
+    const ownerReason = "Orca bot ID is already bound to beta / default";
+    const scopedReason = "Orca bot is already bound to another lane";
+    const diagnostic = (reason: string) => expect.objectContaining({
+      name: "api", error: reason, orphanedBots: [expect.objectContaining({ id: orphan.id, reason })],
+    });
+    expect(f.json(["project", "status", "alpha"]).lanes).toContainEqual(diagnostic(ownerReason));
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "bot", "mcp", f.bot.id, f.db],
+      env: { ORCA_CLI_COMMAND: fakeOrca, POD_TEST_ORCA_STATE: join(f.home, "orca.json") } }));
+    const result = await client.callTool({ name: "pod_get_project" }) as { content: { text: string }[] };
+    const http = await fetch(`http://127.0.0.1:${server.port}/v1/projects/alpha/status`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(http.status).toBe(200);
+    for (const text of [result.content[0]!.text, await http.text()]) {
+      expect(text).not.toContain("beta / default");
+      expect(JSON.parse(text).lanes).toContainEqual(diagnostic(scopedReason));
+    }
+    const redeploy = f.json(["project", "deploy", "alpha"], { ORCA_AGENT_SESSION_ID: "existing-bot-chat" });
+    expect(JSON.stringify(redeploy)).not.toContain("beta / default");
+    expect(redeploy.resources.lanes.api.orphanedBots[0].reason).toBe(scopedReason);
+  } finally { await client.close(); await server.stop(true); f.close(); }
 });
 
 test("a confirmed adoption retries a lost Run receipt without duplicating tools, terminals or Runs", () => {

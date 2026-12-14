@@ -7,6 +7,8 @@ import { sameIssueForTriage, type GithubIssue } from "./beat";
 import { classifyIssue, defaultTriage, type TriageOptions } from "./triage";
 
 type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findAcceptedBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
+const bindingConflictPrefix = "Orca bot ID is already bound to ";
+const scopedBindingConflict = "Orca bot is already bound to another lane";
 
 const projectOrchestratorTemplate = {
   name: "project-orchestrator",
@@ -74,7 +76,7 @@ export function planProjectProposal(project: Project, repoPath?: string) {
 }
 
 export async function deployProject(store: Store, adapter: Adapter, target: string | Project, options: {
-  dryRun?: boolean; repoPath?: string; offerFromBot?: string; reconcile?: boolean;
+  dryRun?: boolean; repoPath?: string; offerFromBot?: string; reconcile?: boolean; replaceMissingAccepted?: boolean;
 } = {}) {
   const project = typeof target === "string" ? requireProject(store, target) : target;
   const { id } = project;
@@ -133,7 +135,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   const { run, unchanged } = store.beginDeployment(project, checkout, options.reconcile ? latest ?? undefined : undefined);
   let resources: DeploymentResources = JSON.parse(run.resources);
   const deployment = { projectId: id, template: plan.template, unchanged, provisioningRunId: run.id };
-  if (unchanged) return { ...deployment, state: run.state, resources };
+  if (unchanged) return { ...deployment, state: run.state, resources: scopedDeploymentResources(resources) };
   const { does, reports } = resolvedTemplate;
   const legacySuffix = !options.reconcile && !usesLanes && store.hasEarlierDeployment(id) ? run.id.slice(0, 8) : undefined;
   const save = (name: string, progress: LaneResources) => {
@@ -157,8 +159,9 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
             const other = lanes.find(slot => slot.project.id !== id || slot.lane !== name);
             const owner = atlas ? "Atlas" : other && `${other.project.id} / ${other.lane}`;
             if (owner) {
-              const reason = `Orca bot ID is already bound to ${owner}`;
-              save(name, { bot: undefined, error: recordFailure(new Error(reason)),
+              const reason = bindingConflictPrefix + owner;
+              recordFailure(new Error(scopedBindingConflict));
+              save(name, { bot: undefined, error: reason,
                 orphanedBots: [...(binding.orphanedBots ?? []), { id: acceptedBot.id, name: acceptedBot.name, reason }] });
               return false;
             }
@@ -176,7 +179,8 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
           const generationKey = binding.generationKey ?? (usesLanes && !binding.bot ? run.id.slice(0, 16) : undefined);
           const instructions = focus ? `${does} Lane focus: ${focus}. Flag issues outside this scope to the owner.` : does;
           const bot = await adapter.ensurePersistentBot({ name: botName, purpose: "Coordinate Pod project work.",
-            does: `${instructions} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`, reports, model, offerFromBot: options.offerFromBot },
+            does: `${instructions} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`,
+            reports, model, offerFromBot: options.offerFromBot, replaceMissingAccepted: options.replaceMissingAccepted ?? true },
             binding.bot, bot => save(name, { bot, generationKey }));
           save(name, { bot, generationKey, error: undefined });
         }
@@ -197,7 +201,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
     throw failure.error;
   }
   const card = spec.orchestrators === undefined ? "the bot card" : "each pending lane’s bot card";
-  return { ...deployment, state, resources, ...(state === "awaiting_owner_acceptance" &&
+  return { ...deployment, state, resources: scopedDeploymentResources(resources), ...(state === "awaiting_owner_acceptance" &&
     { message: `Accept ${card} in Orca. Pod will finish setup in the background.` }) };
 }
 
@@ -227,11 +231,25 @@ export function listWorkers(store: Store, projectId?: string) {
   return store.workers(projectId).map(worker => ({ ...worker, evidence: worker.evidence ? JSON.parse(worker.evidence) : null }));
 }
 
-export function projectExecutionStatus(store: Store, project: Project) {
+function scopedDeploymentResources(resources: DeploymentResources): DeploymentResources {
+  const scopeReason = (reason: string) => reason.startsWith(bindingConflictPrefix) ? scopedBindingConflict : reason;
+  const scopeLane = <T extends LaneResources>(lane: T) => ({
+    ...lane,
+    ...(lane.error && { error: scopeReason(lane.error) }),
+    ...(lane.orphanedBots && { orphanedBots: lane.orphanedBots.map(bot => ({ ...bot, reason: scopeReason(bot.reason) })) }),
+  });
+  return {
+    ...scopeLane(resources),
+    ...(resources.lanes && { lanes: Object.fromEntries(Object.entries(resources.lanes).map(([name, lane]) => [name, scopeLane(lane)])) }),
+  };
+}
+
+export function projectExecutionStatus(store: Store, project: Project, { showConflictOwner = false } = {}) {
   const spec = specFor(project);
   const latest = store.latestProvisioning(project.id);
   const deployed = latest?.manifestHash === manifestHash(project.manifest);
-  const resources: DeploymentResources = deployed ? JSON.parse(latest.resources) : {};
+  const saved: DeploymentResources = deployed ? JSON.parse(latest.resources) : {};
+  const resources = showConflictOwner ? saved : scopedDeploymentResources(saved);
   const workers = store.workers(project.id);
   const now = Date.now();
   const stuckWorkers = workers.filter(worker => canReleaseWorker(worker, now)).map(({ id, lane, runId, taskId }) =>

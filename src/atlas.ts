@@ -103,7 +103,8 @@ export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discove
   let bot = deployment.bot ?? undefined;
   try {
     await requireCapabilities(orca, 'ensureBot');
-    bot = await orca.ensurePersistentBot(atlas, bot, progress => { bot = progress; store.saveAtlasDeployment(bot); });
+    bot = await orca.ensurePersistentBot({ ...atlas, replaceMissingAccepted: true }, bot,
+      progress => { bot = progress; store.saveAtlasDeployment(bot); });
     return store.saveAtlasDeployment(bot, 'awaiting_owner_acceptance');
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

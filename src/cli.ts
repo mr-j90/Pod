@@ -116,11 +116,11 @@ export async function runCli(args = process.argv.slice(2)) {
             }
             case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
             case "projects list": requireCount(2); output(store.projects()); break;
-            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, ...projectExecutionStatus(store, project), provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
+            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, ...projectExecutionStatus(store, project, { showConflictOwner: true }), provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
             case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
             case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
             case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store.path)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects().map(project => ({ ...project, ...projectExecutionStatus(store, project) })), dependencies: store.dependencies() }); break;
+            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store.path)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects().map(project => ({ ...project, ...projectExecutionStatus(store, project, { showConflictOwner: true }) })), dependencies: store.dependencies() }); break;
             case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
             case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
             case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;

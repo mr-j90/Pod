@@ -75,7 +75,10 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     else reply({ run });
     break;
   }
-  case "bot list": reply({ bots: state.bots, unreachable: [] }); break;
+  case "bot list":
+    if (process.env.POD_TEST_ROSTER_UNAVAILABLE) reject("unavailable", "Bot roster is unavailable");
+    else reply({ bots: state.bots, unreachable: [] });
+    break;
   case "bot chats": {
     const bot = state.bots.find(bot => bot.id === flag("--bot"));
     if (!bot) throw new Error("Expected the persistent Atlas bot ID");
