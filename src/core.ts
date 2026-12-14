@@ -29,6 +29,25 @@ export function orchestratorModel(value: unknown): string | undefined {
   if (model.length > 80 || model.startsWith("-") || /[\u0000-\u001f]/.test(model)) throw new Error("Invalid spec.orchestrator.model");
   return model;
 }
+export function githubRepository(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\/[a-z0-9_.-]+$/i.test(value) &&
+    !/\/\.\.?$/.test(value);
+}
+
+export function defaultProject(repository: string, id = repository.split("/")[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project") {
+  return parseManifest({
+    apiVersion: "pod/v1alpha1", kind: "Project", metadata: { id, name: repository },
+    spec: {
+      reportsTo: "atlas",
+      orchestrator: { template: "project-orchestrator", version: "0.1.0", provider: "codex" },
+      beat: { enabled: true, pollingInterval: "1m", preferWebhooks: false },
+      integrations: { github: { repositories: [repository], credentialRef: "github-cli", issueTitlePrefix: "[pod-e2e]" } },
+      execution: { maxConcurrentWorkers: 1, requireReview: true },
+      policies: { allowProductionDeploy: false, allowProtectedBranchMerge: false, allowCrossProjectAccess: false },
+      lifecycle: { desiredState: "active" },
+    },
+  });
+}
 export function issueTitlePrefix(value: unknown): string | undefined {
   if (value === undefined) return;
   return string(value, "GitHub issueTitlePrefix");

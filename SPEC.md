@@ -10,7 +10,7 @@ Pod is a local-first, event-driven multi-project agent management and coordinati
 - Project orchestrator: one primary persistent logical identity per project. Maintains context, communicates with stakeholders, manages native Orca tasks, delegates and validates work.
 - Beat: shared monitoring runtime with independent project identities. Webhooks preferred; incremental polling fallback. Read-only by default. Normalize, deduplicate and route GitHub, Linear, Slack, Orca and Pod events. Email/calendar optional later. No implementation decisions or commitments.
 - Workers: temporary scoped execution agents for coding, research, testing, security, documentation and review. Receive acceptance criteria, permissions and budgets; report results to parent.
-- Gateway: durable project registry, event delivery, agent inboxes, dependencies, approvals, status aggregation and audit.
+- Gateway: durable project registry, event delivery, agent inboxes, dependencies, status aggregation and audit.
 - Orca: preferred native bot, memory, task, automation, worktree and worker runtime. Adapter isolates version-specific capabilities.
 
 ## Project-as-Code
@@ -53,7 +53,7 @@ spec:
 This is a proposed Pod schema, not native Orca configuration. Secrets are references only. Stakeholder identities, roles, communication rules, schedules and timezone are additional schema fields.
 
 ## Provisioning
-Validate manifest and credentials; resolve templates; reconcile bot/workspace/task resources; configure monitoring; register with Atlas; bootstrap project context; activate. Reapplication must be idempotent. Persist partial progress and support recovery. Lifecycle: draft, provisioning, active, paused, degraded, archived. Archiving preserves history and disables execution.
+Atlas can propose a project from a GitHub repository or a manifest. Pod resolves the checkout and posts a bot offer in Atlas’s Home Chat. The macOS per-user service waits for the owner to accept the card in Orca before it registers the checkout, creates its coordinator terminal and Run, and activates the project. Reapplication preserves active resources and records partial progress. The service polls active projects, dispatches matching work and collects worker results.
 
 ## Events and messaging
 Event envelope: id, version, type, source, projectId, occurredAt, receivedAt, correlationId, deduplicationKey, priority, payload. Event families: project, GitHub, Linear, Slack, task, worker, coordination, approval and health. At-least-once delivery, idempotent consumers, durable acknowledgments, bounded retries and dead-letter queue. Persist source cursors. Never assume exactly-once external side effects.
@@ -67,11 +67,11 @@ Linear/GitHub retain business objectives; Orca retains execution tasks; workers 
 Desired operations: discoverCapabilities, health, provisionProject, ensureBot, invokeBot, ensureTask, dispatchWorker, ensureAutomation, getExecutionStatus, cancelExecution. These are proposed Pod interfaces, not verified Orca APIs. Discover capabilities and fail explicitly for unsupported operations. Prefer supported CLI/API, then upstream extension; avoid a fork initially.
 
 ## Gateway and MCP
-HTTP endpoints under `/v1`: health; projects (list/register/get/status); events (ingest); messages (send/ack); agents/:id/inbox; dependencies; escalations; approvals/:id/resolve; portfolio/status.
-MCP tools: pod_list_projects, pod_get_project, pod_publish_status, pod_send_message, pod_get_inbox, pod_ack_message, pod_create_dependency, pod_resolve_dependency, pod_request_approval, pod_escalate, pod_get_portfolio_status, pod_provision_project. Authenticate caller identity and enforce scope server-side.
+HTTP endpoints under `/v1`: health; projects (list/register/get/status); events (ingest); messages (send/ack); agents/:id/inbox; dependencies; escalations; portfolio/status.
+MCP tools: pod_add_project, pod_propose_project, pod_list_projects, pod_get_project, pod_publish_status, pod_send_message, pod_get_inbox, pod_ack_message, pod_create_dependency, pod_resolve_dependency, pod_escalate, pod_get_portfolio_status. Authenticate caller identity and enforce scope server-side.
 
 ## Persistence
-SQLite initially, storage abstraction for PostgreSQL. Tables: projects, agents, events, event_deliveries, messages, dependencies, task_refs, worker_runs, project_status, approvals, source_cursors, provisioning_runs, audit_log. Agent memory is not authoritative state. Preserve approvals, ownership and delivery state in structured records.
+SQLite initially, storage abstraction for PostgreSQL. Tables: projects, agents, events, event_deliveries, messages, dependencies, task_refs, worker_runs, project_status, source_cursors, provisioning_runs, audit_log. Agent memory is not authoritative state. Preserve ownership and delivery state in structured records.
 
 ## Repository and stack
 TypeScript, Node.js LTS, pnpm workspaces, Fastify, Zod, SQLite, Commander, MCP, Vitest, Pino, OpenTelemetry. Local-first deployment; optional containers.
@@ -95,10 +95,10 @@ pod/
 ```
 
 ## CLI
-Proposed commands: `pod init`, `pod doctor`, `pod atlas deploy`, `pod project create NAME`, `pod project plan NAME`, `pod project deploy NAME`, `pod projects list`, `pod status`, `pod project status NAME`, `pod agents list`, `pod events tail`, `pod messages list`, `pod approvals list`, `pod project pause|resume|reconcile|upgrade|archive NAME`. Support JSON output, noninteractive operation, dry runs and meaningful exit codes.
+Commands include `pod up`, `pod down`, `pod doctor`, `pod atlas deploy`, `pod project create NAME`, `pod project plan NAME`, `pod project deploy NAME`, `pod projects list`, `pod status`, `pod project status NAME`, `pod agents list`, `pod events tail`, `pod messages list`, `pod project pause|resume|reconcile|upgrade|archive NAME`. Support JSON output, noninteractive operation, dry runs and meaningful exit codes.
 
 ## Security
-Authenticated agent identities, scoped credentials, authorization enforced outside prompts, approval gates, concurrency and execution budgets, append-only protected audit records and secret redaction. Beat read-only; workers limited to assigned scope; orchestrators manage project tasks and approved routine communication; Atlas coordinates portfolio and requests approvals. Human approval for new project deployment, external commitments, restricted cross-project access, protected branch merges and production deployments. Treat external content as untrusted data. Worktrees are not security boundaries; use separate execution environments and credentials where required.
+Authenticated agent identities, scoped credentials, authorization enforced outside prompts, approval gates, concurrency and execution budgets, append-only protected audit records and secret redaction. Beat read-only; workers limited to assigned scope; orchestrators manage project tasks and approved routine communication; Atlas coordinates the portfolio and proposes projects. The owner accepts new project bot cards in Orca. Future approval gates cover external commitments, restricted cross-project access, protected branch merges and production deployments. Treat external content as untrusted data. Worktrees are not security boundaries; use separate execution environments and credentials where required.
 
 ## Reliability targets
 Provision within five minutes after prerequisites; webhook ingestion under five seconds under normal load; polling fallback five minutes; status freshness fifteen minutes. Recover pending events and messages after restart. Detect worker failures and retry according to policy. Monitor queue depth, event latency, heartbeat freshness, integration errors, worker health and provisioning failures. Targets are unmeasured.

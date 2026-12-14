@@ -48,7 +48,7 @@ export async function pollGithubIssues(options: GithubPollOptions): Promise<{ is
     if (cursor) url.searchParams.set('since', new Date(Date.parse(cursor) - 1000).toISOString());
     const headers: Record<string, string> = { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
     if (token) headers.Authorization = `Bearer ${token}`;
-    const response = await request(url, { headers, redirect: 'error' });
+    const response = await request(url, { headers, redirect: 'error', signal: AbortSignal.timeout(20_000) });
     if (!response.ok) throw new Error(`GitHub issue polling failed with HTTP ${response.status}`);
     const data: unknown = await response.json();
     if (!Array.isArray(data)) throw new Error('Invalid GitHub issues response');

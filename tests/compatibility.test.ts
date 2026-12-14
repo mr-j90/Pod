@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { manifestHash, Store } from "../src/store";
+import { serviceCycle } from "../src/service";
+import { OrcaAdapter } from "../src/orca";
+import { startGateway } from "../src/gateway";
 import { readManifest } from "../src/core";
 
 test("database selection preserves legacy data and honors explicit configuration", () => {
@@ -46,45 +49,83 @@ test("new and legacy manifest versions are accepted", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("Atlas storage opens an existing database with project approvals and provisioning intact", () => {
+test("the service upgrades signed Pod and Atlas deployments without redeploying either", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pod-atlas-migration-"));
-  const path = join(dir, "state.sqlite");
-  const hash = manifestHash("{}");
+  const path = join(dir, "state.sqlite"), config = join(dir, "gateway.json");
+  const project = readManifest(resolve("projects/pod.yaml"));
+  const hash = manifestHash(project.manifest);
   const timestamp = "2026-12-13T12:00:00.000Z";
+  const atlasId = "ea8eadd6-signed-atlas";
+  const resources = { repoId: "repo-pod", repoPath: "/checkout", caller: "coordinator", runId: "run_ee00963046ab",
+    bot: { id: "pod-pod-id", name: "pod-pod", state: "active", runId: "run_ee00963046ab" } };
+  const token = "x".repeat(43);
+  writeFileSync(config, JSON.stringify({ principals: [] }), { mode: 0o600 });
+  writeFileSync(`${path}.atlas-token`, token, { mode: 0o600 });
+  const server = startGateway(config, 0, { database: path });
+  let store: Store | undefined;
   try {
     const legacy = new Database(path);
     try {
       legacy.exec(`PRAGMA foreign_keys = ON;
         CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL);
-        CREATE TABLE approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), action TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, manifest_hash TEXT);
+        CREATE TABLE approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), action TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, manifest_hash TEXT, repo_path TEXT, checkout_identity TEXT, signature TEXT);
         CREATE TABLE provisioning_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), manifest_hash TEXT NOT NULL, approval_id TEXT NOT NULL REFERENCES approvals(id), state TEXT NOT NULL, resources TEXT NOT NULL, error TEXT, owner INTEGER NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE atlas_approvals (id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at TEXT NOT NULL, signature TEXT);
+        CREATE TABLE atlas_deployment (singleton INTEGER PRIMARY KEY CHECK(singleton=1), approval_id TEXT NOT NULL REFERENCES atlas_approvals(id), state TEXT NOT NULL, mcp_url TEXT NOT NULL, bot TEXT, error TEXT, owner INTEGER);
         CREATE TABLE events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, source_id TEXT NOT NULL, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(project_id, source, source_id, occurred_at));
         CREATE TABLE task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
-        CREATE TABLE worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT);
-        INSERT INTO projects VALUES ('legacy', 'Legacy', '{}', 'active');
-        INSERT INTO events VALUES ('event-legacy', 'legacy', 'github:org/repo', '42', '2026-12-13', '2026-12-13', '{}');
-        INSERT INTO task_refs VALUES ('ref-legacy', 'legacy', 'event-legacy', 'github:org/repo', '42', 'task-legacy');
-        INSERT INTO worker_runs VALUES ('worker-legacy', 'ref-legacy', 'run-legacy', 'dispatch-legacy', 'succeeded', '/checkout', '{"summary":"Done"}');`);
-      legacy.query("INSERT INTO approvals VALUES ('approved-legacy', 'legacy', 'deploy', 'approved', ?, ?)").run(timestamp, hash);
-      legacy.query("INSERT INTO provisioning_runs VALUES ('run-legacy', 'legacy', ?, 'approved-legacy', 'active', '{}', NULL, 1, ?)").run(hash, timestamp);
+        CREATE TABLE worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT);`);
+      legacy.query("INSERT INTO projects VALUES ('pod', 'Pod', ?, 'active')").run(project.manifest);
+      legacy.query("INSERT INTO approvals VALUES ('approved-pod', 'pod', 'deploy', 'approved', ?, ?, '/checkout', '1:42', 'legacy-project-signature')").run(timestamp, hash);
+      legacy.query("INSERT INTO provisioning_runs VALUES ('provision-pod', 'pod', ?, 'approved-pod', 'active', ?, NULL, 1, ?)").run(hash, JSON.stringify(resources), timestamp);
+      legacy.query("INSERT INTO atlas_approvals VALUES ('approved-atlas', 'approved', ?, 'legacy-atlas-signature')").run(timestamp);
+      legacy.query("INSERT INTO atlas_deployment VALUES (1, 'approved-atlas', 'active', ?, ?, NULL, NULL)").run(
+        `http://127.0.0.1:${server.port}/mcp`, JSON.stringify({ id: atlasId, name: "Atlas", state: "active" }));
+      legacy.query("INSERT INTO events VALUES ('event-legacy', 'pod', 'github:mr-j90/Pod', '42', ?, ?, '{}')").run(timestamp, timestamp);
+      legacy.exec(`INSERT INTO task_refs VALUES ('ref-legacy', 'pod', 'event-legacy', 'github:mr-j90/Pod', '42', 'task-legacy');
+        INSERT INTO worker_runs VALUES ('worker-legacy', 'ref-legacy', 'run_ee00963046ab', 'dispatch-legacy', 'running', '/checkout', NULL);`);
     } finally { legacy.close(); }
-    const store = new Store(path);
-    try {
-      expect(store.atlasStatus()).toBeNull();
-      const { approvalId } = store.beginAtlasDeployment("http://127.0.0.1:8787/mcp");
-      expect(store.approvals()).toHaveLength(2);
-      expect(store.approvals()).toEqual(expect.arrayContaining([
-        { id: "approved-legacy", projectId: "legacy", action: "deploy", state: "approved", createdAt: timestamp, manifestHash: hash },
-        expect.objectContaining({ id: approvalId, projectId: null, state: "pending" }),
-      ]));
-      expect(store.provisioningRuns("legacy")).toEqual([expect.objectContaining({ id: "run-legacy", state: "active", approvalId: "approved-legacy" })]);
-      expect(store.workers("legacy")).toEqual([{
-        id: "worker-legacy", projectId: "legacy", eventId: "event-legacy", source: "github:org/repo", sourceId: "42", taskId: "task-legacy",
-        runId: "run-legacy", dispatchId: "dispatch-legacy", state: "succeeded", worktree: "/checkout", evidence: '{"summary":"Done"}',
-      }]);
-      expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-    } finally { store.close(); }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    store = new Store(path);
+    const calls: string[] = [];
+    let tool = `/old/bun /old/Pod/src/cli.ts atlas mcp ${path}`;
+    const encode = (result: object) => JSON.stringify({ ok: true, result });
+    const orca = new OrcaAdapter(async () => encode({ app: { running: true }, runtime: { state: "ready", reachable: true,
+      capabilities: ["orchestration.contract.v1", "worktree.create-idempotency.v1"] } }), undefined, undefined, async args => {
+      const command = args.slice(0, 2).join(" ");
+      if (command === "bot tools") {
+        expect(args).toContain(atlasId);
+        calls.push(args[2]?.startsWith("--") ? command : `${command} ${args[2]}`);
+        if (args[2] === "rm") { tool = ""; return encode({ removed: "pod" }); }
+        if (args[2] === "add") { tool = args[3]!; return encode({ tool: { detail: tool } }); }
+        return encode({ own: [{ name: "pod", detail: tool }] });
+      }
+      calls.push(command);
+      expect(args).toContain("run_ee00963046ab");
+      return encode({ task: { id: "task-new" } });
+    });
+    orca.dispatchWorker = async (project, taskId) => {
+      expect(project.caller).toBe("coordinator");
+      return { dispatchId: `dispatch-${taskId}`, worktree: "/fake-worktree" };
+    };
+    orca.getExecutionStatus = async worker => ({ state: "succeeded", evidence: { kind: "worker_report", report: worker.dispatchId } });
+    await serviceCycle(store, orca, { now: new Date(timestamp), poll: async ({ owner, repo }) => {
+      expect(`${owner}/${repo}`).toBe("mr-j90/Pod");
+      return { issues: [{ sourceId: "99", number: 99, title: "[pod-e2e] New issue", state: "open", updatedAt: timestamp, url: "https://github.com/mr-j90/Pod/issues/99" }] };
+    } }, true);
+    await serviceCycle(store, orca, { now: new Date(timestamp), poll: async () => { throw new Error("Beat should wait for the next interval"); } });
+    expect(store.activeAtlas()?.bot.id).toBe(atlasId);
+    expect(store.provisioningRuns("pod")).toEqual([expect.objectContaining({ id: "provision-pod", state: "active", approvalId: "approved-pod", resources: JSON.stringify(resources) })]);
+    expect(store.workers("pod").map(worker => [worker.dispatchId, worker.state])).toEqual([
+      ["dispatch-legacy", "succeeded"], ["dispatch-task-new", "succeeded"],
+    ]);
+    expect(calls).toEqual(["bot tools", "bot tools rm", "bot tools add", "orchestration task-create"]);
+    expect(tool).toContain(resolve("src/cli.ts"));
+    const portfolio = await fetch(`http://127.0.0.1:${server.port}/v1/portfolio/status`, { headers: { Authorization: `Bearer ${token}` } });
+    expect(await portfolio.json()).toMatchObject({ projects: [{ id: "pod", state: "active", bot: { id: "pod-pod-id" }, workerStatus: { succeeded: 2 } }] });
+    expect(store.db.query("SELECT a.signature FROM provisioning_runs p JOIN approvals a ON a.id=p.approval_id").get()).toEqual({ signature: "legacy-project-signature" });
+    expect(store.db.query("SELECT a.signature FROM atlas_deployment d JOIN atlas_approvals a ON a.id=d.approval_id").get()).toEqual({ signature: "legacy-atlas-signature" });
+    expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  } finally { await server.stop(true); store?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("the event envelope is readable for rows created before its metadata was stored", () => {

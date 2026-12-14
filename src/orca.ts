@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { codexCheckoutRoots, validateGitCheckout, type Checkout } from './checkout';
 import { maxBotNameLength, orchestratorModel } from './core';
-import type { DeploymentResources, PersistentBot, ProjectBot, WorkerRun } from './store';
+import { offerWaitMs, type DeploymentResources, type PersistentBot, type WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
@@ -56,7 +56,7 @@ export interface OrcaProject { id: string; name: string }
 export type ProjectResources = Required<Pick<DeploymentResources, 'repoId' | 'runId' | 'caller'>>;
 export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string };
 type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
-type BotResult = Exclude<PersistentBot, { state: 'requesting' }>;
+type BotRoster = Awaited<ReturnType<OrcaAdapter['localBots']>>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
 export const workerReport = '.pod-worker-result.json';
 
@@ -213,76 +213,97 @@ export class OrcaAdapter {
 
   private command(...args: string[]) { return commandResult(this.execute, args); }
 
-  async ensureBot(input: BotOffer & { runId: string }, previous: ProjectBot | undefined, save: (bot?: ProjectBot) => void): Promise<BotResult & { runId: string }> {
-    const { name, runId } = input;
-    if (previous && (previous.name !== name || previous.runId !== runId)) throw new Error(`The Orca bot for ${name} is already linked to Run ${previous.runId}`);
-    const bot = await this.ensurePersistentBot(input, previous, progress => save(progress && { ...progress, runId }));
-    return { ...bot, runId };
+  async localBots() {
+    return rows((await this.command('bot', 'list')).bots, 'bots').filter(bot => bot.server === undefined).map(bot => ({
+      id: field(bot, 'id'), name: field(bot, 'name'), purpose: bot.specialty,
+    }));
   }
 
-  async ensurePersistentBot(input: BotOffer, previous: PersistentBot | undefined, save: (bot?: PersistentBot) => void): Promise<BotResult> {
-    const { name, purpose } = input;
-    const active = async (): Promise<Extract<BotResult, { state: 'active' }> | undefined> => {
-      const roster = rows((await this.command('bot', 'list')).bots, 'bots');
-      const matches = roster.filter(bot => bot.server === undefined && (previous?.state === 'active'
-        ? bot.id === previous.id : field(bot, 'name').toLowerCase() === name.toLowerCase()));
-      if (matches.length > 1 || (matches[0] && previous?.state !== 'active' && matches[0].specialty !== purpose)) {
-        throw new Error(`Orca bot name ${name} is already in use with a different purpose`);
-      }
-      if (matches[0]) return { name, state: 'active', id: field(matches[0], 'id') };
-    };
-    const existing = await active();
-    if (existing) return existing;
-    if (previous?.state === 'active') throw new Error(`Orca bot ${previous.id} is missing from the local roster`);
-    if (previous?.state === 'awaiting_owner_acceptance') return previous;
-    if (previous?.state === 'requesting') throw new Error(`Orca bot offer outcome is unknown for ${name}. Inspect the Orca chat for its card.`);
+  async findAcceptedBot(previous?: PersistentBot | null, roster?: BotRoster): Promise<Extract<PersistentBot, { state: 'active' }> | undefined> {
+    const offer = previous?.offer;
+    if (!offer || previous.state === 'active') return;
+    const matches = (roster ?? await this.localBots()).filter(bot =>
+      bot.name.toLowerCase() === previous.name.toLowerCase() && bot.purpose === offer.purpose && !offer.rosterIds.includes(bot.id));
+    if (matches.length > 1) throw new Error(`Multiple Orca bots match the ${previous.name} offer`);
+    if (matches[0]) return { name: previous.name, state: 'active', id: matches[0].id };
+  }
 
+  assertBotNameAvailable(name: string, roster: BotRoster) {
+    if (roster.some(bot => bot.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error(`Orca bot name ${name} is already in use. Rename the existing bot in Orca before requesting a new ${name} card.`);
+    }
+  }
+
+  requestBotOffer(name: string, command: string) {
+    return this.command('orchestration', 'send', '--to', `bot:${required(name, 'bot name', maxBotNameLength)}`,
+      '--type', 'handoff', '--subject', 'Post the Atlas creation card', '--body',
+      `Pod setup requests the Atlas card here. Run \`${command}\` in this chat to propose Atlas. The owner will accept the Orca card.`);
+  }
+
+  async ensurePersistentBot(input: BotOffer, previous: PersistentBot | undefined, save: (bot?: PersistentBot) => void): Promise<PersistentBot> {
+    const { name } = input;
+    const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
+    const roster = await this.localBots();
+    if (previous && await this.findAcceptedBot(previous, roster)) return previous;
+    this.assertBotNameAvailable(name, roster);
+    const offeredAt = Date.now();
+    if (previous?.offer && previous.offer.offeredAt > offeredAt - offerWaitMs) {
+      if (previous.state === 'requesting') throw new Error(`Orca bot offer outcome is unknown for ${name}. Inspect its chat or retry after five minutes.`);
+      return previous;
+    }
+
+    const purpose = `${input.purpose} Offer ${crypto.randomUUID()}.`;
+    const offer = { purpose, rosterIds: roster.map(bot => bot.id), offeredAt };
     const args = ['bot', 'create', '--offer', '--name', required(name, 'bot name', maxBotNameLength), '--purpose', required(purpose, 'bot purpose'),
       '--agent', 'codex', '--does', input.does, '--reports', input.reports];
     const model = orchestratorModel(input.model);
     if (model !== undefined) args.push('--model', model);
-    const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
-    // The CLI gives the card no replay token. Save the request before submitting it.
-    save({ name, state: 'requesting' });
+    // Persist the roster and marker before posting. Replacing the proof supersedes the old card.
+    save({ name, state: 'requesting', offer });
     let result: Record<string, unknown>;
     try { result = await commandResult(this.execute, args, chatId); } catch (error) {
-      if (error instanceof OrcaAdapterError && error.receiptCode === 'command_no_receipt') {
-        const found = await active();
-        if (found) return found;
-        save();
-      }
       if (error instanceof OrcaAdapterError && (error.code === 'unsupported' || error.receiptCode === 'invalid_argument' || error.receiptCode === 'command_not_started' ||
           error.message.endsWith("Run this from a bot's chat.") || error.message.endsWith('Run this from your chat in Orca.'))) save();
       throw error;
     }
     if (result.offered === false) {
       save();
-      const found = await active();
-      if (found) return found;
       throw new OrcaAdapterError('unavailable', field(result, 'message'));
     }
     if (result.offered !== true) throw new OrcaAdapterError('invalid_response', 'Orca returned no bot offer outcome');
-    return { name, state: 'awaiting_owner_acceptance', receipt: field(result, 'message') };
+    return { name, state: 'awaiting_owner_acceptance', receipt: field(result, 'message'), offer };
   }
 
   private async homeChat(botId: string) {
-    // Run provisioning uses the shell's native caller. Only the card uses the owner's Atlas chat.
     const listing = await this.command('bot', 'chats', '--bot', required(botId, 'Atlas bot ID'));
     const homes = rows(listing.chats, 'Atlas chats').filter(chat => chat.home === true && !chat.closed && (chat.homeOf ?? 'owner') === 'owner');
     if (homes.length !== 1) throw new Error('Open Atlas’s Home Chat in Orca before deploying a project');
     return required(field(homes[0]!, 'id'), 'Atlas chat ID');
   }
 
-  async ensureBotTool(botId: string, name: string, argv: string[], beforeMutation: () => void) {
+  async ensureBotTool(botId: string, name: string, argv: string[], beforeMutation = () => {}) {
     const tools = rows((await this.command('bot', 'tools', '--bot', botId)).own, 'bot tools');
     const tool = tools.find(tool => tool.name === name);
-    if (tool) {
-      if (tool.detail !== argv.join(' ')) throw new Error(`Orca bot tool ${name} already has a different configuration`);
-      return;
-    }
     const source = argv.map(arg => /^[A-Za-z0-9_./:-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`).join(' ');
+    if (tool?.detail === argv.join(' ') || tool?.detail === source) return;
     beforeMutation();
+    if (tool) {
+      // An existing Atlas tool may point to the Pod checkout used before pod up.
+      const legacyPath = typeof tool.detail === 'string' && tool.detail.match(/\/src\/cli\.ts'? atlas mcp (.*)$/);
+      const database = argv.at(-1)!;
+      if (name !== 'pod' || !legacyPath || (legacyPath[1] !== database && legacyPath[1] !== `'${database}'`)) {
+        throw new Error(`Orca bot tool ${name} already has a different configuration`);
+      }
+      await this.command('bot', 'tools', 'rm', name, '--bot', botId);
+    }
     await this.command('bot', 'tools', 'add', source, '--name', name, '--bot', botId);
+  }
+
+  async registeredCheckout(repository: string) {
+    const repos = rows((await this.command('repo', 'list')).repos, 'repos');
+    const matches = repos.filter(repo => record(repo.gitRemoteIdentity) && repo.gitRemoteIdentity.canonicalKey === `github.com/${repository.toLowerCase()}`);
+    if (matches.length > 1) throw new Error(`Multiple Orca checkouts match ${repository}`);
+    if (matches[0]) return field(matches[0], 'path');
   }
 
   async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void, beforeMutation: () => void): Promise<ProjectResources> {

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+pod_dir=$(cd -- "$(dirname -- "$(realpath "$0")")" && pwd)
+if [ ! -d "$pod_dir/node_modules" ]; then
+  (cd "$pod_dir" && bun install --frozen-lockfile >&2)
+fi
+exec bun "$pod_dir/src/cli.ts" "$@"
