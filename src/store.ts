@@ -100,7 +100,7 @@ export function defaultDatabasePath(): string {
   return process.env.POD_DB ?? process.env.FLEET_DB ?? (existsSync(current) || !existsSync(legacy) ? current : legacy);
 }
 
-const schemaVersion = 3;
+const schemaVersion = 4;
 
 function schemaState(db: Database) {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
@@ -221,6 +221,10 @@ export class Store {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
         return true;
       };
+      if (addColumn("issue_triage", "write_attempted_at", "INTEGER")) {
+        this.db.query("UPDATE issue_triage SET owner=NULL, write_attempted_at=? WHERE write_pending=1").run(Date.now());
+        this.db.exec("DELETE FROM issue_triage WHERE write_attempted_at IS NULL; ALTER TABLE issue_triage DROP COLUMN write_pending");
+      }
       addColumn("messages", "attempts", "INTEGER NOT NULL DEFAULT 0");
       addColumn("events", "envelope_metadata", "TEXT");
       addColumn("worker_runs", "starting_at", "INTEGER");

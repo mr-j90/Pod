@@ -278,6 +278,25 @@ test("schema v2 databases add the triage table through the existing migration ga
   } finally { f.close(); }
 });
 
+test("upgrading the prior v3 triage schema preserves the hold for attempted writes", () => {
+  const f = fixture();
+  try {
+    f.store.db.exec(`ALTER TABLE issue_triage DROP COLUMN write_attempted_at;
+      ALTER TABLE issue_triage ADD COLUMN write_pending INTEGER NOT NULL DEFAULT 0;
+      PRAGMA user_version = 3`);
+    const insert = f.store.db.query("INSERT INTO issue_triage VALUES (?, ?, ?, ?, ?)");
+    insert.run(f.project.id, source, "1", 2147483647, 1);
+    insert.run(f.project.id, source, "2", null, 0);
+    expect(() => new Store(f.store.path)).toThrow(/run pod up/i);
+    const migrated = new Store(f.store.path, { migrate: true });
+    try {
+      expect(migrated.db.query("SELECT source_id, owner, write_attempted_at FROM issue_triage").all()).toEqual([
+        { source_id: "1", owner: null, write_attempted_at: expect.any(Number) },
+      ]);
+    } finally { migrated.close(); }
+  } finally { f.close(); }
+});
+
 test("a delayed POST cannot route a worker until Beat observes its label", async () => {
   const f = fixture();
   const other = new Store(f.store.path);
