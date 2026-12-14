@@ -58,7 +58,7 @@ spec:
     requireReview: true
 ```
 
-Lane names must be unique lowercase hyphenated identifiers. Label matching is case insensitive and accepts any label listed for the lane. A label can belong to only one lane. Title prefixes are case sensitive. If a lane specifies both, the issue must meet both conditions. Pod evaluates named lanes in manifest order and assigns the issue to the first match. An issue waits for that lane if it is full or awaiting acceptance. A reserved or queued task keeps its original lane even if the issue changes. The project’s GitHub `issueTitlePrefix`, if set, still applies before lane routing.
+Lane names must be unique lowercase hyphenated identifiers. Label matching is case insensitive and accepts any label listed for the lane. A label can belong to only one lane. Title prefixes are case sensitive. If a lane specifies both, the issue must meet both conditions. Pod routes a single match directly. Without focus, overlapping matches go to the first match in manifest order. An issue waits for its assigned lane if it is full or awaiting acceptance. A reserved or queued task keeps its original lane even if the issue changes. The project’s GitHub `issueTitlePrefix`, if set, still applies before lane routing.
 
 The implicit `default` lane receives unmatched issues. Set `spec.defaultLane: false` to leave unmatched issues undispatched. To configure the fallback’s model or worker limit, add an entry named `default` with no `match`. Lane limits default to one worker, and lane models inherit `spec.orchestrator.model`. When `orchestrators` is present, `spec.execution.maxConcurrentWorkers` is an optional project-wide cap that also counts in-flight workers from removed lanes. Without `orchestrators`, the existing project worker limit applies to the single default lane.
 
@@ -69,6 +69,14 @@ Removing a lane drops its binding from Pod and preserves its bot and Run in Orca
 Set `focus` to describe the work a lane owns in one line of up to 240 characters. Pod includes it in the bot's instructions so the bot can flag work outside its scope. Changing the focus requires a fresh card, just like changing the bot's model.
 
 Both `pod status` and `pod project status <id>` show each configured lane, its focus when set, and its worker counts. A lane whose card still needs to be posted shows `card_not_posted` and the exact retry command. Worker lookup errors include the affected lane and Run, including removed lanes. Atlas includes these details in project and portfolio status.
+
+### Triage ambiguous issues by focus
+
+Setting at least one `focus` opts the project into triage for issues with zero or several named-lane matches. Pod uses the existing Codex CLI login to classify the issue title and description with `gpt-5.4-mini`. It makes at most one triage call per project per dispatch cycle and uses one available slot from the project-wide worker limit while the call runs. If the model errors or exceeds 20 seconds, Pod uses the first matching lane or `default` in that cycle.
+
+Pod uses the GitHub CLI login to post a short reason and apply a label such as `pod:lane:api`. These labels take precedence over the match rules in focus-enabled projects. They also let an owner assign an issue before triage or correct a decision before dispatch. Replace the existing `pod:lane:` label with the one for the intended lane and leave any ordinary match labels in place. Pod creates routing labels as needed and shortens long names with a stable suffix. `pod:lane:default` selects the fallback, or leaves the issue undispatched if the fallback is disabled.
+
+Dispatch checks the recorded label in the following cycle and reserves the issue through the same worker path as a rule match. If the label write has an uncertain outcome, Pod checks GitHub before dispatching. The GitHub CLI identity needs permission to comment, create labels, and apply them in that repository.
 
 ### Run GitHub issue processing manually
 

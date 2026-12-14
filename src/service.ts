@@ -10,6 +10,7 @@ import { OrcaAdapter } from "./orca";
 import { deployProject, dispatchIssues, syncWorkers } from "./orchestrator";
 import { tick } from "./scheduler";
 import { inspectDatabase, processRunning, Store } from "./store";
+import type { TriageOptions } from "./triage";
 
 const execFileAsync = promisify(execFile);
 const label = "com.pod.service";
@@ -186,7 +187,7 @@ export async function down(settings: Settings, run: Launchctl = launchctl) {
   return { service: "stopped" };
 }
 
-export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Parameters<typeof tick>[1] = {}, refreshAtlasTool = false) {
+export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Parameters<typeof tick>[1] & { triage?: TriageOptions } = {}, refreshAtlasTool = false) {
   const run = async (operation: string, work: () => Promise<unknown>) => {
     try { await work(); return true; }
     catch (error) { console.error(`${operation}: ${error instanceof Error ? error.message : String(error)}`); return false; }
@@ -212,7 +213,7 @@ export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Par
     }
   });
   for (const project of projects) {
-    await run(project.id, () => project.state === "active" ? dispatchIssues(store, orca, project.id) : syncWorkers(store, orca, project.id));
+    await run(project.id, () => project.state === "active" ? dispatchIssues(store, orca, project.id, { triage: options.triage }) : syncWorkers(store, orca, project.id));
   }
   return atlasReady;
 }

@@ -71,12 +71,22 @@ function githubIssueV1Metadata(projectId: string, source: string, sourceId: stri
   };
 }
 
+function decodeEvent({ payload, envelopeMetadata, ...event }: EventRow): StoredEvent {
+  const metadata: GithubIssueEventMetadata = envelopeMetadata === null
+    ? githubIssueV1Metadata(event.projectId, event.source, event.sourceId, event.occurredAt)
+    : JSON.parse(envelopeMetadata);
+  return { ...event, ...metadata, payload: JSON.parse(payload) };
+}
+
 const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS manifestHash,
   approval_id AS approvalId, state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
 const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS eventId, t.source, t.source_id AS sourceId,
   t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.lane, w.state, w.worktree, w.evidence,
   w.lookup_error AS lookupError, w.starting_at AS startingAt, w.launch_pid AS launchPid
   FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
+const eventSelect = `SELECT id, project_id AS projectId, source, source_id AS sourceId, occurred_at AS occurredAt,
+  received_at AS receivedAt, payload, envelope_metadata AS envelopeMetadata FROM events`;
+const holdsWorkerSlot = (worker: WorkerRun) => ["starting", "running", "unknown"].includes(worker.state);
 
 export function defaultDatabasePath(): string {
   const current = join(homedir(), ".pod", "pod.sqlite");
@@ -84,7 +94,7 @@ export function defaultDatabasePath(): string {
   return process.env.POD_DB ?? process.env.FLEET_DB ?? (existsSync(current) || !existsSync(legacy) ? current : legacy);
 }
 
-const schemaVersion = 2;
+const schemaVersion = 3;
 
 function schemaState(db: Database) {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
@@ -194,7 +204,11 @@ export class Store {
       CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS task_refs (${taskRefSchema});
-      CREATE TABLE IF NOT EXISTS worker_runs (${workerSchema("task_refs")});`);
+      CREATE TABLE IF NOT EXISTS worker_runs (${workerSchema("task_refs")});
+      CREATE TABLE IF NOT EXISTS issue_triage (project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL,
+        source_id TEXT NOT NULL, owner INTEGER, write_pending INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(project_id, source, source_id));
+      CREATE UNIQUE INDEX IF NOT EXISTS issue_triage_owner ON issue_triage(project_id) WHERE owner IS NOT NULL;`);
       const columns = (table: string) => this.db.query<{ name: string; notnull: number }, []>(`PRAGMA table_info(${table})`).all();
       const addColumn = (table: string, name: string, type: string) => {
         if (columns(table).some(column => column.name === name)) return false;
@@ -486,30 +500,77 @@ export class Store {
       const record = this.project(project);
       if (!record) throw new Error(`Unknown project: ${project}`);
       if (record.state === "paused" || record.state === "archived") throw new Error("Paused or archived projects cannot ingest events");
-      const insert = this.db.query(`INSERT INTO events
-        (id, project_id, source, source_id, occurred_at, received_at, payload, envelope_metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(project_id, source, source_id, occurred_at) DO UPDATE SET
-          payload=json_set(events.payload, '$.labels', json_extract(excluded.payload, '$.labels'))
-        WHERE json_type(events.payload, '$.labels') IS NULL AND json_type(excluded.payload, '$.labels')='array'`);
-      for (const issue of issues) {
-        const metadata = githubIssueV1Metadata(project, source, issue.sourceId, issue.updatedAt);
-        insert.run(crypto.randomUUID(), project, source, issue.sourceId, issue.updatedAt, new Date().toISOString(), JSON.stringify(issue), JSON.stringify(metadata));
-      }
+      for (const issue of issues) this.storeIssue(project, source, issue);
       if (cursor) this.db.query("INSERT INTO source_cursors VALUES (?, ?, ?) ON CONFLICT(project_id, source) DO UPDATE SET cursor=MAX(source_cursors.cursor, excluded.cursor)").run(project, source, cursor);
       this.audit("events.ingest", `${project}:${source}:${issues.length}`);
     })();
   }
+  private storeIssue(project: string, source: string, issue: { sourceId: string; updatedAt: string }, directRead = false) {
+    const conflict = directRead ? "payload=excluded.payload" : `
+      payload=json_set(events.payload, '$.labels', json_extract(excluded.payload, '$.labels'))
+      WHERE json_type(events.payload, '$.labels') IS NULL AND json_type(excluded.payload, '$.labels')='array'`;
+    const metadata = githubIssueV1Metadata(project, source, issue.sourceId, issue.updatedAt);
+    this.db.query(`INSERT INTO events (id, project_id, source, source_id, occurred_at, received_at, payload, envelope_metadata)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(project_id, source, source_id, occurred_at) DO UPDATE SET ${conflict}`)
+      .run(crypto.randomUUID(), project, source, issue.sourceId, issue.updatedAt, new Date().toISOString(), JSON.stringify(issue), JSON.stringify(metadata));
+  }
   events(project?: string): StoredEvent[] {
-    const sql = `SELECT id, project_id AS projectId, source, source_id AS sourceId, occurred_at AS occurredAt,
-      received_at AS receivedAt, payload, envelope_metadata AS envelopeMetadata FROM events`;
     const order = "ORDER BY received_at, rowid";
-    const rows = project ? this.db.query<EventRow, [string]>(`${sql} WHERE project_id=? ${order}`).all(project) : this.db.query<EventRow, []>(`${sql} ${order}`).all();
-    return rows.map(({ payload, envelopeMetadata, ...event }) => {
-      const metadata: GithubIssueEventMetadata = envelopeMetadata === null
-        ? githubIssueV1Metadata(event.projectId, event.source, event.sourceId, event.occurredAt)
-        : JSON.parse(envelopeMetadata);
-      return { ...event, ...metadata, payload: JSON.parse(payload) };
-    });
+    const rows = project ? this.db.query<EventRow, [string]>(`${eventSelect} WHERE project_id=? ${order}`).all(project)
+      : this.db.query<EventRow, []>(`${eventSelect} ${order}`).all();
+    return rows.map(decodeEvent);
+  }
+  issueTriage({ projectId, source, sourceId }: StoredEvent) {
+    return this.db.query<{ owner: number | null; writePending: number }, [string, string, string]>(`SELECT owner, write_pending AS writePending
+      FROM issue_triage WHERE project_id=? AND source=? AND source_id=?`).get(projectId, source, sourceId);
+  }
+  private triageOwner(projectId: string) {
+    return this.db.query<{ owner: number }, [string]>("SELECT owner FROM issue_triage WHERE project_id=? AND owner IS NOT NULL LIMIT 1").get(projectId)?.owner;
+  }
+  reapIssueTriage(projectId: string) {
+    const owner = this.triageOwner(projectId);
+    if (owner !== undefined && !processRunning(owner)) {
+      this.db.query("UPDATE issue_triage SET owner=NULL WHERE project_id=? AND owner=?").run(projectId, owner);
+    }
+  }
+  private latestIssue({ projectId, source, sourceId }: StoredEvent) {
+    return this.db.query<EventRow, [string, string, string]>(`${eventSelect} WHERE project_id=? AND source=? AND source_id=?
+      ORDER BY occurred_at DESC LIMIT 1`).get(projectId, source, sourceId);
+  }
+  private currentIssue(event: StoredEvent) {
+    const latest = this.latestIssue(event);
+    return latest?.id === event.id && JSON.stringify(JSON.parse(latest.payload)) === JSON.stringify(event.payload);
+  }
+  claimIssueTriage(project: Project, event: StoredEvent, deploymentId: string, limit: number, refresh: boolean) {
+    return this.db.transaction(() => {
+      if (this.dispatchError(project, deploymentId) || !this.currentIssue(event) || this.triageOwner(project.id) !== undefined) return false;
+      const { source, sourceId } = event;
+      const task = this.db.query("SELECT 1 FROM task_refs WHERE project_id=? AND source=? AND source_id=? AND retired=0").get(project.id, source, sourceId);
+      if (task || this.workers(project.id).filter(holdsWorkerSlot).length >= limit) return false;
+      const result = refresh ? this.db.query(`UPDATE issue_triage SET owner=?
+        WHERE project_id=? AND source=? AND source_id=? AND owner IS NULL AND write_pending=1`).run(process.pid, project.id, source, sourceId)
+        : this.db.query("INSERT OR IGNORE INTO issue_triage(project_id, source, source_id, owner) VALUES (?, ?, ?, ?)").run(project.id, source, sourceId, process.pid);
+      return result.changes === 1;
+    }).immediate();
+  }
+  beginTriageWrite(project: Project, event: StoredEvent, deploymentId: string) {
+    return this.db.transaction(() => {
+      if (this.dispatchError(project, deploymentId) || !this.currentIssue(event)) return false;
+      return this.db.query(`UPDATE issue_triage SET write_pending=1 WHERE project_id=? AND source=? AND source_id=? AND owner=?`)
+        .run(project.id, event.source, event.sourceId, process.pid).changes === 1;
+    }).immediate();
+  }
+  finishIssueTriage(event: StoredEvent, observed?: GithubIssue, writePending = false) {
+    const { projectId, source, sourceId } = event;
+    return this.db.transaction(() => {
+      const released = this.db.query("UPDATE issue_triage SET owner=NULL, write_pending=? WHERE project_id=? AND source=? AND source_id=? AND owner=?")
+        .run(Number(writePending), projectId, source, sourceId, process.pid);
+      if (!released.changes) return;
+      // Direct GitHub reads can observe changes within the same timestamp as Beat's event.
+      if (observed && this.project(projectId)?.state === "active") this.storeIssue(projectId, source, observed, true);
+      const latest = this.latestIssue(event);
+      return latest && decodeEvent(latest);
+    }).immediate();
   }
   workers(project?: string): WorkerRun[] {
     return project ? this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE t.project_id=? ORDER BY w.rowid`).all(project) : this.db.query<WorkerRun, []>(`${workerSelect} ORDER BY w.rowid`).all();
@@ -525,17 +586,22 @@ export class Store {
       this.audit("worker.retire", worker.id);
     }
   }
+  private dispatchError(project: Project, deploymentId?: string) {
+    const current = this.project(project.id);
+    if (current?.state !== "active" || current.manifest !== project.manifest) return `Dispatch requires an active deployment of ${project.id}`;
+    if (deploymentId && this.latestProvisioning(project.id)?.id !== deploymentId) return `Deployment changed for ${project.id}`;
+  }
   reserveWorker(project: Project, event: StoredEvent, runId: string, limit: number, lane = { name: "default", maxConcurrentWorkers: limit }, deploymentId?: string): { id: string; taskId: string | null; retryOf?: string } | undefined {
     return this.db.transaction(() => {
-      const current = this.project(project.id);
-      if (current?.state !== "active" || current.manifest !== project.manifest) throw new Error(`Dispatch requires an active deployment of ${project.id}`);
-      if (deploymentId && this.latestProvisioning(project.id)?.id !== deploymentId) throw new Error(`Deployment changed for ${project.id}`);
-      const latest = this.db.query<{ id: string }, [string, string, string]>(`SELECT id FROM events
-        WHERE project_id=? AND source=? AND source_id=? ORDER BY occurred_at DESC LIMIT 1`).get(project.id, event.source, event.sourceId);
-      if (latest?.id !== event.id) return;
+      const error = this.dispatchError(project, deploymentId);
+      if (error) throw new Error(error);
+      if (!this.currentIssue(event)) return;
+      const triage = this.issueTriage(event);
+      if (triage && (triage.owner !== null || triage.writePending)) return;
       const workers = this.workers(project.id);
-      const active = workers.filter(worker => ["starting", "running", "unknown"].includes(worker.state));
-      if (active.length >= limit || active.filter(worker => worker.lane === lane.name).length >= lane.maxConcurrentWorkers) return;
+      const active = workers.filter(holdsWorkerSlot);
+      const triaging = this.triageOwner(project.id) === undefined ? 0 : 1;
+      if (active.length + triaging >= limit || active.filter(worker => worker.lane === lane.name).length >= lane.maxConcurrentWorkers) return;
       const queued = workers.find(worker => worker.source === event.source && worker.sourceId === event.sourceId && worker.state === "queued" && worker.runId === runId && worker.lane === lane.name);
       if (queued) {
         this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL, launch_pending=0, launch_pid=NULL, starting_at=? WHERE id=?").run(Date.now(), queued.id);

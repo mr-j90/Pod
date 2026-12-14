@@ -2,8 +2,9 @@ import { resolve } from "node:path";
 import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } from "./checkout";
 import { githubRepository, githubSource, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
-import { activeLane, canReleaseWorker, laneResources, manifestHash, type DeploymentResources, type LaneResources, type Project, type Store, type WorkerRun } from "./store";
+import { activeLane, canReleaseWorker, laneResources, manifestHash, type DeploymentResources, type LaneResources, type Project, type Store, type StoredEvent, type WorkerRun } from "./store";
 import type { GithubIssue } from "./beat";
+import { classifyIssue, defaultTriage, laneLabel, sameIssueForTriage, type TriageOptions } from "./triage";
 
 type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findAcceptedBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
 
@@ -224,18 +225,79 @@ export function projectExecutionStatus(store: Store, project: Project) {
   return { lanes, ...(workerLookupErrors.length && { workerLookupErrors }), ...(stuckWorkers.length && { stuckWorkers }) };
 }
 
-function routeIssue(lanes: Lane[], issue: GithubIssue) {
+function routeIssue(lanes: Lane[], issue: GithubIssue, focused: boolean): { lane?: Lane; triage?: boolean } {
   const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : undefined;
+  const fallback = lanes.find(lane => lane.name === "default");
+  if (focused) {
+    if (!labels) return {};
+    const selected = lanes.find(lane => labels.includes(laneLabel(lane.name)));
+    if (selected) return { lane: selected };
+    if (labels.includes(laneLabel("default"))) return { lane: fallback };
+  }
+  const matches: Lane[] = [];
   for (const lane of lanes) {
     if (lane.name === "default" || (lane.titlePrefix && !issue.title.startsWith(lane.titlePrefix))) continue;
-    if (!lane.labels.length) return lane;
-    if (!labels) return;
-    if (lane.labels.some(label => labels.includes(label))) return lane;
+    if (lane.labels.length) {
+      if (!labels) return {};
+      if (!lane.labels.some(label => labels.includes(label))) continue;
+    }
+    if (!focused) return { lane };
+    matches.push(lane);
   }
-  return lanes.find(lane => lane.name === "default");
+  return { lane: matches[0] ?? fallback, triage: focused && matches.length !== 1 };
 }
 
-export async function dispatchIssues(store: Store, adapter: Adapter, id: string) {
+function eligibleIssue(issue: GithubIssue, prefix?: string) {
+  return issue.state === "open" && Number.isSafeInteger(issue.number) && issue.number > 0 && typeof issue.title === "string" &&
+    (!prefix || issue.title.startsWith(prefix));
+}
+
+function verifyTriageIssue(event: StoredEvent, issue: GithubIssue) {
+  if (issue?.sourceId !== event.sourceId || issue.number !== event.payload.number || !Array.isArray(issue.labels)) {
+    throw new Error("GitHub returned a different issue or omitted its labels");
+  }
+  return issue;
+}
+
+async function refreshTriageWrite(store: Store, triage: TriageOptions, repository: string, event: StoredEvent) {
+  let observed: GithubIssue;
+  try { observed = verifyTriageIssue(event, await triage.github.readIssue(repository, event.payload.number)); }
+  catch {
+    store.finishIssueTriage(event, undefined, true);
+    return;
+  }
+  return store.finishIssueTriage(event, observed);
+}
+
+async function tryTriage(store: Store, triage: TriageOptions, repository: string, lanes: Lane[], project: Project, event: StoredEvent, deploymentId: string) {
+  let fresh: GithubIssue | undefined;
+  let observed: GithubIssue | undefined;
+  let writePending = false;
+  const read = async () => verifyTriageIssue(event, await triage.github.readIssue(repository, event.payload.number));
+  try {
+    fresh = await read();
+    if (!sameIssueForTriage(event.payload, fresh)) {
+      observed = fresh;
+      return false;
+    }
+    const { label, comment } = await classifyIssue(triage, fresh, lanes);
+    if (!store.beginTriageWrite(project, event, deploymentId)) return false;
+    writePending = true;
+    observed = verifyTriageIssue(event, await triage.github.recordDecision(repository, fresh, label, comment));
+    return false;
+  } catch {
+    store.audit("issue.triage.failed", `${project.id}:${event.source}#${event.payload.number}`);
+    if (writePending) return false;
+    const latest = fresh && await read().catch(() => undefined);
+    if (latest && !sameIssueForTriage(event.payload, latest)) {
+      observed = latest;
+      return false;
+    }
+    return true;
+  } finally { store.finishIssueTriage(event, observed, writePending); }
+}
+
+export async function dispatchIssues(store: Store, adapter: Adapter, id: string, { triage = defaultTriage }: { triage?: TriageOptions } = {}) {
   const project = requireProject(store, id);
   const deployment = store.latestProvisioning(id);
   if (project.state !== "active" || deployment?.manifestHash !== manifestHash(project.manifest)) throw new Error(`Dispatch requires an active deployment of ${id}`);
@@ -245,6 +307,7 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
   const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
   const limit = projectWorkerLimit(spec.orchestrators, spec.execution?.maxConcurrentWorkers);
   const lanes = projectLanes(id, spec, orchestratorModel(spec.orchestrator?.model), limit);
+  const focused = lanes.some(lane => lane.focus !== undefined);
   const resources: DeploymentResources = JSON.parse(deployment.resources);
   if (spec.orchestrators === undefined && deployment.state !== "active") throw new Error(`Dispatch requires an active deployment of ${id}`);
   const workers = await syncWorkers(store, adapter, id);
@@ -259,17 +322,34 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
   }
   if (!bindings.size) return workers;
   await requireCapabilities(adapter, "ensureTask", "dispatchWorker");
-  const latest = new Map<string, ReturnType<Store["events"]>[number]>();
+  store.reapIssueTriage(id);
+  const latest = new Map<string, StoredEvent>();
   for (const event of store.events(id)) {
     if (event.source !== source) continue;
     if ((latest.get(event.sourceId)?.occurredAt ?? "") < event.occurredAt) latest.set(event.sourceId, event);
   }
   let failure: { error: unknown } | undefined;
-  for (const event of latest.values()) {
-    const issue = event.payload;
-    if (issue.state !== "open" || !Number.isSafeInteger(issue.number) || issue.number < 1 || typeof issue.title !== "string" || (prefix && !issue.title.startsWith(prefix))) continue;
+  let canTriage = true;
+  for (let event of latest.values()) {
+    if (!eligibleIssue(event.payload, prefix)) continue;
+    const attempt = store.issueTriage(event);
+    if (attempt?.owner != null) continue;
+    if (attempt?.writePending) {
+      if (!store.claimIssueTriage(project, event, deployment.id, limit, true)) continue;
+      const confirmed = await refreshTriageWrite(store, triage, repository, event);
+      if (!confirmed || !eligibleIssue(confirmed.payload, prefix)) continue;
+      event = confirmed;
+    }
     const assigned = queued.get(event.sourceId);
-    const lane = assigned === undefined ? routeIssue(lanes, issue) : lanes.find(lane => lane.name === assigned);
+    const issue = event.payload;
+    const route = assigned === undefined ? routeIssue(lanes, issue, focused) : { lane: lanes.find(lane => lane.name === assigned) };
+    if (route.triage && !attempt) {
+      if (!canTriage || !store.claimIssueTriage(project, event, deployment.id, limit, false)) continue;
+      canTriage = false;
+      const useFallback = await tryTriage(store, triage, repository, lanes, project, event, deployment.id);
+      if (!useFallback) continue;
+    }
+    const lane = route.lane;
     if (!lane) continue;
     const binding = bindings.get(lane.name);
     if (!binding) continue;
