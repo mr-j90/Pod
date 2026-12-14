@@ -34,6 +34,10 @@ export function githubRepository(value: unknown): value is string {
     !/\/\.\.?$/.test(value);
 }
 
+export function githubSource(repository: string) {
+  return `github:${repository.toLowerCase()}`;
+}
+
 export function defaultProject(repository: string, id = repository.split("/")[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project") {
   return parseManifest({
     apiVersion: "pod/v1alpha1", kind: "Project", metadata: { id, name: repository },
@@ -41,7 +45,7 @@ export function defaultProject(repository: string, id = repository.split("/")[1]
       reportsTo: "atlas",
       orchestrator: { template: "project-orchestrator", version: "0.1.0", provider: "codex" },
       beat: { enabled: true, pollingInterval: "1m", preferWebhooks: false },
-      integrations: { github: { repositories: [repository], credentialRef: "github-cli", issueTitlePrefix: "[pod-e2e]" } },
+      integrations: { github: { repositories: [repository.toLowerCase()], credentialRef: "github-cli", issueTitlePrefix: "[pod-e2e]" } },
       execution: { maxConcurrentWorkers: 1, requireReview: true },
       policies: { allowProductionDeploy: false, allowProtectedBranchMerge: false, allowCrossProjectAccess: false },
       lifecycle: { desiredState: "active" },
@@ -120,10 +124,14 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
 export function canUpdateLanes(previous: Project, project: Project) {
   const before = specFor(previous), after = specFor(project);
   const left = before.orchestrator, right = after.orchestrator;
+  const canonicalRepositories = (spec: ProjectSpec) => {
+    const repositories = spec.integrations?.github?.repositories;
+    return Array.isArray(repositories) ? repositories.map(repo => githubRepository(repo) ? repo.toLowerCase() : repo) : repositories;
+  };
   return (before.orchestrators !== undefined || after.orchestrators !== undefined) &&
     before.lifecycle?.desiredState === "active" && after.lifecycle?.desiredState === "active" &&
     left?.provider === right?.provider && left?.template === right?.template && left?.version === right?.version &&
-    JSON.stringify(before.integrations?.github?.repositories) === JSON.stringify(after.integrations?.github?.repositories);
+    JSON.stringify(canonicalRepositories(before)) === JSON.stringify(canonicalRepositories(after));
 }
 
 export function nextBeatPollAt(value: unknown, now = new Date()): string {

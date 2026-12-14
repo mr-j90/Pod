@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } from "./checkout";
-import { githubRepository, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, specFor, type Lane, type ProjectSpec } from "./core";
+import { githubRepository, githubSource, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
 import { activeLane, canReleaseWorker, laneResources, manifestHash, type DeploymentResources, type LaneResources, type Project, type Store, type WorkerRun } from "./store";
 import type { GithubIssue } from "./beat";
@@ -27,7 +27,7 @@ function repositoryFor(spec: ProjectSpec): string {
   if (!Array.isArray(repositories) || repositories.length !== 1 || !githubRepository(repositories[0])) {
     throw new OrcaAdapterError("unsupported", "Orca provisioning requires exactly one configured GitHub repository");
   }
-  return repositories[0];
+  return repositories[0].toLowerCase();
 }
 
 function requireProject(store: Store, id: string) {
@@ -240,13 +240,14 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
   if (project.state !== "active" || deployment?.manifestHash !== manifestHash(project.manifest)) throw new Error(`Dispatch requires an active deployment of ${id}`);
   const spec = specFor(project);
   const repository = repositoryFor(spec);
+  const source = githubSource(repository);
   const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
   const limit = projectWorkerLimit(spec.orchestrators, spec.execution?.maxConcurrentWorkers);
   const lanes = projectLanes(id, spec, orchestratorModel(spec.orchestrator?.model), limit);
   const resources: DeploymentResources = JSON.parse(deployment.resources);
   if (spec.orchestrators === undefined && deployment.state !== "active") throw new Error(`Dispatch requires an active deployment of ${id}`);
   const workers = await syncWorkers(store, adapter, id);
-  const queued = new Map(workers.filter(worker => worker.state === "queued" && worker.source === `github:${repository}`)
+  const queued = new Map(workers.filter(worker => worker.state === "queued" && worker.source === source)
     .map(worker => [worker.sourceId, worker.lane]));
   const bindings = new Map<string, ProjectResources>();
   for (const { name } of lanes) {
@@ -259,7 +260,7 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
   await requireCapabilities(adapter, "ensureTask", "dispatchWorker");
   const latest = new Map<string, ReturnType<Store["events"]>[number]>();
   for (const event of store.events(id)) {
-    if (event.source !== `github:${repository}`) continue;
+    if (event.source !== source) continue;
     if ((latest.get(event.sourceId)?.occurredAt ?? "") < event.occurredAt) latest.set(event.sourceId, event);
   }
   let failure: { error: unknown } | undefined;

@@ -39,7 +39,7 @@ export async function pollGithubIssues(options: GithubPollOptions): Promise<{ is
   const issues: GithubIssue[] = [];
   let latest = cursor ? Date.parse(cursor) : undefined;
   for (let page = 1; page <= 1000; page++) {
-    const url = new URL(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`);
+    const url = new URL(`https://api.github.com/repos/${encodeURIComponent(owner.toLowerCase())}/${encodeURIComponent(repo.toLowerCase())}/issues`);
     url.searchParams.set('state', 'all');
     url.searchParams.set('sort', 'updated');
     url.searchParams.set('direction', 'asc');

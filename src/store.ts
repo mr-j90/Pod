@@ -42,6 +42,8 @@ export function canReleaseWorker(worker: WorkerRun, now: number) {
 
 export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
 
+function canonicalSource(source: string) { return /^github:/i.test(source) ? source.toLowerCase() : source; }
+
 export function laneResources(resources: DeploymentResources, name: string): LaneResources {
   if (name === "default") return resources;
   return resources.lanes && Object.hasOwn(resources.lanes, name) ? resources.lanes[name]! : {};
@@ -386,11 +388,12 @@ export class Store {
   }
   dependencies() { return this.db.query<Dependency, []>("SELECT id, project_id AS projectId, depends_on AS dependsOn, description, state FROM dependencies ORDER BY project_id, depends_on, description").all(); }
   cursor(project: string, source: string): string | undefined {
-    const row = this.db.query("SELECT cursor FROM source_cursors WHERE project_id=? AND source=?").get(project, source);
+    const row = this.db.query("SELECT cursor FROM source_cursors WHERE project_id=? AND source=?").get(project, canonicalSource(source));
     if (typeof row === "object" && row !== null && "cursor" in row && typeof row.cursor === "string") return row.cursor;
     return undefined;
   }
   ingestIssues(project: string, source: string, issues: { sourceId: string; updatedAt: string }[], cursor: string | undefined) {
+    source = canonicalSource(source);
     this.db.transaction(() => {
       const record = this.project(project);
       if (!record) throw new Error(`Unknown project: ${project}`);

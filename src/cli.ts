@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { version } from "../package.json";
-import { readManifest, specFor } from "./core";
+import { githubRepository, githubSource, readManifest, specFor } from "./core";
 import { Store } from "./store";
 import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
@@ -99,17 +99,14 @@ export async function runCli(args = process.argv.slice(2)) {
               requireCount(4);
               const project = store.project(arg(2));
               if (!project) throw new Error(`Unknown project: ${arg(2)}`);
-              const manifest: unknown = JSON.parse(project.manifest);
-              const spec = typeof manifest === "object" && manifest !== null && "spec" in manifest ? manifest.spec : undefined;
-              const integrations = typeof spec === "object" && spec !== null && "integrations" in spec ? spec.integrations : undefined;
-              const github = typeof integrations === "object" && integrations !== null && "github" in integrations ? integrations.github : undefined;
-              const repos = typeof github === "object" && github !== null && "repositories" in github ? github.repositories : undefined;
-              if (!Array.isArray(repos) || !repos.includes(arg(3))) throw new Error("Repository is not configured for this project");
-              const parts = arg(3).split("/");
-              if (parts.length !== 2 || !parts[0] || !parts[1]) throw new Error("Repository must be owner/name");
+              const repository = arg(3);
+              if (!githubRepository(repository)) throw new Error("Repository must be owner/name");
+              const source = githubSource(repository);
+              const repos = specFor(project).integrations?.github?.repositories;
+              if (!Array.isArray(repos) || !repos.some(repo => githubRepository(repo) && githubSource(repo) === source)) throw new Error("Repository is not configured for this project");
+              const [owner, repo] = repository.toLowerCase().split("/");
               if (project.state === "paused" || project.state === "archived") throw new Error("Paused or archived projects cannot be polled");
-              const source = `github:${arg(3)}`;
-              const result = await pollGithubIssues({ owner: parts[0], repo: parts[1], token: process.env.GITHUB_TOKEN, cursor: store.cursor(project.id, source) });
+              const result = await pollGithubIssues({ owner, repo, token: process.env.GITHUB_TOKEN, cursor: store.cursor(project.id, source) });
               store.ingestIssues(project.id, source, result.issues, result.cursor);
               output({ project: project.id, source, detected: result.issues.length, cursor: result.cursor }); break;
             }

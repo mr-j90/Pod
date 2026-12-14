@@ -1,5 +1,5 @@
 import { pollGithubIssues } from "./beat";
-import { nextBeatPollAt } from "./core";
+import { githubRepository, githubSource, nextBeatPollAt } from "./core";
 import { Store } from "./store";
 
 type Poller = typeof pollGithubIssues;
@@ -17,11 +17,11 @@ export async function tick(store: Store, options: { now?: Date; poll?: Poller; t
     try { nextAt = nextBeatPollAt(beat.pollingInterval, now); }
     catch { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid polling interval" }); continue; }
     for (const repo of github.repositories) {
-      if (typeof repo !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid repository" }); continue; }
-      const source = `github:${repo}`;
+      if (!githubRepository(repo)) { results.push({ projectId: project.id, source: "configuration", status: "failed", error: "Invalid repository" }); continue; }
+      const source = githubSource(repo);
       const row = store.db.query("SELECT next_at AS nextAt FROM beat_schedule WHERE project_id=? AND source=?").get(project.id, source);
       if (typeof row === "object" && row !== null && "nextAt" in row && typeof row.nextAt === "string" && row.nextAt > now.toISOString()) continue;
-      const [owner, name] = repo.split("/");
+      const [owner, name] = repo.toLowerCase().split("/");
       if (!owner || !name) continue;
       try {
         const result = await poll({ owner, repo: name, token: options.token, cursor: store.cursor(project.id, source) });
