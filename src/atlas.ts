@@ -5,7 +5,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import type { OrcaAdapter } from './orca';
 import { requireCapabilities } from './orchestrator';
-import { Store } from './store';
+import { Store, offerWaitMs } from './store';
 
 const atlas = {
   name: 'Atlas',
@@ -66,34 +66,28 @@ export function atlasMcpUrl(store: Store) {
 
 const atlasNext = 'Open Atlas in Orca and tell it “add owner/repo”.';
 
-export async function requestAtlas(store: Store, orca: Pick<OrcaAdapter, 'localBots' | 'requestBotOffer'>) {
+export async function requestAtlas(store: Store, orca: Pick<OrcaAdapter, 'localBots' | 'assertBotNameAvailable' | 'findAcceptedBot' | 'requestBotOffer'>) {
   const current = store.atlasStatus();
   if (current?.state === 'active') return atlasNext;
-  if (current?.chat) return atlasCardNext(current.chat);
-  const deployment = store.beginAtlasDeployment(atlasMcpUrl(store));
-  if (deployment.state === 'active') return atlasNext;
-  const bot = deployment.bot ?? undefined;
-  try {
-    const roster = await orca.localBots();
-    const exists = roster.some(bot => bot.name.toLowerCase() === 'atlas');
-    const recipient = exists || bot ? undefined : (roster.find(bot => bot.name === 'pod-pod') ?? roster[0])?.name;
-    if (recipient) {
-      const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-      const command = `POD_DB=${quote(resolve(store.path))} ${quote(process.execPath)} ${quote(resolve(import.meta.dir, 'cli.ts'))} atlas deploy`;
-      try { await orca.requestBotOffer(recipient, command); }
-      catch (error) {
-        store.saveAtlasDeployment(bot, 'degraded', error instanceof Error ? error.message : String(error));
-        return `Open the ${recipient} chat in Orca and ask it to run ${command}. Accept the Atlas card there.`;
-      }
-    }
-    store.saveAtlasDeployment(bot, 'awaiting_owner_acceptance', undefined, recipient);
-    if (recipient) return atlasCardNext(recipient);
-    if (exists) return `Pod is connecting Atlas. ${atlasNext}`;
-    return 'Create a Codex bot named Atlas in Orca. Pod will connect it automatically. Then tell Atlas “add owner/repo”.';
-  } catch (error) {
-    store.saveAtlasDeployment(bot, 'degraded', error instanceof Error ? error.message : String(error));
-    throw error;
+  const now = Date.now();
+  if (current?.chat && (current.handoffAt ?? -Infinity) > now - offerWaitMs) return atlasCardNext(current.chat);
+  const roster = await orca.localBots();
+  if (await orca.findAcceptedBot(current?.bot, roster)) return `Pod is connecting Atlas. ${atlasNext}`;
+  orca.assertBotNameAvailable(atlas.name, roster);
+  if ((current?.bot?.offer?.offeredAt ?? -Infinity) > now - offerWaitMs) {
+    return current?.chat ? atlasCardNext(current.chat) : 'Accept the Atlas card in the Orca chat where it was posted.';
   }
+
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const command = `POD_DB=${quote(resolve(store.path))} ${quote(process.execPath)} ${quote(resolve(import.meta.dir, 'cli.ts'))} atlas deploy`;
+  const recipient = (roster.find(bot => bot.name === 'pod-pod') ?? roster[0])?.name;
+  if (!recipient) return `Create a Codex bot named Pod Setup in Orca and ask it to run ${command}. Accept the Atlas card in that chat.`;
+  if (!store.claimAtlasHandoff(atlasMcpUrl(store), recipient, now)) return atlasCardNext(store.atlasStatus()?.chat ?? recipient);
+  try { await orca.requestBotOffer(recipient, command); }
+  catch {
+    return `Open the ${recipient} chat in Orca and ask it to run ${command}. Accept the Atlas card there.`;
+  }
+  return atlasCardNext(recipient);
 }
 
 function atlasCardNext(chat: string) {
@@ -119,7 +113,7 @@ export async function deployAtlas(store: Store, orca: Pick<OrcaAdapter, 'discove
   }
 }
 
-export async function reconcileAtlas(store: Store, orca: Pick<OrcaAdapter, 'findBot' | 'ensureBotTool'>, refreshTool = false) {
+export async function reconcileAtlas(store: Store, orca: Pick<OrcaAdapter, 'findAcceptedBot' | 'ensureBotTool'>, refreshTool = false) {
   const current = store.atlasStatus();
   if (!current) return;
   const command = [process.execPath, resolve(import.meta.dir, 'cli.ts'), 'atlas', 'mcp', resolve(store.path)];
@@ -130,16 +124,16 @@ export async function reconcileAtlas(store: Store, orca: Pick<OrcaAdapter, 'find
     }
     return;
   }
-  const bot = await orca.findBot(atlas.name, undefined, current.bot?.state === 'active' ? current.bot.id : undefined);
-  if (!bot) return;
-  const deployment = store.beginAtlasDeployment(current.mcpUrl);
+  const bot = await orca.findAcceptedBot(current.bot);
+  if (!bot || !current.bot?.offer) return;
+  const deployment = store.beginAtlasDeployment(current.mcpUrl, current.bot.offer.purpose);
   if (deployment.state === 'active') return;
   try {
     ensureAtlasToken(store.path);
-    await orca.ensureBotTool(bot.id, 'pod', command, () => store.saveAtlasDeployment(bot));
+    await orca.ensureBotTool(bot.id, 'pod', command);
     store.saveAtlasDeployment(bot, 'active');
   } catch (error) {
-    store.saveAtlasDeployment(bot, 'degraded', error instanceof Error ? error.message : String(error));
+    store.saveAtlasDeployment(current.bot, 'degraded', error instanceof Error ? error.message : String(error));
     throw error;
   }
 }

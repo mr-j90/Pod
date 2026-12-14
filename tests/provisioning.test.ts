@@ -8,7 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startGateway } from "../src/gateway";
 import { OrcaAdapter } from "../src/orca";
-import { serviceCycle } from "../src/service";
+import { serviceCycle, serviceSettings, serviceStatus } from "../src/service";
 import { Store } from "../src/store";
 import type { OrcaFixture } from "./fixtures/provisioning/orca";
 import { prepareCheckout } from "./fixtures/provisioning/checkout";
@@ -191,14 +191,15 @@ test("the service CLI keeps its gateway available and reconnects Atlas on an int
     expect(origin).toBeDefined();
     expect(await (await fetch(`${origin}/v1/health`)).json()).toEqual({ ok: true });
 
-    f.store.beginAtlasDeployment(`${origin}/mcp`);
-    f.store.saveAtlasDeployment(undefined, "awaiting_owner_acceptance");
+    const settings = { ...serviceSettings(f.store, { home: f.home }), origin, port: Number(new URL(origin).port) };
+    expect(await serviceStatus(settings, async () => ({ ok: true, output: "state = running" }))).toMatchObject({ healthy: true });
     expect(f.store.activeAtlas()).toBeNull();
-    f.save({ ...f.state(), bots: [{ id: "owner-atlas", name: "Atlas", specialty: "Coordinate Pod" }] });
+    f.json(["atlas", "deploy"], { POD_ATLAS_MCP_URL: `${origin}/mcp`, ORCA_AGENT_SESSION_ID: "setup" });
+    f.accept("Atlas");
     const deadline = Date.now() + 6500;
     while (!f.store.activeAtlas() && Date.now() < deadline) await Bun.sleep(50);
-    expect(f.store.activeAtlas()?.bot.id).toBe("owner-atlas");
-    expect(f.state().tools).toEqual([{ botId: "owner-atlas", name: "pod", source: expect.stringContaining("atlas mcp") }]);
+    expect(f.store.activeAtlas()?.bot.id).toBe("bot-1");
+    expect(f.state().tools).toEqual([{ botId: "bot-1", name: "pod", source: expect.stringContaining("atlas mcp") }]);
   } finally {
     child.kill();
     await exited;

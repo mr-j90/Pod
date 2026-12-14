@@ -23,7 +23,7 @@ function fixture() {
   const calls: string[] = [];
   const tasks: { title: string; spec: string }[] = [];
   let finished = false;
-  const adapter: Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "findBot" | "ensurePersistentBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus"> = {
+  const adapter: Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "findAcceptedBot" | "ensurePersistentBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus"> = {
     async discoverCapabilities() {
       calls.push("discover");
       return { adapter: { health: true, discoverCapabilities: true, listProjects: true, provisionProject: true, ensureBot: true, invokeBot: false, ensureTask: true, dispatchWorker: true, ensureAutomation: false, getExecutionStatus: true, cancelExecution: false }, runtimeCapabilities: [], appVersion: undefined };
@@ -33,7 +33,7 @@ function fixture() {
       save({ repoId: "repo" });
       return { repoId: "repo", runId: "run", caller: "coordinator" };
     },
-    async findBot(name) { calls.push("roster"); return { name, id: "bot", state: "active" }; },
+    async findAcceptedBot() { calls.push("roster"); return { name: "pod-a", id: "bot", state: "active" }; },
     async ensurePersistentBot({ name }) { calls.push("bot"); return { name, receipt: "card", state: "awaiting_owner_acceptance" }; },
     async ensureTask(_, input) { calls.push("task"); tasks.push(input); return `task-${tasks.length}`; },
     async dispatchWorker(_, taskId) { calls.push("dispatch"); return { dispatchId: `dispatch-${taskId}`, worktree: "/worker" }; },

@@ -1,16 +1,28 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { OrcaAdapter } from "../src/orca";
 import { startGateway } from "../src/gateway";
+import { deployProject } from "../src/orchestrator";
+import { readManifest } from "../src/core";
 import { Store } from "../src/store";
 import { serviceCycle, up, down, serviceStatus, serviceSettings } from "../src/service";
-import { readAtlasToken } from "../src/atlas";
+import { deployAtlas, requestAtlas, readAtlasToken } from "../src/atlas";
 import { prepareCheckout } from "./fixtures/provisioning/checkout";
 
 const fixtureOrca = resolve("tests/fixtures/provisioning/orca.ts");
 const response = (result: object) => JSON.stringify({ ok: true, result });
+const noIssues = { poll: async () => ({ issues: [] }) };
+const missing = { ok: false, output: "Could not find service" };
+const running = { ok: true, output: "state = running" };
+const ephemeral = () => Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ ok: true }) });
+async function unusedSettings(store: Store, home: string, path = "/usr/bin") {
+  const listener = ephemeral();
+  const { port } = listener;
+  await listener.stop(true);
+  return { ...serviceSettings(store, { home, path, orcaCommand: fixtureOrca }), origin: `http://127.0.0.1:${port}`, port };
+}
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), "pod-onboarding-"));
@@ -35,7 +47,7 @@ function fixture() {
       case "bot chats": return response({ chats: [{ id: "atlas-home", home: true, homeOf: "owner" }] });
       case "bot create":
         expect(args).toContain("--offer");
-        expect(chat).toBe("atlas-home");
+        if (flag("--name") !== "Atlas") expect([undefined, "atlas-home"]).toContain(chat);
         offers.set(flag("--name"), flag("--purpose"));
         return response({ offered: true, message: "Owner card posted" });
       case "repo list": return response({ repos: [] });
@@ -62,7 +74,7 @@ function fixture() {
 test("up installs one private login service, repairs it and requests the Atlas card once", async () => {
   const f = fixture();
   const path = `${join(f.home, ".bun/bin")}:/usr/bin`;
-  const settings = serviceSettings(f.store, { home: f.home, path, orcaCommand: fixtureOrca });
+  const settings = await unusedSettings(f.store, f.home, path);
   let state: "missing" | "running" | "stopped" = "missing";
   const calls: string[] = [];
   const launchctl = async (args: string[]) => {
@@ -107,24 +119,212 @@ test("up installs one private login service, repairs it and requests the Atlas c
   } finally { f.close(); }
 });
 
-test("with no existing bot, up gives a single Orca UI step and the service binds Atlas after creation", async () => {
+test("with no existing bot, up explains how to post an Atlas card from a setup bot", async () => {
   const f = fixture();
-  const settings = serviceSettings(f.store, { home: f.home, path: "/usr/bin", orcaCommand: fixtureOrca });
-  const launchctl = async ([verb]: string[]) => verb === "print" ? { ok: false, output: "Could not find service" } : { ok: true, output: "" };
+  const settings = await unusedSettings(f.store, f.home);
+  const launchctl = async ([verb]: string[]) => verb === "print" ? missing : running;
   const attached: string[] = [];
   f.orca.ensureBotTool = async id => { attached.push(id); };
   try {
-    expect(await up(f.store, f.orca, settings, launchctl)).toMatchObject({ next: expect.stringMatching(/create.*Atlas.*Orca/i) });
-    expect(readFileSync(join(f.home, process.env.SHELL?.endsWith("/bash") ? ".bash_profile" : ".zprofile"), "utf8")).toContain(".bun/bin");
+    expect(await up(f.store, f.orca, settings, launchctl)).toMatchObject({ next: expect.stringMatching(/create.*Pod Setup.*Orca.*atlas deploy/i) });
     expect(f.mutations()).toEqual([]);
-    await serviceCycle(f.store, f.orca);
+    f.bots.push({ name: "Pod Setup", id: "setup" });
+    await deployAtlas(f.store, f.orca, false);
+    await serviceCycle(f.store, f.orca, noIssues);
     expect(attached).toEqual([]);
-    f.bots.push({ name: "Atlas", id: "owner-atlas" });
-    await serviceCycle(f.store, f.orca);
-    await serviceCycle(f.store, f.orca);
+    f.bots.push({ name: "Atlas", id: "owner-atlas", specialty: f.offers.get("Atlas") });
+    await serviceCycle(f.store, f.orca, noIssues);
+    await serviceCycle(f.store, f.orca, noIssues);
     expect(f.store.activeAtlas()?.bot.id).toBe("owner-atlas");
     expect(attached).toEqual(["owner-atlas"]);
   } finally { f.close(); }
+});
+
+test("an unrelated Atlas name collision reports what to do and cannot attach the Pod tool", async () => {
+  const f = fixture();
+  const tools: string[] = [];
+  f.orca.ensureBotTool = async id => { tools.push(id); };
+  try {
+    f.bots.push({ name: "Atlas", id: "unrelated", specialty: "Unrelated purpose" });
+    await expect(deployAtlas(f.store, f.orca, false)).rejects.toThrow(/rename.*Atlas/i);
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.activeAtlas()).toBeNull();
+    expect(tools).toEqual([]);
+    expect(f.mutations()).toEqual([]);
+  } finally { f.close(); }
+});
+
+test("Atlas ignores matching markers on bots whose IDs predate the offer", async () => {
+  const f = fixture();
+  const tools: string[] = [];
+  f.orca.ensureBotTool = async id => { tools.push(id); };
+  try {
+    f.bots.push({ name: "Existing", id: "preexisting" });
+    await deployAtlas(f.store, f.orca, false);
+    const specialty = f.offers.get("Atlas")!;
+    f.bots.splice(0, 1, { id: "preexisting", name: "Atlas", specialty });
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.activeAtlas()).toBeNull();
+    expect(tools).toEqual([]);
+    f.bots[0].id = "accepted";
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.activeAtlas()?.bot.id).toBe("accepted");
+    expect(tools).toEqual(["accepted"]);
+  } finally { f.close(); }
+});
+
+test("an Atlas recipient can post the card while pod up is sending its handoff", async () => {
+  const f = fixture();
+  try {
+    f.bots.push({ name: "pod-pod", id: "recipient" });
+    let handoffs = 0;
+    f.orca.requestBotOffer = async () => {
+      handoffs++;
+      await deployAtlas(f.store, f.orca, false);
+      return {};
+    };
+    await requestAtlas(f.store, f.orca);
+    expect(f.mutations()).toEqual(["bot create"]);
+    expect(f.store.atlasStatus()?.bot?.state).toBe("awaiting_owner_acceptance");
+    await requestAtlas(f.store, f.orca);
+    expect(handoffs).toBe(1);
+  } finally { f.close(); }
+});
+
+test("pod up retries a handoff after the waiting window if the recipient never posted a card", async () => {
+  const f = fixture();
+  try {
+    setSystemTime(new Date("2026-12-14T00:00:00Z"));
+    f.bots.push({ name: "pod-pod", id: "recipient" });
+    await requestAtlas(f.store, f.orca);
+    await requestAtlas(f.store, f.orca);
+    expect(f.mutations()).toEqual(["orchestration send"]);
+    setSystemTime(new Date("2026-12-14T00:06:00Z"));
+    await requestAtlas(f.store, f.orca);
+    expect(f.mutations()).toEqual(["orchestration send", "orchestration send"]);
+  } finally { setSystemTime(); f.close(); }
+});
+
+test("a later pod up can re-offer Atlas after the first card is declined", async () => {
+  const f = fixture();
+  try {
+    setSystemTime(new Date("2026-12-14T00:00:00Z"));
+    f.bots.push({ name: "pod-pod", id: "recipient" });
+    f.orca.requestBotOffer = async () => {
+      await deployAtlas(f.store, f.orca, false);
+      return {};
+    };
+    await requestAtlas(f.store, f.orca);
+    const stale = f.offers.get("Atlas");
+    f.offers.delete("Atlas");
+    setSystemTime(new Date("2026-12-14T00:06:00Z"));
+    await requestAtlas(f.store, f.orca);
+    expect(f.mutations()).toEqual(["bot create", "bot create"]);
+    expect(f.offers.get("Atlas")).not.toBe(stale);
+    f.bots.push({ name: "Atlas", id: "stale-acceptance", specialty: stale });
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.activeAtlas()).toBeNull();
+  } finally { setSystemTime(); f.close(); }
+});
+
+test("a project bot ID from before the offer cannot provision even with the matching purpose", async () => {
+  const f = fixture();
+  try {
+    f.store.register(readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")));
+    const repoPath = prepareCheckout(join(f.home, "alpha"), "fixtures/alpha");
+    f.bots.push({ id: "preexisting", name: "Existing" });
+    await deployProject(f.store, f.orca, "alpha", { repoPath });
+    f.bots.splice(0, 1, { id: "preexisting", name: "pod-alpha", specialty: f.offers.get("pod-alpha") });
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.project("alpha")?.state).toBe("awaiting_owner_acceptance");
+    expect(f.mutations()).toEqual(["bot create"]);
+    f.bots[0].id = "accepted";
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.project("alpha")?.state).toBe("active");
+  } finally { f.close(); }
+});
+
+test("repeating a declined project proposal after the waiting window replaces its marker", async () => {
+  const f = fixture();
+  try {
+    setSystemTime(new Date("2026-12-14T00:00:00Z"));
+    f.store.register(readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")));
+    const repoPath = prepareCheckout(join(f.home, "alpha"), "fixtures/alpha");
+    const propose = () => deployProject(f.store, f.orca, "alpha", { repoPath });
+    await propose();
+    const stale = f.offers.get("pod-alpha");
+    await propose();
+    expect(f.mutations()).toEqual(["bot create"]);
+
+    setSystemTime(new Date("2026-12-14T00:06:00Z"));
+    await propose();
+    const current = f.offers.get("pod-alpha");
+    expect(current).not.toBe(stale);
+    expect(f.mutations()).toEqual(["bot create", "bot create"]);
+    f.bots.push({ id: "stale", name: "pod-alpha", specialty: stale });
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.project("alpha")?.state).toBe("awaiting_owner_acceptance");
+    expect(f.mutations()).toEqual(["bot create", "bot create"]);
+    f.bots.splice(0, 1, { id: "fresh", name: "pod-alpha", specialty: current });
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.project("alpha")?.state).toBe("active");
+  } finally { setSystemTime(); f.close(); }
+});
+
+test("gateway readiness rejects an unrelated listener that returns HTTP 200 and ok true", async () => {
+  const f = fixture();
+  const other = ephemeral();
+  try {
+    const settings = { ...serviceSettings(f.store, { home: f.home }), origin: `http://127.0.0.1:${other.port}`, port: other.port! };
+    const launchctl = async () => running;
+    expect(await serviceStatus(settings, launchctl)).toMatchObject({ running: true, healthy: false, error: expect.stringMatching(/port.*in use/i) });
+    await expect(up(f.store, f.orca, settings, launchctl)).rejects.toThrow(/port.*in use/i);
+    expect(f.mutations()).toEqual([]);
+  } finally { await other.stop(true); f.close(); }
+});
+
+test("pod up appends an active PATH export when the login profile has only a commented one", async () => {
+  const f = fixture();
+  const settings = await unusedSettings(f.store, f.home);
+  const profile = join(f.home, process.env.SHELL?.endsWith("/bash") ? ".bash_profile" : ".zprofile");
+  const exportPath = `export PATH='${settings.bin}':"$PATH"`;
+  try {
+    writeFileSync(profile, `# ${exportPath}\n`);
+    const launchctl = async ([verb]: string[]) => verb === "print" ? missing : running;
+    await up(f.store, f.orca, settings, launchctl);
+    await up(f.store, f.orca, settings, launchctl);
+    expect(readFileSync(profile, "utf8").split("\n").filter(line => line === exportPath)).toEqual([exportPath]);
+  } finally { f.close(); }
+});
+
+test("the service frees a timed-out starting slot after reopening the database", async () => {
+  const f = fixture();
+  const now = new Date("2026-12-14T00:00:00Z");
+  try {
+    setSystemTime(now);
+    const project = { ...readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")), state: "active" as const };
+    f.store.register(project);
+    const { run } = f.store.beginDeployment(project);
+    f.store.saveProvisioning(run, { runId: "run-new", caller: "coordinator", repoId: "repo" }, "active");
+    f.store.ingestIssues("alpha", "github:fixtures/alpha", [
+      { sourceId: "1", number: 1, title: "First", state: "open", updatedAt: now.toISOString() },
+      { sourceId: "2", number: 2, title: "Second", state: "open", updatedAt: now.toISOString() },
+    ], undefined);
+    expect(f.store.reserveWorker(project, f.store.events("alpha")[0], "run-new", 1)).toBeDefined();
+    const store = new Store(f.store.path);
+    try {
+      let dispatched = 0;
+      f.orca.ensureTask = async (_, task) => task.title;
+      f.orca.dispatchWorker = async (_, taskId) => { dispatched++; return { dispatchId: taskId, worktree: join(f.home, "worker") }; };
+      f.orca.getExecutionStatus = async () => undefined;
+      await serviceCycle(store, f.orca, { ...noIssues, now });
+      expect(store.workers("alpha").map(row => row.state)).toEqual(["starting"]);
+      expect(dispatched).toBe(0);
+      await serviceCycle(store, f.orca, { ...noIssues, now: new Date("2026-12-14T00:20:00Z") });
+      expect(store.workers("alpha").map(row => [row.sourceId, row.state])).toEqual([["1", "failed"], ["2", "running"]]);
+      expect(dispatched).toBe(1);
+    } finally { store.close(); }
+  } finally { setSystemTime(); f.close(); }
 });
 
 test("Atlas asks for one card, and only the service provisions its accepted bot and dispatches on schedule", async () => {

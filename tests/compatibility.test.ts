@@ -114,7 +114,7 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     } }, true);
     await serviceCycle(store, orca, { now: new Date(timestamp), poll: async () => { throw new Error("Beat should wait for the next interval"); } });
     expect(store.activeAtlas()?.bot.id).toBe(atlasId);
-    expect(store.provisioningRuns("pod")).toEqual([expect.objectContaining({ id: "provision-pod", state: "active", resources: JSON.stringify(resources) })]);
+    expect(store.provisioningRuns("pod")).toEqual([expect.objectContaining({ id: "provision-pod", state: "active", approvalId: "approved-pod", resources: JSON.stringify(resources) })]);
     expect(store.workers("pod").map(worker => [worker.dispatchId, worker.state])).toEqual([
       ["dispatch-legacy", "succeeded"], ["dispatch-task-new", "succeeded"],
     ]);
@@ -122,6 +122,8 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     expect(tool).toContain(resolve("src/cli.ts"));
     const portfolio = await fetch(`http://127.0.0.1:${server.port}/v1/portfolio/status`, { headers: { Authorization: `Bearer ${token}` } });
     expect(await portfolio.json()).toMatchObject({ projects: [{ id: "pod", state: "active", bot: { id: "pod-pod-id" }, workerStatus: { succeeded: 2 } }] });
+    expect(store.db.query("SELECT a.signature FROM provisioning_runs p JOIN approvals a ON a.id=p.approval_id").get()).toEqual({ signature: "legacy-project-signature" });
+    expect(store.db.query("SELECT a.signature FROM atlas_deployment d JOIN atlas_approvals a ON a.id=d.approval_id").get()).toEqual({ signature: "legacy-atlas-signature" });
     expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   } finally { await server.stop(true); store?.close(); rmSync(dir, { recursive: true, force: true }); }
 });

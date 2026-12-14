@@ -9,13 +9,13 @@ import type { Checkout } from "./checkout";
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
 type Dependency = { id: string; projectId: string; dependsOn: string; description: string; state: "open" | "resolved" };
-export type PersistentBot = { name: string } & (
+export type PersistentBot = { name: string; offer?: { purpose: string; rosterIds: string[]; offeredAt: number } } & (
   { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
 );
 export type ProjectBot = PersistentBot & { runId?: string };
 export type DeploymentResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; repoPath?: string; checkoutIdentity?: string; checkoutKey?: string };
-export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
-type AtlasDeployment = { state: ProvisioningRun["state"]; mcpUrl: string; bot: PersistentBot | null; error: string | null; chat: string | null };
+export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string | null; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
+type AtlasDeployment = { state: ProvisioningRun["state"] | "awaiting_approval"; mcpUrl: string; bot: PersistentBot | null; error: string | null; chat: string | null; handoffAt: number | null };
 type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: number | null };
 type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
@@ -36,7 +36,7 @@ function githubIssueV1Metadata(projectId: string, source: string, sourceId: stri
 }
 
 const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS manifestHash,
-  state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
+  approval_id AS approvalId, state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
 const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS eventId, t.source, t.source_id AS sourceId,
   t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.state, w.worktree, w.evidence
   FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
@@ -50,7 +50,9 @@ function defaultDatabasePath(): string {
 const deploymentColumns = "id, project_id, manifest_hash, state, resources, error, owner, updated_at";
 const deploymentSchema = "id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), manifest_hash TEXT NOT NULL, state TEXT NOT NULL, resources TEXT NOT NULL, error TEXT, owner INTEGER NOT NULL, updated_at TEXT NOT NULL";
 const atlasColumns = "singleton, state, mcp_url, bot, error, owner";
-const atlasSchema = "singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL, mcp_url TEXT NOT NULL, bot TEXT, error TEXT, owner INTEGER, chat TEXT";
+const atlasSchema = "singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL, mcp_url TEXT NOT NULL, bot TEXT, error TEXT, owner INTEGER, chat TEXT, handoff_at INTEGER";
+
+export const offerWaitMs = 5 * 60_000;
 
 function ownerRunning(pid: number) {
   try { process.kill(pid, 0); return true; }
@@ -70,24 +72,31 @@ export class Store {
       CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, source_id TEXT NOT NULL, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(project_id, source, source_id, occurred_at));
       CREATE TABLE IF NOT EXISTS source_cursors (project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(project_id, source));
-      CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema});
-      CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema});
+      CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
+      CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
-      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT);`);
-      const columns = (table: string) => this.db.query<{ name: string }, []>(`PRAGMA table_info(${table})`).all().map(column => column.name);
-      if (!columns("messages").includes("attempts")) this.db.exec("ALTER TABLE messages ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
-      for (const [table, schema, fields] of [
-        ["provisioning_runs", deploymentSchema, deploymentColumns],
-        ["atlas_deployment", atlasSchema, atlasColumns],
+      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER);`);
+      const columns = (table: string) => this.db.query<{ name: string; notnull: number }, []>(`PRAGMA table_info(${table})`).all();
+      const addColumn = (table: string, name: string, type: string) => {
+        if (!columns(table).some(column => column.name === name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+      };
+      addColumn("messages", "attempts", "INTEGER NOT NULL DEFAULT 0");
+      addColumn("events", "envelope_metadata", "TEXT");
+      addColumn("worker_runs", "starting_at", "INTEGER");
+      for (const [table, schema, fields, approvalTable] of [
+        ["provisioning_runs", deploymentSchema, deploymentColumns, "approvals"],
+        ["atlas_deployment", atlasSchema, atlasColumns, "atlas_approvals"],
       ]) {
-        if (!columns(table).includes("approval_id")) continue;
-        this.db.exec(`CREATE TABLE ${table}_new (${schema});
-          INSERT INTO ${table}_new (${fields}) SELECT ${fields} FROM ${table} ORDER BY rowid;
+        if (!columns(table).find(column => column.name === "approval_id")?.notnull) {
+          addColumn(table, "approval_id", "TEXT");
+          continue;
+        }
+        this.db.exec(`CREATE TABLE ${table}_new (${schema}, approval_id TEXT REFERENCES ${approvalTable}(id));
+          INSERT INTO ${table}_new (${fields}, approval_id) SELECT ${fields}, approval_id FROM ${table} ORDER BY rowid;
           DROP TABLE ${table};
           ALTER TABLE ${table}_new RENAME TO ${table};`);
-        if (table === "atlas_deployment") this.db.exec("UPDATE atlas_deployment SET state='awaiting_owner_acceptance' WHERE state='awaiting_approval'");
       }
-      if (!columns("events").includes("envelope_metadata")) this.db.exec("ALTER TABLE events ADD COLUMN envelope_metadata TEXT");
+      addColumn("atlas_deployment", "handoff_at", "INTEGER");
     }).immediate();
   }
   close() { this.db.close(); }
@@ -122,7 +131,7 @@ export class Store {
   provisioningRuns(project: string) {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC`).all(project);
   }
-  beginDeployment(project: Project, checkout?: Checkout) {
+  beginDeployment(project: Project, checkout?: Checkout, acceptedOffer?: string) {
     return this.db.transaction(() => {
       const current = this.project(project.id);
       const hash = manifestHash(project.manifest);
@@ -130,6 +139,7 @@ export class Store {
       if (current.state === "paused" || current.state === "archived") throw new Error(`Cannot deploy ${current.state} project ${project.id}`);
       const latest = this.provisioningRuns(project.id)[0];
       const resources: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
+      if (acceptedOffer && resources.bot?.offer?.purpose !== acceptedOffer) throw new Error("The project offer has changed");
       const replacement = checkout && resources.repoPath === checkout.path && resources.checkoutIdentity &&
         resources.checkoutIdentity !== checkout.identity;
       if (resources.repoPath && checkout && resources.repoPath !== checkout.path) throw new Error("Deployment uses a different checkout");
@@ -166,23 +176,37 @@ export class Store {
     }).immediate();
   }
   private atlasRow() {
-    return this.db.query<AtlasRow, []>("SELECT state, mcp_url AS mcpUrl, bot, error, owner, chat FROM atlas_deployment WHERE singleton=1").get();
+    return this.db.query<AtlasRow, []>("SELECT state, mcp_url AS mcpUrl, bot, error, owner, chat, handoff_at AS handoffAt FROM atlas_deployment WHERE singleton=1").get();
   }
   atlasStatus(): AtlasDeployment | null {
     const row = this.atlasRow();
     if (!row) return null;
-    const { state, mcpUrl, bot, error, chat } = row;
-    return { state, mcpUrl, bot: bot === null ? null : JSON.parse(bot), error, chat };
+    const { state, mcpUrl, bot, error, chat, handoffAt } = row;
+    return { state, mcpUrl, bot: bot === null ? null : JSON.parse(bot), error, chat, handoffAt };
   }
   activeAtlas() {
     const atlas = this.atlasStatus();
     if (atlas?.state !== "active" || atlas.bot?.state !== "active") return null;
     return { ...atlas, bot: atlas.bot };
   }
-  beginAtlasDeployment(mcpUrl: string): AtlasDeployment {
+  claimAtlasHandoff(mcpUrl: string, chat: string, now: number) {
+    return this.db.transaction(() => {
+      const row = this.atlasRow();
+      if (row?.state === "provisioning" && row.owner !== null && ownerRunning(row.owner)) return false;
+      const current = this.atlasStatus();
+      if (current?.state === "active" || (current?.handoffAt ?? -Infinity) > now - offerWaitMs ||
+          (current?.bot?.offer?.offeredAt ?? -Infinity) > now - offerWaitMs) return false;
+      this.db.query(`INSERT INTO atlas_deployment (singleton, state, mcp_url, chat, handoff_at)
+        VALUES (1, 'awaiting_owner_acceptance', ?, ?, ?)
+        ON CONFLICT(singleton) DO UPDATE SET chat=excluded.chat, handoff_at=excluded.handoff_at`).run(mcpUrl, chat, now);
+      return true;
+    }).immediate();
+  }
+  beginAtlasDeployment(mcpUrl: string, acceptedOffer?: string): AtlasDeployment {
     return this.db.transaction(() => {
       const current = this.atlasRow();
       if (current?.state === "active") return this.atlasStatus()!;
+      if (acceptedOffer && this.atlasStatus()?.bot?.offer?.purpose !== acceptedOffer) throw new Error("The Atlas offer has changed");
       if (current?.state === "provisioning" && current.owner !== null && ownerRunning(current.owner)) throw new Error("Atlas is already provisioning");
       this.db.query(`INSERT INTO atlas_deployment (singleton, state, mcp_url, owner) VALUES (1, 'provisioning', ?, ?)
         ON CONFLICT(singleton) DO UPDATE SET state='provisioning', error=NULL, owner=excluded.owner`).run(mcpUrl, process.pid);
@@ -190,10 +214,10 @@ export class Store {
       return this.atlasStatus()!;
     }).immediate();
   }
-  saveAtlasDeployment(bot: PersistentBot | undefined, state: ProvisioningRun["state"] = "provisioning", error?: string, chat?: string) {
+  saveAtlasDeployment(bot: PersistentBot | undefined, state: ProvisioningRun["state"] = "provisioning", error?: string) {
     return this.db.transaction(() => {
-      const result = this.db.query("UPDATE atlas_deployment SET bot=?, state=?, error=?, owner=?, chat=COALESCE(?, chat) WHERE singleton=1 AND state='provisioning' AND owner=?")
-        .run(bot ? JSON.stringify(bot) : null, state, error ?? null, state === "provisioning" ? process.pid : null, chat ?? null, process.pid);
+      const result = this.db.query("UPDATE atlas_deployment SET bot=?, state=?, error=?, owner=? WHERE singleton=1 AND state='provisioning' AND owner=?")
+        .run(bot ? JSON.stringify(bot) : null, state, error ?? null, state === "provisioning" ? process.pid : null, process.pid);
       if (!result.changes) throw new Error("Atlas provisioning is no longer in progress");
       if (state !== "provisioning") this.audit(`atlas.deploy.${state}`, "Atlas");
       return this.atlasStatus()!;
@@ -304,7 +328,7 @@ export class Store {
       if (workers.filter(worker => ["starting", "running", "unknown"].includes(worker.state)).length >= limit) return;
       const queued = workers.find(worker => worker.source === event.source && worker.sourceId === event.sourceId && worker.state === "queued" && worker.runId === runId);
       if (queued) {
-        this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL WHERE id=?").run(queued.id);
+        this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL, starting_at=? WHERE id=?").run(Date.now(), queued.id);
         return { id: queued.id, taskId: queued.taskId, retryOf: queued.dispatchId ?? undefined };
       }
       const ref = crypto.randomUUID(), id = crypto.randomUUID();
@@ -313,10 +337,15 @@ export class Store {
           SELECT 1 FROM events newer WHERE newer.project_id=e.project_id AND newer.source=e.source AND newer.source_id=e.source_id AND newer.occurred_at>e.occurred_at
         ) ON CONFLICT(project_id, source, source_id) DO NOTHING`).run(ref, event.id, project.id);
       if (!inserted.changes) return;
-      this.db.query("INSERT INTO worker_runs(id, task_ref_id, run_id, state) VALUES (?, ?, ?, 'starting')").run(id, ref, runId);
+      this.db.query("INSERT INTO worker_runs(id, task_ref_id, run_id, state, starting_at) VALUES (?, ?, ?, 'starting', ?)").run(id, ref, runId, Date.now());
       this.audit("worker.reserve", id);
       return { id, taskId: null };
     }).immediate();
+  }
+  expireStartingWorkers(now: Date) {
+    const evidence = JSON.stringify({ error: "Worker startup timed out. Check Orca for an unrecorded dispatch before retrying this issue." });
+    this.db.query(`UPDATE worker_runs SET state='failed', evidence=? WHERE state='starting'
+      AND (starting_at IS NULL OR starting_at <= ?)`).run(evidence, now.getTime() - 10 * 60_000);
   }
   recordNativeTask(workerId: string, taskId: string) {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);

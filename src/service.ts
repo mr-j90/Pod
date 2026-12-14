@@ -3,8 +3,8 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlin
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { atlasMcpUrl, ensureAtlasToken, reconcileAtlas, requestAtlas } from "./atlas";
-import { startGateway } from "./gateway";
+import { atlasMcpUrl, ensureAtlasToken, readAtlasToken, reconcileAtlas, requestAtlas } from "./atlas";
+import { startGateway, gatewayHealthProof } from "./gateway";
 import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
 import { deployProject, dispatchIssues, syncWorkers } from "./orchestrator";
@@ -48,12 +48,28 @@ async function launchState(settings: Settings, run: Launchctl) {
   return { loaded: result.ok, running: result.ok && /^\s*state = running\s*$/m.test(result.output) };
 }
 
+function portConflict(port: number) {
+  return `Pod gateway port ${port} is in use by another listener. Stop that listener and run pod up again.`;
+}
+
+async function probeGateway(settings: Settings) {
+  const challenge = crypto.randomUUID();
+  try {
+    const response = await fetch(`${settings.origin}/v1/service/health?challenge=${challenge}`, {
+      proxy: false, redirect: 'manual', signal: AbortSignal.timeout(1000),
+    });
+    const token = readAtlasToken(settings.database);
+    if (token && response.ok && (await response.json())?.proof === gatewayHealthProof(token, challenge)) return { healthy: true };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ECONNREFUSED') return { healthy: false };
+  }
+  return { healthy: false, error: portConflict(settings.port) };
+}
+
 export async function serviceStatus(settings: Settings, run: Launchctl = launchctl) {
   const state = await launchState(settings, run);
-  const healthy = state.running && await fetch(`${settings.origin}/v1/health`, {
-    proxy: false, redirect: "error", signal: AbortSignal.timeout(1000),
-  }).then(response => response.ok, () => false);
-  return { ...state, healthy, url: settings.origin, log: settings.log };
+  const gateway = await probeGateway(settings);
+  return { ...state, ...gateway, healthy: state.running && gateway.healthy, url: settings.origin, log: settings.log };
 }
 
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -80,7 +96,12 @@ function installCommand(settings: Settings) {
     .map(file => join(settings.home, file));
   const profile = profiles.find(existsSync) ?? profiles[0];
   const exportPath = `export PATH=${shellQuote(settings.bin)}:"$PATH"`;
-  if (!existsSync(profile) || !readFileSync(profile, "utf8").includes(exportPath)) appendFileSync(profile, `\n${exportPath}\n`);
+  const active = existsSync(profile) && readFileSync(profile, "utf8").split("\n").some(line => {
+    const content = line.trimStart();
+    const suffix = content.slice(exportPath.length);
+    return content.startsWith(exportPath) && (!suffix.trim() || /^\s+#/.test(suffix));
+  });
+  if (!active) appendFileSync(profile, `\n${exportPath}\n`);
   return { command: path, pathUpdate: `Open a new login shell to use pod on PATH (${profile}).` };
 }
 
@@ -114,6 +135,8 @@ function installPlist(settings: Settings) {
 export async function up(store: Store, orca: OrcaAdapter, settings = serviceSettings(store), run: Launchctl = launchctl) {
   if (store.path === ":memory:") throw new Error("pod up requires a persistent Pod database");
   if (run === launchctl && process.platform !== "darwin") throw new Error("pod up requires macOS");
+  const port = await probeGateway(settings);
+  if (port.error) throw new Error(port.error);
   const command = installCommand(settings);
   ensureAtlasToken(store.path);
   try { writeFileSync(settings.config, '{"principals":[]}\n', { flag: "wx", mode: 0o600 }); }
@@ -128,10 +151,12 @@ export async function up(store: Store, orca: OrcaAdapter, settings = serviceSett
     const result = await run(state.loaded ? ["kickstart", settings.target] : ["bootstrap", settings.domain, settings.plist]);
     if (!result.ok && !(await launchState(settings, run)).running) throw new Error(result.output);
   }
+  const readiness = await probeGateway(settings);
+  if (readiness.error) throw new Error(readiness.error);
   let next: string;
   try { next = await requestAtlas(store, orca); }
   catch (error) { next = `Open the Orca app and run pod up again to request the Atlas card. ${error instanceof Error ? error.message : String(error)}`; }
-  return { ...command, service: state.running ? "already running" : "started", config: settings.config, url: settings.origin, next };
+  return { ...command, service: state.running ? "already running" : "started", healthy: readiness.healthy, config: settings.config, url: settings.origin, next };
 }
 
 export async function down(settings: Settings, run: Launchctl = launchctl) {
@@ -147,6 +172,7 @@ export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Par
     try { await work(); return true; }
     catch (error) { console.error(`${operation}: ${error instanceof Error ? error.message : String(error)}`); return false; }
   };
+  store.expireStartingWorkers(options.now ?? new Date());
   const atlasReady = await run("Atlas", () => reconcileAtlas(store, orca, refreshAtlasTool));
   for (const project of store.projects()) {
     if (["awaiting_owner_acceptance", "provisioning", "degraded"].includes(project.state)) {
@@ -172,7 +198,13 @@ export async function serviceCycle(store: Store, orca: OrcaAdapter, options: Par
 
 export async function runService(store: Store, config: string, port: number) {
   const orca = new OrcaAdapter();
-  const gateway = startGateway(config, port, { database: store.path, orca });
+  ensureAtlasToken(store.path);
+  let gateway: ReturnType<typeof startGateway>;
+  try { gateway = startGateway(config, port, { database: store.path, orca, service: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") throw new Error(portConflict(port));
+    throw error;
+  }
   console.log(`Pod gateway listening at http://127.0.0.1:${gateway.port}`);
   let refreshAtlasTool = true;
   for (;;) {

@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { codexCheckoutRoots, validateGitCheckout, type Checkout } from './checkout';
 import { maxBotNameLength, orchestratorModel } from './core';
-import type { DeploymentResources, PersistentBot, WorkerRun } from './store';
+import { offerWaitMs, type DeploymentResources, type PersistentBot, type WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
@@ -56,7 +56,7 @@ export interface OrcaProject { id: string; name: string }
 export type ProjectResources = Required<Pick<DeploymentResources, 'repoId' | 'runId' | 'caller'>>;
 export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string };
 type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
-type BotResult = Exclude<PersistentBot, { state: 'requesting' }>;
+type BotRoster = Awaited<ReturnType<OrcaAdapter['localBots']>>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
 export const workerReport = '.pod-worker-result.json';
 
@@ -219,12 +219,19 @@ export class OrcaAdapter {
     }));
   }
 
-  async findBot(name: string, purpose?: string, id?: string): Promise<Extract<PersistentBot, { state: 'active' }> | undefined> {
-    const matches = (await this.localBots()).filter(bot => id ? bot.id === id : bot.name.toLowerCase() === name.toLowerCase());
-    if (matches.length > 1 || (matches[0] && purpose && matches[0].purpose !== purpose)) {
-      throw new Error(`Orca bot name ${name} is already in use with a different purpose`);
+  async findAcceptedBot(previous?: PersistentBot | null, roster?: BotRoster): Promise<Extract<PersistentBot, { state: 'active' }> | undefined> {
+    const offer = previous?.offer;
+    if (!offer || previous.state === 'active') return;
+    const matches = (roster ?? await this.localBots()).filter(bot =>
+      bot.name.toLowerCase() === previous.name.toLowerCase() && bot.purpose === offer.purpose && !offer.rosterIds.includes(bot.id));
+    if (matches.length > 1) throw new Error(`Multiple Orca bots match the ${previous.name} offer`);
+    if (matches[0]) return { name: previous.name, state: 'active', id: matches[0].id };
+  }
+
+  assertBotNameAvailable(name: string, roster: BotRoster) {
+    if (roster.some(bot => bot.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error(`Orca bot name ${name} is already in use. Rename the existing bot in Orca before requesting a new ${name} card.`);
     }
-    if (matches[0]) return { name, state: 'active', id: matches[0].id };
   }
 
   requestBotOffer(name: string, command: string) {
@@ -233,40 +240,38 @@ export class OrcaAdapter {
       `Pod setup requests the Atlas card here. Run \`${command}\` in this chat to propose Atlas. The owner will accept the Orca card.`);
   }
 
-  async ensurePersistentBot(input: BotOffer, previous: PersistentBot | undefined, save: (bot?: PersistentBot) => void): Promise<BotResult> {
-    const { name, purpose } = input;
-    const active = () => previous?.state === 'active' ? this.findBot(name, undefined, previous.id) : this.findBot(name, purpose);
-    const existing = await active();
-    if (existing) return existing;
-    if (previous?.state === 'active') throw new Error(`Orca bot ${previous.id} is missing from the local roster`);
-    if (previous?.state === 'awaiting_owner_acceptance') return previous;
-    if (previous?.state === 'requesting') throw new Error(`Orca bot offer outcome is unknown for ${name}. Inspect the Orca chat for its card.`);
+  async ensurePersistentBot(input: BotOffer, previous: PersistentBot | undefined, save: (bot?: PersistentBot) => void): Promise<PersistentBot> {
+    const { name } = input;
+    const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
+    const roster = await this.localBots();
+    if (previous && await this.findAcceptedBot(previous, roster)) return previous;
+    this.assertBotNameAvailable(name, roster);
+    const offeredAt = Date.now();
+    if (previous?.offer && previous.offer.offeredAt > offeredAt - offerWaitMs) {
+      if (previous.state === 'requesting') throw new Error(`Orca bot offer outcome is unknown for ${name}. Inspect its chat or retry after five minutes.`);
+      return previous;
+    }
 
+    const purpose = `${input.purpose} Offer ${crypto.randomUUID()}.`;
+    const offer = { purpose, rosterIds: roster.map(bot => bot.id), offeredAt };
     const args = ['bot', 'create', '--offer', '--name', required(name, 'bot name', maxBotNameLength), '--purpose', required(purpose, 'bot purpose'),
       '--agent', 'codex', '--does', input.does, '--reports', input.reports];
     const model = orchestratorModel(input.model);
     if (model !== undefined) args.push('--model', model);
-    const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
-    // The CLI gives the card no replay token. Save the request before submitting it.
-    save({ name, state: 'requesting' });
+    // Persist the roster and marker before posting. Replacing the proof supersedes the old card.
+    save({ name, state: 'requesting', offer });
     let result: Record<string, unknown>;
     try { result = await commandResult(this.execute, args, chatId); } catch (error) {
-      if (error instanceof OrcaAdapterError && error.receiptCode === 'command_no_receipt') {
-        const found = await active();
-        if (found) return found;
-      }
       if (error instanceof OrcaAdapterError && (error.code === 'unsupported' || error.receiptCode === 'invalid_argument' || error.receiptCode === 'command_not_started' ||
           error.message.endsWith("Run this from a bot's chat.") || error.message.endsWith('Run this from your chat in Orca.'))) save();
       throw error;
     }
     if (result.offered === false) {
       save();
-      const found = await active();
-      if (found) return found;
       throw new OrcaAdapterError('unavailable', field(result, 'message'));
     }
     if (result.offered !== true) throw new OrcaAdapterError('invalid_response', 'Orca returned no bot offer outcome');
-    return { name, state: 'awaiting_owner_acceptance', receipt: field(result, 'message') };
+    return { name, state: 'awaiting_owner_acceptance', receipt: field(result, 'message'), offer };
   }
 
   private async homeChat(botId: string) {

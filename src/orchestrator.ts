@@ -4,7 +4,7 @@ import { githubRepository, issueTitlePrefix, nextBeatPollAt, orchestratorModel, 
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
 import { manifestHash, type DeploymentResources, type Project, type Store } from "./store";
 
-type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
+type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findAcceptedBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
 
 type ProjectSpec = {
   beat?: { enabled?: boolean; pollingInterval?: string };
@@ -77,10 +77,6 @@ export function planProjectProposal(project: Project, repoPath?: string) {
   return { plan: { ...plan, path: checkout.path, repository }, checkout };
 }
 
-function botPurpose(runId: string) {
-  return `Coordinate Pod project work (deployment ${runId}).`;
-}
-
 export async function deployProject(store: Store, adapter: Adapter, target: string | Project, options: {
   dryRun?: boolean; repoPath?: string; offerFromBot?: string; reconcile?: boolean;
 } = {}) {
@@ -97,8 +93,8 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   const sameManifest = history[0]?.manifestHash === plan.manifestHash;
   let accepted;
   if (options.reconcile) {
-    if (!sameManifest || !previous.repoPath || !previous.checkoutIdentity || !previous.bot) return;
-    accepted = await adapter.findBot(previous.bot.name, botPurpose(history[0].id));
+    if (!sameManifest || !previous.repoPath || !previous.checkoutIdentity || !previous.bot?.offer) return;
+    accepted = await adapter.findAcceptedBot(previous.bot);
     if (!accepted) return;
     assertCheckout({ path: previous.repoPath, identity: previous.checkoutIdentity });
   }
@@ -106,13 +102,13 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
     ? resolveCheckout(suggestedPath ?? previous.repoPath)
     : undefined;
   if (checkout && !options.reconcile) validateGitCheckout(checkout, repository);
-  const { run, unchanged } = store.beginDeployment(project, checkout);
+  const { run, unchanged } = store.beginDeployment(project, checkout, options.reconcile ? previous.bot?.offer?.purpose : undefined);
   let resources: DeploymentResources = JSON.parse(run.resources);
   const deployment = { projectId: id, template: plan.template, unchanged, provisioningRunId: run.id };
   if (unchanged) return { ...deployment, state: run.state, resources };
   const { does, reports } = resolvedTemplate;
   const name = resources.bot?.name ?? projectBotName(id, history.some(prior => prior.id !== run.id) ? run.id.slice(0, 8) : undefined);
-  const purpose = botPurpose(run.id);
+  const purpose = "Coordinate Pod project work.";
   const save = (progress: DeploymentResources) => { store.saveProvisioning(run, progress); resources = progress; };
   try {
     if (!options.reconcile) {
@@ -131,9 +127,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
     }
     const state = "awaiting_owner_acceptance";
     store.saveProvisioning(run, resources, state);
-    return { ...deployment, state, resources, message: resources.bot?.state === "active"
-      ? "Bot accepted. Pod will finish setup in the background."
-      : "Accept the bot card in Orca. Pod will finish setup in the background." };
+    return { ...deployment, state, resources, message: "Accept the bot card in Orca. Pod will finish setup in the background." };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     store.saveProvisioning(run, resources, "degraded", message);

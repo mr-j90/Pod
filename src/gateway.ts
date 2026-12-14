@@ -2,7 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { z } from 'zod';
 import { readFileSync, statSync } from 'node:fs';
-import { timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { dirname, isAbsolute } from 'node:path';
 import { readAtlasToken } from './atlas';
 import { defaultProject, githubRepository, parseManifest } from './core';
@@ -83,8 +83,13 @@ function portfolioStatus(store: Store, principal: Principal) {
   })();
 }
 
+export function gatewayHealthProof(token: string, challenge: string) {
+  return createHmac('sha256', token).update(challenge).digest('hex');
+}
+
 export function startGateway(configPath: string, port = 0, options: {
   database?: string;
+  service?: boolean;
   orca?: Parameters<typeof deployProject>[1] & Pick<OrcaAdapter, 'registeredCheckout'>;
   clone?: typeof cloneRepository;
 } = {}) {
@@ -100,6 +105,15 @@ export function startGateway(configPath: string, port = 0, options: {
     const origin = request.headers.get('origin');
     if (origin && origin !== `http://${host}`) return reply({ error: 'Invalid origin' }, 403);
     if (request.method === 'GET' && url.pathname === '/v1/health') return reply({ ok: true });
+    if (request.method === 'GET' && url.pathname === '/v1/service/health' && options.service && options.database) {
+      const challenge = url.searchParams.get('challenge');
+      if (!challenge || !/^[a-f0-9-]{36}$/.test(challenge)) return reply({ error: 'Invalid challenge' }, 400);
+      try {
+        const token = readAtlasToken(options.database);
+        if (token) return reply({ proof: gatewayHealthProof(token, challenge) });
+      } catch { /* A service with an unreadable token cannot prove its identity. */ }
+      return reply({ error: 'Service token unavailable' }, 503);
+    }
     const authorization = request.headers.get('authorization') ?? '';
     const supplied = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
     const candidate = Buffer.from(supplied);
