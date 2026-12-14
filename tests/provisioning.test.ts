@@ -651,6 +651,9 @@ test("a lost worker receipt recovers the dispatch by task and collects a file-on
       throw new Error(`Unexpected fake command ${op}`);
     });
     Object.assign(orca, { codexWorkerCommand: async () => "exec fake-codex" });
+    await expect(orca.dispatchWorker({ repoId: "repo", runId: "run-2", caller: "coordinator" }, "guarded-task", "guarded", undefined, undefined,
+      () => () => { throw new Error("Worker reservation was released before launch"); })).rejects.toThrow("released before launch");
+    expect(calls).not.toContain("orchestration worker-start");
     await expect(dispatchIssues(f.store, orca, "alpha")).rejects.toThrow("failed without a receipt");
     const [unknown] = f.store.workers("alpha");
     expect(unknown).toMatchObject({ state: "unknown", taskId: "native-task", dispatchId: null, worktree });
@@ -673,6 +676,51 @@ test("a lost worker receipt recovers the dispatch by task and collects a file-on
   } finally { f.close(); }
 });
 
+test("owner release cannot free a cap-one slot while the dispatcher is parked after launch intent", async () => {
+  const f = fixture();
+  try {
+    const { orca, ingest } = await activeLanes(f, [apiLane], 1);
+    ingest(1, "Dispatcher parked before calling Orca", ["api"]);
+    ingest(2, "Next eligible issue", ["api"]);
+    const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+    const launches: string[] = [];
+    const start = orca.dispatchWorker;
+    orca.dispatchWorker = async (...args) => {
+      const confirmLaunch = args[5]?.(f.home);
+      if (args[1].endsWith("#1")) {
+        parked.resolve();
+        await resume.promise;
+      }
+      confirmLaunch?.();
+      launches.push(args[1]);
+      return start(...args);
+    };
+    const pending = dispatchIssues(f.store, orca, "alpha").catch(error => error);
+    const concurrent = new Store(f.db);
+    try {
+      await Promise.race([parked.promise, pending]);
+      const [original] = concurrent.workers("alpha");
+      concurrent.expireStartingWorkers(new Date(Date.now() + 11 * 60_000));
+      concurrent.db.query("UPDATE worker_runs SET starting_at=0 WHERE id=?").run(original!.id);
+      const refused = f.run(["workers", "release", original!.id]);
+      expect(refused.status).toBe(1);
+      expect(refused.stderr).toMatch(/launch may still be in progress/i);
+      expect(f.json(["project", "status", "alpha"]).stuckWorkers).toBeUndefined();
+      expect(await dispatchIssues(concurrent, orca, "alpha")).toEqual([
+        expect.objectContaining({ id: original!.id, state: "unknown", launchPid: process.pid }),
+      ]);
+      expect(launches).toEqual([]);
+      resume.resolve();
+      expect(await pending).toEqual([expect.objectContaining({ id: original!.id, state: "running", launchPid: null })]);
+      expect(launches).toEqual(["GitHub fixtures/alpha#1"]);
+    } finally {
+      resume.resolve();
+      await pending;
+      concurrent.close();
+    }
+  } finally { f.close(); }
+});
+
 test("an owner can release a timed-out unknown start, with dispatch and completion guards", async () => {
   const f = fixture();
   try {
@@ -683,7 +731,15 @@ test("an owner can release a timed-out unknown start, with dispatch and completi
     const event = f.store.events("alpha")[0]!;
     const reserved = f.store.reserveWorker(project, event, "run-2", 1, { name: "api", maxConcurrentWorkers: 1 })!;
     f.store.recordNativeTask(reserved.id, "intent-only-task");
-    f.store.markWorkerLaunching(reserved.id, f.home);
+    const sender = spawnSync(process.execPath, ["-e", `
+      import { Store } from "./src/store";
+      const [path, worker, worktree] = process.argv.slice(-3);
+      const store = new Store(path);
+      store.markWorkerLaunching(worker, worktree);
+      store.close();
+    `, f.db, reserved.id, f.home], { cwd: resolve(import.meta.dir, ".."), encoding: "utf8" });
+    expect(sender.status).toBe(0);
+    expect(f.store.workers("alpha")[0]).toMatchObject({ launchPid: sender.pid, dispatchId: null });
     f.store.db.query("UPDATE worker_runs SET starting_at=0 WHERE id=?").run(reserved.id);
     f.store.expireStartingWorkers(new Date());
     expect(await dispatchIssues(f.store, orca, "alpha")).toEqual([expect.objectContaining({ id: reserved.id, state: "unknown" })]);
@@ -703,6 +759,7 @@ test("an owner can release a timed-out unknown start, with dispatch and completi
     f.store.db.query("UPDATE worker_runs SET starting_at=0 WHERE id=?").run(reserved.id);
     expect(f.json(release)).toMatchObject({ state: "failed", evidence: { error: "released by owner" } });
     expect(status().stuckWorkers).toBeUndefined();
+    expect(() => f.store.markWorkerLaunching(reserved.id, f.home)).toThrow(/before launch/);
     expect((await dispatchIssues(f.store, orca, "alpha")).map(({ sourceId, state }) => [sourceId, state])).toEqual([
       ["1", "failed"], ["2", "running"],
     ]);
