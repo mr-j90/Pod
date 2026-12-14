@@ -82,7 +82,11 @@ Use the exact local bot name or ID. Omit `--lane` to select `default`. Pod uses 
 
 Use `--yes` to confirm from a plain terminal without a TTY. Pod refuses adoption in detected Orca agent sessions even with `--yes`. This is a guard against accidental agent use. An agent running as the same macOS user can alter its environment and Pod's local state, so this guard provides no security boundary.
 
-Pod refuses Atlas, bots already bound to a project, and lanes with a bound bot, accepted card or Run. If the lane has an unanswered creation card, the preview names it. After adoption, dismiss that card in Orca. Pod reuses a single Run coordinated by the bot's Orca chat when its objective contains the project's exact `owner/repo`. If there is no matching Run, Pod creates a separate coordinator terminal and Run for the lane. Pod installs a tool for reading the project's status and the lane's worker records. The bot keeps its configured model, and Pod uses the manifest's model, issue filter and lane routing for dispatch. Removing the lane stops dispatch to that Run, and Pod continues collecting its in-flight workers. The Orca bot and Run stay in place.
+Pod creates a separate coordinator terminal and Run by default. To reuse a Run from the preview, decline and rerun the command with `--run <id>`. Pod verifies that the bot coordinates the selected Run.
+
+Pod refuses Atlas, bots already bound to a project, and lanes with a recorded card acceptance or a Run. The preview names any creation card that adoption would supersede. After adoption, dismiss that card in Orca. If someone accepts a superseded card, or a card identifies a bot ID already bound elsewhere, Pod reports the orphaned bot in the lane's status.
+
+Pod installs a tool for reading the project's status and the lane's worker records. The bot keeps its configured model, and Pod uses the manifest's model, issue filter and lane routing for dispatch. Removing the lane stops dispatch to that Run, and Pod continues collecting its in-flight workers. The Orca bot and Run stay in place.
 
 ### Triage ambiguous issues by focus
 

@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { assertCheckout, validateGitCheckout } from "./checkout";
 import { projectLanes, specFor } from "./core";
-import { matchesBotOffer, OrcaAdapter, type ProjectResources } from "./orca";
+import { OrcaAdapter, type ProjectResources } from "./orca";
 import { listWorkers, planProjectProposal, projectExecutionStatus, requireCapabilities } from "./orchestrator";
 import { activeLane, defaultDatabasePath, laneResources, manifestHash, offerWaitMs, processRunning, Store, type DeploymentResources, type Project } from "./store";
 
@@ -14,30 +14,13 @@ const agentMarkers = ["ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN",
   "ORCA_CHAT_SCRATCH_DIR", "ORCA_TERMINAL_HANDLE"];
 type LocalBot = Awaited<ReturnType<OrcaAdapter["localBots"]>>[number];
 
-function recordedLanes(store: Store) {
-  return store.projects().flatMap(project => {
-    const run = store.latestProvisioning(project.id);
-    if (!run || run.manifestHash !== manifestHash(project.manifest)) return [];
-    const resources: DeploymentResources = JSON.parse(run.resources);
-    return Object.entries({ ...resources.lanes, default: resources }).map(([lane, binding]) => ({ project, run, lane, binding }));
-  });
-}
-
 function assertAvailable(store: Store, bot: LocalBot, runId?: string) {
-  const atlas = store.atlasStatus()?.bot;
-  if (bot.name.toLowerCase() === "atlas" || (atlas?.state === "active" && atlas.id === bot.id)) {
-    throw new Error("Atlas cannot be adopted as a project bot");
-  }
-  for (const { binding, project, lane, run } of recordedLanes(store)) {
-    if (binding.bot && (binding.bot.state === "active" ? binding.bot.id === bot.id : matchesBotOffer(bot, binding.bot))) {
-      throw new Error(`Bot is already bound to ${project.id} / ${lane}`);
-    }
-    if (runId && binding.runId === runId) throw new Error(`Run is already bound to ${project.id} / ${lane}`);
-    if (binding.adoption && (binding.adoption.botId === bot.id || (runId && binding.adoption.runId === runId)) &&
-        run.state === "provisioning" && processRunning(run.owner)) {
-      throw new Error(`Adoption is already in progress for ${project.id} / ${lane}`);
-    }
-  }
+  const { atlas, lanes } = store.botBindings(bot.id, bot.purpose);
+  if (atlas) throw new Error("Atlas cannot be adopted as a project bot");
+  if (lanes[0]) throw new Error(`Bot is already bound to ${lanes[0].project.id} / ${lanes[0].lane}`);
+  const reuse = runId && store.projectLaneBindings().find(({ binding, run }) => binding.runId === runId ||
+    (binding.adoption?.runId === runId && run.state === "provisioning" && processRunning(run.owner)));
+  if (reuse) throw new Error(`Run is already bound to ${reuse.project.id} / ${reuse.lane}`);
 }
 
 function findBot(bots: LocalBot[], selector: string) {
@@ -48,9 +31,11 @@ function findBot(bots: LocalBot[], selector: string) {
   return matches[0]!;
 }
 
-function runRepository(objective: string, repository: string) {
-  const text = objective.toLowerCase().replace(/(?:https?:\/\/|git@)github\.com[/:]/g, "");
-  return text.match(/(?<![\w./-])[a-z0-9-]+\/[a-z0-9_.-]+/g)?.includes(repository);
+function selectedRun(runs: Awaited<ReturnType<OrcaAdapter["botRuns"]>>, runId?: string) {
+  if (runId === undefined) return;
+  const matches = runs.filter(run => run.id === runId);
+  if (matches.length !== 1) throw new Error(`Run ${JSON.stringify(runId)} is not coordinated by exactly one chat for this bot`);
+  return matches[0]!;
 }
 
 async function confirmAdoption() {
@@ -72,10 +57,10 @@ export async function adoptFromTerminal(args: string[]) {
     throw new Error("Run pod adopt from a plain terminal outside an Orca agent session");
   }
   const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
-    project: { type: "string" }, lane: { type: "string", default: "default" }, yes: { type: "boolean" },
+    project: { type: "string" }, lane: { type: "string", default: "default" }, run: { type: "string" }, yes: { type: "boolean" },
   } });
   if (positionals.length !== 1 || !positionals[0]?.trim() || !values.project || !values.lane) {
-    throw new Error("Usage: pod adopt <bot> --project <id> [--lane <name>] [--yes]");
+    throw new Error("Usage: pod adopt <bot> --project <id> [--lane <name>] [--run <id>] [--yes]");
   }
   if (!values.yes && (!process.stdin.isTTY || !process.stderr.isTTY)) {
     throw new Error("Adoption requires an interactive TTY. Use --yes to confirm from a plain terminal without a prompt.");
@@ -84,11 +69,11 @@ export async function adoptFromTerminal(args: string[]) {
   if (!existsSync(database)) throw new Error(`Unknown project: ${values.project}`);
   const store = new Store(database);
   try {
-    return await adoptBot(store, new OrcaAdapter(), positionals[0], values.project, values.lane, !!values.yes);
+    return await adoptBot(store, new OrcaAdapter(), positionals[0], values.project, values.lane, values.run, !!values.yes);
   } finally { store.close(); }
 }
 
-async function adoptBot(store: Store, orca: OrcaAdapter, selector: string, projectId: string, lane: string, yes: boolean) {
+async function adoptBot(store: Store, orca: OrcaAdapter, selector: string, projectId: string, lane: string, runId: string | undefined, yes: boolean) {
   const project = store.project(projectId);
   if (!project) throw new Error(`Unknown project: ${projectId}`);
   if (project.state === "paused" || project.state === "archived") throw new Error(`Cannot adopt into ${project.state} project ${projectId}`);
@@ -98,15 +83,8 @@ async function adoptBot(store: Store, orca: OrcaAdapter, selector: string, proje
   const previousResources: DeploymentResources = previous ? JSON.parse(previous.resources) : {};
   const original = previous?.manifestHash === manifestHash(project.manifest) ? laneResources(previousResources, lane) : {};
   const offered = original.bot;
-  const assertLaneVacant = (roster: LocalBot[]) => {
-    if (original.runId || offered?.state === "active" || (offered && roster.some(bot => matchesBotOffer(bot, offered)))) {
-      throw new Error(`Lane ${projectId} / ${lane} already has a bot or a Run`);
-    }
-  };
-  const roster = await orca.localBots();
-  const bot = findBot(roster, selector);
-  assertAvailable(store, bot);
-  assertLaneVacant(roster);
+  if (original.runId || (offered && "id" in offered)) throw new Error(`Lane ${projectId} / ${lane} already has a bot or a Run`);
+  const bot = findBot(await orca.localBots(), selector);
   const { checkout, plan: { repository } } = planProjectProposal(project, process.env.POD_ORCA_REPO_PATH ?? previousResources.repoPath);
   if ((previousResources.repoPath && previousResources.repoPath !== checkout.path) ||
       (previousResources.checkoutIdentity && previousResources.checkoutIdentity !== checkout.identity)) {
@@ -114,9 +92,7 @@ async function adoptBot(store: Store, orca: OrcaAdapter, selector: string, proje
   }
   await requireCapabilities(orca, "provisionProject");
   const runs = await orca.botRuns(bot.id);
-  const matching = runs.filter(run => runRepository(run.objective, repository));
-  if (matching.length > 1) throw new Error(`Multiple Runs for ${repository}: ${matching.map(run => run.id).join(", ")}`);
-  const existingRun = matching[0];
+  const existingRun = selectedRun(runs, runId);
   assertAvailable(store, bot, existingRun?.id);
   const preview = {
     bot: { name: bot.name, id: bot.id, model: bot.model ?? "Orca did not report a model" },
@@ -127,14 +103,12 @@ async function adoptBot(store: Store, orca: OrcaAdapter, selector: string, proje
   process.stderr.write(JSON.stringify(preview, null, 2).replace(/[\u007f-\u009f]/g, "") + "\n");
   const decision = yes ? "accepted" : await confirmAdoption();
   if (decision !== "accepted") return { projectId, lane, state: decision };
-  const currentRoster = await orca.localBots();
-  const current = findBot(currentRoster, bot.id);
-  const currentRuns = (await orca.botRuns(bot.id)).filter(run => runRepository(run.objective, repository));
+  const current = findBot(await orca.localBots(), bot.id);
+  const currentRun = existingRun && selectedRun(await orca.botRuns(bot.id), runId);
   if (current.id !== bot.id || current.name !== bot.name || current.model !== bot.model ||
-      JSON.stringify(currentRuns) !== JSON.stringify(matching)) {
-    throw new Error("The bot or its matching Run changed. Review the adoption again.");
+      JSON.stringify(currentRun) !== JSON.stringify(existingRun)) {
+    throw new Error("The bot or its selected Run changed. Review the adoption again.");
   }
-  assertLaneVacant(currentRoster);
   validateGitCheckout(checkout, repository);
   const { run, resources, binding } = store.db.transaction(() => {
     const latest = store.latestProvisioning(projectId);
@@ -146,6 +120,8 @@ async function adoptBot(store: Store, orca: OrcaAdapter, selector: string, proje
     const resources: DeploymentResources = JSON.parse(run.resources);
     const binding = lane === "default" ? resources : { ...laneResources(resources, lane) };
     if (lane !== "default") (resources.lanes ??= {})[lane] = binding;
+    if (binding.bot?.offer) (binding.retiredOffers ??= []).push(binding.bot);
+    delete binding.bot;
     binding.adoption = { botId: bot.id, runId: existingRun?.id };
     store.saveProvisioning(run, resources);
     return { run, resources, binding };
@@ -174,16 +150,23 @@ async function adoptBot(store: Store, orca: OrcaAdapter, selector: string, proje
 
 export async function runBotMcp(botId: string, database: string) {
   const server = new McpServer({ name: "pod", version: "0.1.0" });
-  const read = (select: (store: Store, project: Project, lane: string) => unknown) => {
+  const orca = new OrcaAdapter();
+  const read = async (select: (store: Store, project: Project, lane: string) => unknown) => {
     if (existsSync(database)) {
+      const bot = (await orca.localBots()).find(bot => bot.id === botId);
       const store = new Store(database);
       try {
-        const binding = recordedLanes(store).find(({ project, binding }) =>
-          project.state !== "archived" && activeLane(binding) && binding.bot?.state === "active" && binding.bot.id === botId);
-        if (binding) return { content: [{ type: "text" as const, text: JSON.stringify(select(store, binding.project, binding.lane)) }] };
+        const result = store.db.transaction(() => {
+          const { atlas, lanes } = store.botBindings(botId, bot?.purpose);
+          const slot = lanes[0];
+          if (!atlas && lanes.length === 1 && slot && slot.project.state !== "archived" && activeLane(slot.binding)) {
+            return JSON.stringify(select(store, slot.project, slot.lane));
+          }
+        })();
+        if (result !== undefined) return { content: [{ type: "text" as const, text: result }] };
       } finally { store.close(); }
     }
-    return { isError: true, content: [{ type: "text" as const, text: "This bot has no active Pod lane binding" }] };
+    return { isError: true, content: [{ type: "text" as const, text: "This bot does not have exactly one active Pod lane binding" }] };
   };
   server.registerTool("pod_get_project", { description: "Read this bot's Pod project status", inputSchema: {} },
     () => read((store, project, lane) => ({ id: project.id, name: project.name, state: project.state, lane,

@@ -89,6 +89,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   const sameManifest = latest?.manifestHash === plan.manifestHash;
   const usesLanes = spec.orchestrators !== undefined || (sameManifest && previous.lanes !== undefined);
   const accepted = new Map<string, NonNullable<Awaited<ReturnType<Adapter["findAcceptedBot"]>>>>();
+  const retired = new Map<string, Pick<LaneResources, "retiredOffers" | "orphanedBots">>();
   let failure: { error: unknown; message: string } | undefined;
   const recordFailure = (error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -99,21 +100,31 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   if (options.reconcile) {
     if (!sameManifest || !previous.repoPath || !previous.checkoutIdentity) return;
     for (const { name } of lanes) {
-      const { bot } = laneResources(previous, name);
-      if (!bot?.offer || bot.state === "active") continue;
+      const { bot, retiredOffers = [], orphanedBots = [] } = laneResources(previous, name);
       try {
-        const match = await adapter.findAcceptedBot(bot);
+        const match = bot?.state === "accepted" || (bot?.offer && bot.state !== "active")
+          ? await adapter.findAcceptedBot(bot) : undefined;
         if (match) accepted.set(name, match);
+        const unanswered = [];
+        const orphans = [...orphanedBots];
+        for (const offer of retiredOffers) {
+          const late = await adapter.findAcceptedBot(offer);
+          if (late) orphans.push({ id: late.id, name: late.name, reason: "The creation card was superseded by an adoption" });
+          else unanswered.push(offer);
+        }
+        if (orphans.length > orphanedBots.length) retired.set(name, {
+          retiredOffers: unanswered.length ? unanswered : undefined, orphanedBots: orphans,
+        });
       } catch (error) { recordFailure(error); }
     }
     const interrupted = (latest.state === "provisioning" || project.state !== "active") &&
       lanes.some(({ name }) => activeLane(laneResources(previous, name)));
-    if (!accepted.size && !interrupted) {
+    if (!accepted.size && !retired.size && !interrupted) {
       if (failure) throw failure.error;
       return;
     }
     offeredCheckout = { path: previous.repoPath, identity: previous.checkoutIdentity };
-    assertCheckout(offeredCheckout);
+    if (accepted.size) assertCheckout(offeredCheckout);
   }
   const checkout = !options.reconcile && (suggestedPath || project.state !== "active" || !sameManifest || latest.state !== "active")
     ? resolveCheckout(suggestedPath ?? previous.repoPath)
@@ -130,6 +141,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
       lanes: { ...resources.lanes, [name]: { ...laneResources(resources, name), ...progress } } };
     store.saveProvisioning(run, resources);
   };
+  for (const [name, orphans] of retired) save(name, orphans);
   try {
     if (!options.reconcile) await requireCapabilities(adapter, "ensureBot", "provisionProject");
     else if (accepted.size) await requireCapabilities(adapter, "provisionProject");
@@ -140,6 +152,20 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
       try {
         if (options.reconcile) {
           if (!acceptedBot || !offeredCheckout) continue;
+          const claimed = store.db.transaction(() => {
+            const { atlas, lanes } = store.botBindings(acceptedBot.id, binding.bot?.offer?.purpose);
+            const other = lanes.find(slot => slot.project.id !== id || slot.lane !== name);
+            const owner = atlas ? "Atlas" : other && `${other.project.id} / ${other.lane}`;
+            if (owner) {
+              const reason = `Orca bot ID is already bound to ${owner}`;
+              save(name, { bot: undefined, error: recordFailure(new Error(reason)),
+                orphanedBots: [...(binding.orphanedBots ?? []), { id: acceptedBot.id, name: acceptedBot.name, reason }] });
+              return false;
+            }
+            save(name, { bot: { ...acceptedBot, state: "accepted" }, error: undefined });
+            return true;
+          }).immediate();
+          if (!claimed) continue;
           const current = offeredCheckout;
           const provisioned = await adapter.provisionProject({ projectId: id, repository, lane: name,
             checkoutKey: binding.generationKey ?? resources.checkoutKey, ...current },
@@ -214,15 +240,15 @@ export function projectExecutionStatus(store: Store, project: Project) {
     lookupError === null ? [] : [{ workerId: id, lane, runId, error: lookupError }]);
   const configured = projectLanes(project.id, spec);
   const lanes = configured.map(({ name, focus }) => {
-    const { bot, runId, error } = laneResources(resources, name);
+    const { bot, runId, error, orphanedBots } = laneResources(resources, name);
     const workerStatus: Partial<Record<WorkerRun["state"], number>> = {};
     const assigned = workers.filter(worker => worker.lane === name);
     for (const { state } of assigned) workerStatus[state] = (workerStatus[state] ?? 0) + 1;
     const needsCard = deployed && !bot;
     const state = needsCard ? "card_not_posted" : error ? "degraded" : bot?.state ?? "draft";
     return { name, ...(focus !== undefined && { focus }), state, ...(needsCard && { retryCommand: `pod project deploy ${project.id}` }), bot: bot && {
-      name: bot.name, state: bot.state, ...(bot.state === "active" && { id: bot.id }),
-    }, runId, error, workerCount: assigned.length, workerStatus };
+      name: bot.name, state: bot.state, ...("id" in bot && { id: bot.id }),
+    }, runId, error, ...(orphanedBots && { orphanedBots }), workerCount: assigned.length, workerStatus };
   });
   const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
   const routingConflicts = [...latestIssues(store, project.id)].flatMap(({ source, payload }) => {

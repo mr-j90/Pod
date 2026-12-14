@@ -11,7 +11,7 @@ export type Project = { id: string; name: string; manifest: string; state: "draf
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
 type Dependency = { id: string; projectId: string; dependsOn: string; description: string; state: "open" | "resolved" };
 export type PersistentBot = { name: string; offer?: { purpose: string; rosterIds: string[]; offeredAt: number } } & (
-  { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
+  { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "accepted"; id: string } | { state: "active"; id: string }
 );
 export type ProjectBot = PersistentBot & { runId?: string };
 export type LaneResources = {
@@ -22,6 +22,8 @@ export type LaneResources = {
   error?: string;
   generationKey?: string;
   adoption?: { botId: string; runId?: string };
+  retiredOffers?: PersistentBot[];
+  orphanedBots?: { id: string; name: string; reason: string }[];
 };
 export type DeploymentResources = LaneResources & { lanes?: Record<string, LaneResources>; repoPath?: string; checkoutIdentity?: string; checkoutKey?: string };
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string | null; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
@@ -73,6 +75,11 @@ export function laneResources(resources: DeploymentResources, name: string): Lan
 
 export function activeLane({ bot, runId }: LaneResources) {
   return bot?.state === "active" && !!runId && bot.runId === runId;
+}
+
+export function matchesBotOffer(bot: { id: string; purpose?: unknown }, previous: PersistentBot) {
+  const offer = previous.offer;
+  return !!offer && !("id" in previous) && bot.purpose === offer.purpose && !offer.rosterIds.includes(bot.id);
 }
 
 function githubIssueV1Metadata(projectId: string, source: string, sourceId: string, occurredAt: string): GithubIssueEventMetadata {
@@ -347,6 +354,23 @@ export class Store {
   latestProvisioning(project: string) {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC LIMIT 1`).get(project);
   }
+  projectLaneBindings() {
+    return this.projects().flatMap(project => {
+      const run = this.latestProvisioning(project.id);
+      if (!run || run.manifestHash !== manifestHash(project.manifest)) return [];
+      const resources: DeploymentResources = JSON.parse(run.resources);
+      return projectLanes(project.id, specFor(project)).map(({ name: lane }) =>
+        ({ project, run, lane, binding: laneResources(resources, lane) }));
+    });
+  }
+  botBindings(id: string, purpose?: unknown) {
+    const matches = (bot?: PersistentBot | null) => !!bot && ("id" in bot ? bot.id === id : matchesBotOffer({ id, purpose }, bot));
+    return {
+      atlas: matches(this.atlasStatus()?.bot),
+      lanes: this.projectLaneBindings().filter(({ binding, run }) => matches(binding.bot) ||
+        (binding.adoption?.botId === id && run.state === "provisioning" && processRunning(run.owner))),
+    };
+  }
   hasEarlierDeployment(project: string) {
     return this.db.query<{ present: number }, [string]>("SELECT 1 AS present FROM provisioning_runs WHERE project_id=? LIMIT 1 OFFSET 1").get(project) !== null;
   }
@@ -365,7 +389,8 @@ export class Store {
       const resume = !replacement && latest?.manifestHash === hash;
       const lanes = projectLanes(project.id, specFor(project));
       const ready = lanes.filter(({ name }) => activeLane(laneResources(resources, name))).length;
-      if (resume && current.state === "active" && latest.state === "active" && ready === lanes.length) {
+      // Reconciliation can record a superseded card's result on an active deployment.
+      if (!expected && resume && current.state === "active" && latest.state === "active" && ready === lanes.length) {
         return { run: latest, unchanged: true };
       }
       if (latest?.state === "provisioning" && processRunning(latest.owner)) throw new Error(`Project ${project.id} is already provisioning`);
@@ -374,6 +399,7 @@ export class Store {
       const id = resume ? latest.id : crypto.randomUUID();
       const state = "provisioning", owner = process.pid, updatedAt = new Date().toISOString();
       if (resume) {
+        for (const lane of [resources, ...Object.values(resources.lanes ?? {})]) delete lane.adoption;
         if (checkout) {
           resources.repoPath = checkout.path;
           resources.checkoutIdentity = checkout.identity;
@@ -393,6 +419,16 @@ export class Store {
   }
   saveProvisioning(run: ProvisioningRun, resources: DeploymentResources, state: ProvisioningRun["state"] = "provisioning", error?: string, hasActiveLane = false) {
     return this.db.transaction(() => {
+      const ids = new Set<string>();
+      for (const [lane, { bot, adoption }] of Object.entries({ ...resources.lanes, default: resources })) {
+        const id = bot && "id" in bot ? bot.id : adoption?.botId;
+        if (!id) continue;
+        const { atlas, lanes } = this.botBindings(id);
+        if (atlas || ids.has(id) || lanes.some(slot => slot.project.id !== run.projectId || slot.lane !== lane)) {
+          throw new Error(`Orca bot ${id} is already bound elsewhere`);
+        }
+        ids.add(id);
+      }
       const result = this.db.query("UPDATE provisioning_runs SET resources=?, state=?, error=?, updated_at=? WHERE id=? AND state='provisioning' AND owner=?")
         .run(JSON.stringify(resources), state, error ?? null, new Date().toISOString(), run.id, process.pid);
       if (!result.changes) throw new Error("Provisioning run is no longer in progress");
@@ -444,6 +480,7 @@ export class Store {
   }
   saveAtlasDeployment(bot: PersistentBot | undefined, state: ProvisioningRun["state"] = "provisioning", error?: string) {
     return this.db.transaction(() => {
+      if (bot && "id" in bot && this.botBindings(bot.id).lanes.length) throw new Error(`Orca bot ${bot.id} is already bound to a project lane`);
       const result = this.db.query("UPDATE atlas_deployment SET bot=?, state=?, error=?, owner=? WHERE singleton=1 AND state='provisioning' AND owner=?")
         .run(bot ? JSON.stringify(bot) : null, state, error ?? null, state === "provisioning" ? process.pid : null, process.pid);
       if (!result.changes) throw new Error("Atlas provisioning is no longer in progress");

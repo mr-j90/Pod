@@ -16,7 +16,7 @@ Commands:
   up                               Install and start Pod on macOS
   down                             Stop the background service
   atlas deploy [--dry-run]         Post the Atlas card from an Orca bot chat
-  adopt <bot> --project <id> [--lane <name>] [--yes]  Adopt a local Orca bot from a plain terminal
+  adopt <bot> --project <id> [--lane <name>] [--run <id>] [--yes]  Adopt a local Orca bot from a plain terminal
   project plan <manifest>          Validate and preview a project manifest
   project register <manifest>      Register a draft project (no deployment)
   project deploy <id> [--dry-run]  Post bot cards for a project in Orca

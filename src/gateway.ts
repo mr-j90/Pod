@@ -71,7 +71,8 @@ function projectBotSummary(store: Store, project: ProjectSummary) {
 
 function projectLaneDetails(store: Store, project: Project) {
   const { lanes, ...execution } = projectExecutionStatus(store, project);
-  return specFor(project).orchestrators === undefined ? execution : { ...execution, lanes };
+  return specFor(project).orchestrators === undefined && !lanes.some(lane => lane.orphanedBots?.length)
+    ? execution : { ...execution, lanes };
 }
 
 function portfolioStatus(store: Store, principal: Principal) {

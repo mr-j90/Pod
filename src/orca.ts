@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { codexCheckoutRoots, validateGitCheckout, type Checkout } from './checkout';
 import { maxBotNameLength, orchestratorModel } from './core';
-import { offerWaitMs, type LaneResources, type PersistentBot, type WorkerRun } from './store';
+import { matchesBotOffer, offerWaitMs, type LaneResources, type PersistentBot, type WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
@@ -119,12 +119,6 @@ function titledTabs(node: unknown, title: string): string[] {
   if (!record(node)) return [];
   if (Array.isArray(node.tabs)) return rows(node.tabs, 'terminal tabs').filter(tab => tab.title === title).map(tab => field(tab, 'tabId'));
   return [...titledTabs(node.first, title), ...titledTabs(node.second, title), ...(Array.isArray(node.children) ? node.children.flatMap(child => titledTabs(child, title)) : [])];
-}
-
-export function matchesBotOffer(bot: BotRoster[number], previous: PersistentBot) {
-  const offer = previous.offer;
-  return !!offer && previous.state !== 'active' && bot.name.toLowerCase() === previous.name.toLowerCase() &&
-    bot.purpose === offer.purpose && !offer.rosterIds.includes(bot.id);
 }
 
 export class OrcaAdapter {
@@ -264,11 +258,11 @@ export class OrcaAdapter {
   }
 
   async findAcceptedBot(previous?: PersistentBot | null, roster?: BotRoster): Promise<Extract<PersistentBot, { state: 'active' }> | undefined> {
-    const offer = previous?.offer;
-    if (!offer || previous.state === 'active') return;
-    const matches = (roster ?? await this.localBots()).filter(bot => matchesBotOffer(bot, previous));
+    if (!previous || previous.state === 'active' || (previous.state !== 'accepted' && !previous.offer)) return;
+    const matches = (roster ?? await this.localBots()).filter(bot =>
+      previous.state === 'accepted' ? bot.id === previous.id : matchesBotOffer(bot, previous));
     if (matches.length > 1) throw new Error(`Multiple Orca bots match the ${previous.name} offer`);
-    if (matches[0]) return { name: previous.name, state: 'active', id: matches[0].id };
+    if (matches[0]) return { name: matches[0].name, state: 'active', id: matches[0].id };
   }
 
   assertBotNameAvailable(name: string, roster: BotRoster) {
@@ -284,6 +278,7 @@ export class OrcaAdapter {
   }
 
   async ensurePersistentBot(input: BotOffer, previous: PersistentBot | undefined, save: (bot?: PersistentBot) => void): Promise<PersistentBot> {
+    if (previous?.state === 'accepted') return previous;
     const { name } = input;
     const chatId = input.offerFromBot ? await this.homeChat(input.offerFromBot) : undefined;
     const roster = await this.localBots();

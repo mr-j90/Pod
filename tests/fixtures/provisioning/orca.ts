@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
+import { Database } from "bun:sqlite";
 
 type Offer = { name: string; purpose: string; does: string; chatId?: string; model?: string };
 type Bot = { id: string; name: string; specialty: string; model?: string };
@@ -13,6 +14,7 @@ export type OrcaFixture = {
   bots: Bot[];
   tools?: { botId: string; name: string; source: string }[];
   terminalListsWithoutLayouts?: number;
+  proofAtToolAdd?: string | null;
 };
 
 const args = process.argv.slice(2);
@@ -86,6 +88,15 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     if (!state.bots.some(bot => bot.id === botId)) throw new Error(`Unexpected bot ${botId}`);
     state.tools ??= [];
     if (args[2] === "add") {
+      if (process.env.POD_TEST_ACCEPT_AT_TOOL_ADD) {
+        const offer = state.offers.find(offer => offer.name === process.env.POD_TEST_ACCEPT_AT_TOOL_ADD)!;
+        const db = new Database(process.env.POD_DB!, { readonly: true });
+        try {
+          state.proofAtToolAdd = db.query<{ proof: string | null }, []>(`SELECT json_extract(resources, '$.lanes.api.bot.offer.purpose') AS proof
+            FROM provisioning_runs WHERE project_id='alpha' ORDER BY rowid DESC LIMIT 1`).get()!.proof;
+        } finally { db.close(); }
+        state.bots.push({ id: "late-card-bot", name: offer.name, specialty: offer.purpose });
+      }
       const tool = { botId, name: flag("--name"), source: args[3]! };
       if (state.tools.some(entry => entry.botId === botId && entry.name === tool.name)) throw new Error("Duplicate MCP tool");
       state.tools.push(tool);
