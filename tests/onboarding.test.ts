@@ -207,6 +207,8 @@ test("pod up retries a handoff after the waiting window if the recipient never p
 
 test("a later pod up can re-offer Atlas after the first card is declined", async () => {
   const f = fixture();
+  const attached: string[] = [];
+  f.orca.ensureBotTool = async id => { attached.push(id); };
   try {
     setSystemTime(new Date("2026-12-14T00:00:00Z"));
     f.bots.push({ name: "pod-pod", id: "recipient" });
@@ -220,10 +222,18 @@ test("a later pod up can re-offer Atlas after the first card is declined", async
     setSystemTime(new Date("2026-12-14T00:06:00Z"));
     await requestAtlas(f.store, f.orca);
     expect(f.mutations()).toEqual(["bot create", "bot create"]);
-    expect(f.offers.get("Atlas")).not.toBe(stale);
+    const current = f.offers.get("Atlas");
+    expect(current).toBeDefined();
+    expect(current).not.toBe(stale);
     f.bots.push({ name: "Atlas", id: "stale-acceptance", specialty: stale });
     await serviceCycle(f.store, f.orca, noIssues);
+    expect(attached).toEqual([]);
     expect(f.store.activeAtlas()).toBeNull();
+
+    f.bots.splice(1, 1, { name: "Atlas", id: "current-acceptance", specialty: current });
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(attached).toEqual(["current-acceptance"]);
+    expect(f.store.activeAtlas()?.bot.id).toBe("current-acceptance");
   } finally { setSystemTime(); f.close(); }
 });
 
@@ -241,6 +251,33 @@ test("a project bot ID from before the offer cannot provision even with the matc
     f.bots[0].id = "accepted";
     await serviceCycle(f.store, f.orca, noIssues);
     expect(f.store.project("alpha")?.state).toBe("active");
+  } finally { f.close(); }
+});
+
+test("one project's current offer marker cannot activate another project", async () => {
+  const f = fixture();
+  try {
+    for (const id of ["alpha", "beta"]) {
+      f.store.register(readManifest(resolve(`tests/fixtures/provisioning/${id}.yaml`)));
+      const repoPath = prepareCheckout(join(f.home, id), `fixtures/${id}`);
+      await deployProject(f.store, f.orca, id, { repoPath });
+    }
+    const alpha = f.offers.get("pod-alpha");
+    const beta = f.offers.get("pod-beta");
+    expect(alpha).toBeDefined();
+    expect(beta).toBeDefined();
+    expect(alpha).not.toBe(beta);
+
+    f.bots.push({ id: "accepted-alpha", name: "pod-alpha", specialty: alpha },
+      { id: "wrong-beta", name: "pod-beta", specialty: alpha });
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.project("alpha")?.state).toBe("active");
+    expect(f.store.project("beta")?.state).toBe("awaiting_owner_acceptance");
+    expect(f.mutations()).toEqual(["bot create", "bot create", "repo add", "terminal create", "orchestration run-create"]);
+
+    f.bots.splice(1, 1, { id: "accepted-beta", name: "pod-beta", specialty: beta });
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.project("beta")?.state).toBe("active");
   } finally { f.close(); }
 });
 
