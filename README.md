@@ -22,7 +22,7 @@ An agent running as the owner’s macOS user can edit Pod’s local database and
 
 The service runs the loopback gateway, reconciles accepted cards, polls due sources, dispatches workers, and collects results. `pod up` writes a private gateway config beside the database and reuses the Atlas token stored there. Beat uses the GitHub CLI’s login for scheduled polling. The service log path appears in `pod status`. After ten minutes, a startup that has yet to reach Orca's worker-start call fails and releases its slot. If a start receipt is lost, Pod looks up the dispatch by its task ID and can collect the report from the recorded worktree. A worker whose launch or completion is still uncertain keeps its slot. `pod workers list <id>` shows the affected worker and Run.
 
-Existing active Pod projects and Atlas keep their identities when you upgrade. If you started an older gateway by hand on the same port, stop that gateway before running `pod up`.
+Existing active Pod projects and Atlas keep their identities when you upgrade. When the database needs an upgrade, `pod up` stops the previous background service, waits for it to exit, upgrades the database, and restarts the service. Stop any older gateways or dispatch commands you started by hand before running `pod up`.
 
 ### Use a custom project manifest
 
@@ -80,6 +80,8 @@ pod workers list pod
 `beat tick` polls due sources for active projects. `beat poll <project-id> <owner/repo>` polls a configured repository immediately. Beat persists issue labels and its cursor, and deduplicates updates. If an older event lacks labels and those labels could change its assigned lane, the issue waits until Beat sees it with labels. An issue older than the polling cursor may need a GitHub update before Beat sees it again. The Pod manifest selects open issues whose title begins with `[pod-e2e]`. `project dispatch` reads stored events for an active deployment and creates at most one native task per issue, within the configured worker limits.
 
 Pod sends issue content as untrusted JSON alongside fixed acceptance criteria. It starts Codex in a dedicated Orca worktree with local workspace write access, no shell network access, and connectors disabled. The checkout must be free of project-level Codex configuration. A human reviews and publishes the worker's changes. `workers sync` collects results, and `workers list` shows the recorded lane, Orca task, dispatch, and completion evidence.
+
+If an uncertain startup times out, project status shows its lane, Run, and `pod workers release <worker-id>`. Check the task in Orca and confirm that no worker is still running before releasing the slot. Pod refuses the release if it has recorded a Dispatch ID or completion evidence.
 
 Dispatch considers issues in order of their first recorded receipt timestamp. When timestamps tie, the earlier SQLite insertion comes first. Dispatch uses the latest stored update for each issue.
 
