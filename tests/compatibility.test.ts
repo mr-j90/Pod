@@ -115,9 +115,16 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     await serviceCycle(store, orca, { now: new Date(timestamp), poll: async () => { throw new Error("Beat should wait for the next interval"); } });
     expect(store.activeAtlas()?.bot.id).toBe(atlasId);
     expect(store.provisioningRuns("pod")).toEqual([expect.objectContaining({ id: "provision-pod", state: "active", approvalId: "approved-pod", resources: JSON.stringify(resources) })]);
-    expect(store.workers("pod").map(worker => [worker.dispatchId, worker.state])).toEqual([
-      ["dispatch-legacy", "succeeded"], ["dispatch-task-new", "succeeded"],
+    expect(store.workers("pod").map(worker => [worker.dispatchId, worker.lane, worker.runId, worker.state])).toEqual([
+      ["dispatch-legacy", "default", "run_ee00963046ab", "succeeded"], ["dispatch-task-new", "default", "run_ee00963046ab", "succeeded"],
     ]);
+    const status = spawnSync(process.execPath, [resolve("src/cli.ts"), "project", "status", "pod"], {
+      env: { ...process.env, HOME: dir, POD_DB: path }, encoding: "utf8",
+    });
+    expect(status.status).toBe(0);
+    expect(JSON.parse(status.stdout).lanes).toEqual([expect.objectContaining({
+      name: "default", state: "active", bot: { name: "pod-pod", id: "pod-pod-id", state: "active" }, runId: "run_ee00963046ab", workerCount: 2,
+    })]);
     expect(calls).toEqual(["bot tools", "bot tools rm", "bot tools add", "orchestration task-create"]);
     expect(tool).toContain(resolve("src/cli.ts"));
     const portfolio = await fetch(`http://127.0.0.1:${server.port}/v1/portfolio/status`, { headers: { Authorization: `Bearer ${token}` } });

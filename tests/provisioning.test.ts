@@ -10,6 +10,8 @@ import { startGateway } from "../src/gateway";
 import { OrcaAdapter } from "../src/orca";
 import { serviceCycle, serviceSettings, serviceStatus } from "../src/service";
 import { Store } from "../src/store";
+import { parseManifest } from "../src/core";
+import { dispatchIssues } from "../src/orchestrator";
 import type { OrcaFixture } from "./fixtures/provisioning/orca";
 import { prepareCheckout } from "./fixtures/provisioning/checkout";
 
@@ -17,6 +19,207 @@ const fixtures = resolve(import.meta.dir, "fixtures/provisioning");
 const cli = resolve(import.meta.dir, "../src/cli.ts");
 const fakeOrca = join(fixtures, "orca.ts");
 const noIssues = { poll: async () => ({ issues: [] }) };
+const apiLane = { name: "api", match: { labels: ["api"] }, maxConcurrentWorkers: 1, model: "api-model" };
+const webLane = { name: "web", match: { titlePrefix: "[web]" } };
+
+function laneManifest(orchestrators: unknown[], { limit, defaultLane = true }: { limit?: number; defaultLane?: boolean } = {}) {
+  const manifest = Bun.YAML.parse(readFileSync(join(fixtures, "alpha.yaml"), "utf8")) as { spec: Record<string, unknown> };
+  Object.assign(manifest.spec, {
+    orchestrator: { ...manifest.spec.orchestrator as object, model: "base-model" },
+    orchestrators, defaultLane,
+    execution: { requireReview: true, maxConcurrentWorkers: limit },
+  });
+  return manifest;
+}
+
+test("lane manifests validate optional caps and reject overlapping matches and duplicate names", () => {
+  expect(parseManifest(laneManifest([apiLane, webLane])).id).toBe("alpha");
+  expect(() => parseManifest(laneManifest([apiLane, { ...webLane, name: "api" }]))).toThrow(/duplicate.*api/i);
+  expect(() => parseManifest(laneManifest([apiLane, { name: "other", match: { labels: ["API"] } }]))).toThrow(/overlap.*label.*api/i);
+  expect(() => parseManifest(laneManifest([webLane, { name: "other", match: { titlePrefix: "[web] docs" } }]))).toThrow(/overlap.*titlePrefix/i);
+  expect(() => parseManifest(laneManifest([{ name: "empty", match: {} }]))).toThrow(/match/);
+  expect(() => parseManifest(laneManifest([{ ...apiLane, maxConcurrentWorkers: 0 }]))).toThrow(/api.*maxConcurrentWorkers/);
+  expect(() => parseManifest(laneManifest([apiLane], { limit: 0 }))).toThrow(/execution.maxConcurrentWorkers/);
+});
+
+test("each lane requires its own card proof and uses its own Run", async () => {
+  const f = fixture();
+  try {
+    const path = join(f.home, "lanes.yaml");
+    writeFileSync(path, JSON.stringify(laneManifest([apiLane, webLane])));
+    const env = f.register("alpha", path);
+    const deploy = ["project", "deploy", "alpha"];
+    const status = () => f.json(["project", "status", "alpha"]);
+    f.save({ ...f.state(), bots: [{ id: "preexisting", name: "Unrelated", specialty: "Unrelated" }] });
+    f.json(deploy, env);
+    const initial = f.state();
+    expect(initial.offers.map(({ name }) => name)).toEqual(["pod-alpha", "pod-alpha-api", "pod-alpha-web"]);
+    expect(new Set(initial.offers.map(({ purpose }) => purpose)).size).toBe(3);
+    expect(initial.runs).toEqual([]);
+    f.json(deploy, env);
+    expect(f.state().offers).toEqual(initial.offers);
+
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    const cycle = () => serviceCycle(f.store, orca, noIssues);
+    const apiProof = initial.offers[1]!.purpose, webProof = initial.offers[2]!.purpose;
+    f.save({ ...initial, bots: [
+      { id: "accepted-api", name: "pod-alpha-api", specialty: apiProof },
+      { id: "preexisting", name: "pod-alpha-web", specialty: webProof },
+      { id: "wrong-marker", name: "pod-alpha", specialty: apiProof },
+    ] });
+    await cycle();
+    expect(f.state().runs).toHaveLength(1);
+    expect(status()).toMatchObject({ state: "active", lanes: [
+      { name: "default", state: "awaiting_owner_acceptance", workerCount: 0 },
+      { name: "api", state: "active", bot: { id: "accepted-api" }, runId: "run-1", workerCount: 0 },
+      { name: "web", state: "awaiting_owner_acceptance", workerCount: 0 },
+    ] });
+    f.save({ ...f.state(), bots: [f.state().bots[0]!] });
+    f.accept("pod-alpha-web");
+    await cycle();
+    f.accept("pod-alpha");
+    await cycle();
+    expect(status().lanes).toEqual([
+      expect.objectContaining({ name: "default", state: "active", runId: "run-3" }),
+      expect.objectContaining({ name: "api", state: "active", runId: "run-1" }),
+      expect.objectContaining({ name: "web", state: "active", runId: "run-2" }),
+    ]);
+    expect(f.state().terminals).toHaveLength(3);
+    expect(f.state().repos).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("adding and removing lanes keeps the live default binding and collects retired workers", async () => {
+  const f = fixture();
+  const serverConfig = join(f.home, "gateway.json");
+  const token = "a".repeat(32);
+  writeFileSync(serverConfig, JSON.stringify({ principals: [{ id: "atlas", role: "atlas", projects: [], discoverProjects: true, token }] }), { mode: 0o600 });
+  const server = startGateway(serverConfig, 0, { database: f.db });
+  try {
+    const env = f.register("alpha");
+    const deploy = ["project", "deploy", "alpha"];
+    f.json(deploy, env);
+    f.accept("pod-alpha");
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    let finished = false;
+    orca.ensureTask = async (_, task) => task.title;
+    orca.dispatchWorker = async (_, taskId) => ({ dispatchId: taskId, worktree: join(f.home, "worker") });
+    orca.getExecutionStatus = async worker => finished ? { state: "succeeded", evidence: { kind: "worker_report", report: worker.runId } } : undefined;
+    const cycle = () => serviceCycle(f.store, orca, noIssues);
+    await cycle();
+    const original = f.state();
+    const path = join(f.home, "lanes.yaml");
+    const update = (lanes: unknown[]) => {
+      writeFileSync(path, JSON.stringify(laneManifest(lanes)));
+      f.json(["project", "register", path]);
+    };
+    const ingest = (number: number, title: string, labels: string[] = []) => {
+      f.store.ingestIssues("alpha", "github:fixtures/alpha", [{ sourceId: String(number), number, title, labels, state: "open", updatedAt: "2026-01-01T00:00:00Z" }], undefined);
+    };
+    update([apiLane]);
+    f.json(deploy, env);
+    expect(f.state()).toMatchObject({ bots: original.bots, runs: original.runs, terminals: original.terminals });
+    expect(f.state().offers.slice(original.offers.length)).toEqual([expect.objectContaining({ name: "pod-alpha-api" })]);
+    ingest(1, "Fallback");
+    ingest(2, "Waiting for API", ["api"]);
+    await cycle();
+    expect(f.store.workers("alpha")).toEqual([expect.objectContaining({ sourceId: "1", lane: "default", runId: "run-1" })]);
+    const get = (path: string) => fetch(`http://127.0.0.1:${server.port}${path}`, { headers: { Authorization: `Bearer ${token}` } });
+    const detail = await (await get("/v1/projects/alpha/status")).json();
+    expect(detail.lanes).toEqual([
+      expect.objectContaining({ name: "default", state: "active", workerCount: 1 }),
+      expect.objectContaining({ name: "api", state: "awaiting_owner_acceptance", workerCount: 0 }),
+    ]);
+    const portfolio = await (await get("/v1/portfolio/status")).json();
+    expect(portfolio.projects[0].lanes).toEqual(detail.lanes);
+
+    f.accept("pod-alpha-api");
+    await cycle();
+    const withApi = f.state();
+    expect(f.store.workers("alpha")[1]).toMatchObject({ sourceId: "2", lane: "api", runId: "run-2" });
+    update([]);
+    ingest(3, "After removal", ["api"]);
+    finished = true;
+    await cycle();
+    expect(f.store.workers("alpha").map(({ sourceId, lane, state }) => [sourceId, lane, state])).toEqual([
+      ["1", "default", "succeeded"], ["2", "api", "succeeded"], ["3", "default", "running"],
+    ]);
+    f.json(deploy, env);
+    expect(f.state()).toEqual(withApi);
+  } finally { await server.stop(true); f.close(); }
+});
+
+test("routing and atomic reservations enforce lane and project caps across concurrent dispatches", async () => {
+  const f = fixture();
+  try {
+    const path = join(f.home, "lanes.yaml");
+    writeFileSync(path, JSON.stringify(laneManifest([apiLane, webLane], { limit: 2 })));
+    f.json(["project", "deploy", "alpha"], f.register("alpha", path));
+    for (const name of ["pod-alpha", "pod-alpha-api", "pod-alpha-web"]) f.accept(name);
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    await serviceCycle(f.store, orca, noIssues);
+    const started: [string, string, string | undefined][] = [];
+    orca.ensureTask = async ({ runId }, { title }) => {
+      if (title.endsWith("#1")) await Bun.sleep(25);
+      return `${title.split("#").at(-1)}:${runId}`;
+    };
+    orca.dispatchWorker = async ({ runId }, taskId, _, model) => {
+      started.push([taskId.split(":")[0]!, runId, model]);
+      return { dispatchId: taskId, worktree: join(f.home, "worker") };
+    };
+    let complete = false;
+    orca.getExecutionStatus = async worker => complete && worker.sourceId === "1"
+      ? { state: "succeeded", evidence: { kind: "worker_report", report: worker.runId } } : undefined;
+    const ingest = (number: number, title: string, labels: string[], updatedAt = "2026-01-01T00:00:00Z") =>
+      f.store.ingestIssues("alpha", "github:fixtures/alpha", [{ sourceId: String(number), number, title, labels, state: "open", updatedAt }], undefined);
+    ingest(1, "API one", ["API"]);
+    ingest(2, "API two", ["api"]);
+    ingest(3, "[web] Page", []);
+    ingest(4, "Fallback", []);
+    ingest(5, "[web] Multiple matches", ["api"]);
+    const dispatch = (store = f.store) => dispatchIssues(store, orca, "alpha");
+    const concurrent = new Store(f.db);
+    try { await Promise.all([dispatch(), dispatch(concurrent)]); }
+    finally { concurrent.close(); }
+    expect(started.sort()).toEqual([["1", "run-2", "api-model"], ["3", "run-3", "base-model"]]);
+    expect(f.store.workers("alpha").map(({ sourceId, lane }) => [sourceId, lane])).toEqual([["1", "api"], ["3", "web"]]);
+
+    ingest(1, "Changed lane after dispatch", [], "2026-01-02T00:00:00Z");
+    complete = true;
+    await dispatch();
+    expect(started).toContainEqual(["2", "run-2", "api-model"]);
+    const starting = f.store.workers("alpha").find(worker => worker.sourceId === "2")!;
+    f.store.db.query("UPDATE worker_runs SET state='starting', starting_at=0 WHERE id=?").run(starting.id);
+    f.store.expireStartingWorkers(new Date());
+    await dispatch();
+    expect(started).toContainEqual(["4", "run-1", "base-model"]);
+    expect(f.store.workers("alpha").map(({ sourceId, lane, state }) => [sourceId, lane, state])).toEqual([
+      ["1", "api", "succeeded"], ["3", "web", "running"], ["2", "api", "failed"], ["4", "default", "running"],
+    ]);
+  } finally { f.close(); }
+});
+
+test("a project can opt out of the default lane and leave the project cap unset", async () => {
+  const f = fixture();
+  try {
+    const path = join(f.home, "lanes.yaml");
+    writeFileSync(path, JSON.stringify(laneManifest([apiLane, webLane], { defaultLane: false })));
+    f.json(["project", "deploy", "alpha"], f.register("alpha", path));
+    expect(f.state().offers.map(offer => offer.name)).toEqual(["pod-alpha-api", "pod-alpha-web"]);
+    for (const offer of f.state().offers) f.accept(offer.name);
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    await serviceCycle(f.store, orca, noIssues);
+    orca.ensureTask = async (_, { title }) => title;
+    orca.dispatchWorker = async (_, taskId) => ({ dispatchId: taskId, worktree: join(f.home, "worker") });
+    const updatedAt = "2026-01-01T00:00:00Z";
+    const issues = [
+      { number: 1, title: "API", labels: ["api"] }, { number: 2, title: "[web] Page" }, { number: 3, title: "No match" },
+    ].map(issue => ({ ...issue, sourceId: String(issue.number), state: "open", updatedAt }));
+    f.store.ingestIssues("alpha", "github:fixtures/alpha", issues, undefined);
+    const workers = await dispatchIssues(f.store, orca, "alpha");
+    expect(workers.map(({ sourceId, lane }) => [sourceId, lane])).toEqual([["1", "api"], ["2", "web"]]);
+  } finally { f.close(); }
+});
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), "pod-provisioning-"));
