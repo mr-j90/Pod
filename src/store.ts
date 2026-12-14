@@ -110,6 +110,14 @@ const eventSelect = `SELECT id, project_id AS projectId, source, source_id AS so
   received_at AS receivedAt, payload, envelope_metadata AS envelopeMetadata FROM events`;
 const holdsWorkerSlot = (worker: WorkerRun) => ["starting", "running", "unknown"].includes(worker.state);
 
+export function assertProjectRemovable({ inFlightWorkers, operations }: ReturnType<Store["projectRemovalSnapshot"]>) {
+  if (inFlightWorkers.length) {
+    const workers = inFlightWorkers.map(({ id, state, lane, runId }) => `${id} (${state}, lane ${lane}, Run ${runId})`);
+    throw new Error(`Wait for these in-flight workers before removing the project: ${workers.join(", ")}`);
+  }
+  if (operations.length) throw new Error(`Wait for ${operations.join(" and ")} before removing the project`);
+}
+
 export function defaultDatabasePath(): string {
   const current = join(homedir(), ".pod", "pod.sqlite");
   const legacy = join(homedir(), ".fleet", "fleet.sqlite");
@@ -347,6 +355,46 @@ export class Store {
     const latest = this.latestProvisioning(project.id);
     if ((latest?.state === "provisioning" && processRunning(latest.owner)) ||
         this.workers(project.id).some(worker => worker.state === "starting")) throw new Error(`Project ${project.id} has an operation in progress`);
+  }
+  projectRemovalSnapshot(id: string) {
+    const project = this.project(id);
+    if (!project) throw new Error(`Unknown project: ${id}`);
+    const deployments = this.provisioningRuns(id), latest = deployments[0];
+    const workers = this.workers(id);
+    const operations: string[] = [];
+    if (latest?.state === "provisioning" && processRunning(latest.owner)) operations.push("provisioning to finish");
+    const triageOwner = this.triageOwner(id);
+    if (triageOwner !== undefined && processRunning(triageOwner)) operations.push("issue triage to finish");
+    return { project, deployments, workers, operations, inFlightWorkers: workers.filter(holdsWorkerSlot) };
+  }
+  removeProject(reviewed: ReturnType<Store["projectRemovalSnapshot"]>, auditPosition: number) {
+    this.db.transaction(() => {
+      const { id } = reviewed.project;
+      const current = this.projectRemovalSnapshot(id);
+      assertProjectRemovable(current);
+      if (this.projectRemovedSince(id, auditPosition) || JSON.stringify(current) !== JSON.stringify(reviewed)) {
+        throw new Error("The project changed. Review the removal again.");
+      }
+      this.db.query("DELETE FROM worker_runs WHERE task_ref_id IN (SELECT id FROM task_refs WHERE project_id=?)").run(id);
+      for (const table of ["task_refs", "events", "source_cursors", "beat_schedule", "issue_triage", "provisioning_runs"]) {
+        this.db.query(`DELETE FROM ${table} WHERE project_id=?`).run(id);
+      }
+      if (this.db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='approvals'").get()) {
+        this.db.query("DELETE FROM approvals WHERE project_id=?").run(id);
+      }
+      this.db.query("DELETE FROM dependencies WHERE project_id=? OR depends_on=?").run(id, id);
+      this.db.query("DELETE FROM messages WHERE sender=? OR recipient=?").run(id, id);
+      this.db.query("DELETE FROM projects WHERE id=?").run(id);
+      this.audit("project.remove", id);
+    }).immediate();
+  }
+  auditPosition() {
+    return this.db.query<{ id: number }, []>("SELECT COALESCE(MAX(id), 0) AS id FROM audit_log").get()!.id;
+  }
+  projectRemovedSince(id: string, auditPosition: number) {
+    // A matching project row may belong to a new registration after an asynchronous operation.
+    return !!this.db.query("SELECT 1 FROM audit_log WHERE id>? AND action='project.remove' AND detail=? LIMIT 1")
+      .get(auditPosition, id);
   }
   provisioningRuns(project: string) {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC`).all(project);

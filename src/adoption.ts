@@ -2,16 +2,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { assertCheckout, validateGitCheckout } from "./checkout";
 import { projectLanes, specFor } from "./core";
 import { OrcaAdapter, type ProjectResources } from "./orca";
 import { listWorkers, planProjectProposal, projectExecutionStatus, requireCapabilities } from "./orchestrator";
-import { activeLane, defaultDatabasePath, laneResources, manifestHash, offerWaitMs, processRunning, Store, type DeploymentResources, type Project } from "./store";
+import { activeLane, defaultDatabasePath, laneResources, manifestHash, processRunning, Store, type DeploymentResources, type Project } from "./store";
+import { assertPlainTerminal, confirmInTerminal, requireConfirmationTTY } from "./terminal";
 
-const agentMarkers = ["ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN", "ORCA_STRUCTURED_SESSION",
-  "ORCA_CHAT_SCRATCH_DIR", "ORCA_TERMINAL_HANDLE"];
 type LocalBot = Awaited<ReturnType<OrcaAdapter["localBots"]>>[number];
 
 function assertAvailable(store: Store, bot: LocalBot, runId?: string) {
@@ -38,33 +36,15 @@ function selectedRun(runs: Awaited<ReturnType<OrcaAdapter["botRuns"]>>, runId?: 
   return matches[0]!;
 }
 
-async function confirmAdoption() {
-  const input = createInterface({ input: process.stdin });
-  let expired = false;
-  const timer = setTimeout(() => {
-    expired = true;
-    input.close();
-  }, offerWaitMs);
-  try {
-    process.stderr.write("Adopt this bot? [y/N] ");
-    for await (const answer of input) return /^y(?:es)?$/i.test(answer.trim()) ? "accepted" : "declined";
-    return expired ? "expired" : "declined";
-  } finally { clearTimeout(timer); input.close(); }
-}
-
 export async function adoptFromTerminal(args: string[]) {
-  if (agentMarkers.some(name => process.env[name])) {
-    throw new Error("Run pod adopt from a plain terminal outside an Orca agent session");
-  }
+  assertPlainTerminal("pod adopt");
   const { positionals, values } = parseArgs({ args, allowPositionals: true, options: {
     project: { type: "string" }, lane: { type: "string", default: "default" }, run: { type: "string" }, yes: { type: "boolean" },
   } });
   if (positionals.length !== 1 || !positionals[0]?.trim() || !values.project || !values.lane) {
     throw new Error("Usage: pod adopt <bot> --project <id> [--lane <name>] [--run <id>] [--yes]");
   }
-  if (!values.yes && (!process.stdin.isTTY || !process.stderr.isTTY)) {
-    throw new Error("Adoption requires an interactive TTY. Use --yes to confirm from a plain terminal without a prompt.");
-  }
+  requireConfirmationTTY("Adoption", values.yes);
   const database = defaultDatabasePath();
   if (!existsSync(database)) throw new Error(`Unknown project: ${values.project}`);
   const store = new Store(database);
@@ -101,7 +81,7 @@ async function adoptBot(store: Store, orca: OrcaAdapter, selector: string, proje
     ...(offered && { supersedesOffer: offered.name }),
   };
   process.stderr.write(JSON.stringify(preview, null, 2).replace(/[\u007f-\u009f]/g, "") + "\n");
-  const decision = yes ? "accepted" : await confirmAdoption();
+  const decision = yes ? "accepted" : await confirmInTerminal("Adopt this bot?");
   if (decision !== "accepted") return { projectId, lane, state: decision };
   const current = findBot(await orca.localBots(), bot.id);
   const currentRun = existingRun && selectedRun(await orca.botRuns(bot.id), runId);

@@ -173,6 +173,7 @@ export function startGateway(configPath: string, port = 0, options: {
       if (!input.success) return reply({ error: 'Expected a GitHub owner/repo or Project manifest' }, 400);
       const store = openStore();
       try {
+        const auditPosition = store.auditPosition();
         const data = input.data;
         let project: Project, repository: string | undefined;
         try {
@@ -203,6 +204,7 @@ export function startGateway(configPath: string, port = 0, options: {
         try { ({ checkout } = planProjectProposal(project, repoPath)); }
         catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid deployment plan' }, 400); }
         const registered = store.db.transaction(() => {
+          if (store.projectRemovedSince(project.id, auditPosition)) throw new Error(`Project ${project.id} was removed while preparing the proposal`);
           if (!allowed()) return false;
           const old = store.project(project.id);
           if (old && old.manifest !== project.manifest && old.state !== 'draft' &&

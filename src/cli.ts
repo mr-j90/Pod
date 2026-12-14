@@ -9,6 +9,7 @@ import { deployProject, dispatchIssues, listWorkers, projectExecutionStatus, syn
 import { atlasStatus, deployAtlas, runAtlasMcp } from "./atlas";
 import { down, runService, serviceSettings, serviceStatus, up } from "./service";
 import { adoptFromTerminal, runBotMcp } from "./adoption";
+import { removeFromTerminal } from "./removal";
 
 const help = `Usage: pod [--help] [--version] [--json] <command>
 
@@ -23,6 +24,7 @@ Commands:
   project dispatch <id>            Dispatch workers for stored GitHub issues
   project status <id>              Show a project
   project pause|resume|archive <id> Change lifecycle state
+  project remove <id> [--yes]      Permanently remove a project from a plain terminal
   projects list                    List projects
   status                           Show service health and portfolio status
   gateway serve <config> [port]    Serve scoped loopback HTTP (default port 8787)
@@ -78,6 +80,8 @@ export async function runCli(args = process.argv.slice(2)) {
         const store = new Store(arg(2));
         try { await runService(store, arg(3), Number(arg(4))); }
         finally { store.close(); }
+      } else if (command === "project remove") {
+        output(await removeFromTerminal(words.slice(2)));
       } else if (command === "project plan") {
         requireCount(3); const project = readManifest(arg(2));
         const cardAction = specFor(project).orchestrators === undefined ? "post an Orca bot card" : "post Orca bot cards";
@@ -104,6 +108,7 @@ export async function runCli(args = process.argv.slice(2)) {
             case "beat tick": requireCount(2); output(await tick(store, { token: process.env.GITHUB_TOKEN })); break;
             case "beat poll": {
               requireCount(4);
+              const auditPosition = store.auditPosition();
               const project = store.project(arg(2));
               if (!project) throw new Error(`Unknown project: ${arg(2)}`);
               const repository = arg(3);
@@ -112,7 +117,7 @@ export async function runCli(args = process.argv.slice(2)) {
               const repos = specFor(project).integrations?.github?.repositories;
               if (!Array.isArray(repos) || !repos.some(repo => githubRepository(repo) && githubSource(repo) === source)) throw new Error("Repository is not configured for this project");
               if (project.state === "paused" || project.state === "archived") throw new Error("Paused or archived projects cannot be polled");
-              output(await pollRepository(store, project.id, repository, { token: process.env.GITHUB_TOKEN })); break;
+              output(await pollRepository(store, project.id, repository, { token: process.env.GITHUB_TOKEN, auditPosition })); break;
             }
             case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
             case "projects list": requireCount(2); output(store.projects()); break;

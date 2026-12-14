@@ -927,21 +927,14 @@ function fixture() {
 const agentMarkers = ["ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN", "ORCA_STRUCTURED_SESSION",
   "ORCA_CHAT_SCRATCH_DIR", "ORCA_TERMINAL_HANDLE"];
 
-function adoptionFixture() {
+function terminalFixture(extra: (f: ReturnType<typeof fixture>) => Record<string, string> = () => ({})) {
   const f = fixture();
-  const env = { ...f.env, ...Object.fromEntries(agentMarkers.map(name => [name, undefined])),
-    POD_TEST_OWNER_SERVICE: "1", POD_ORCA_REPO_PATH: prepareCheckout(join(f.home, "alpha"), "fixtures/alpha") };
-  const bot = { id: "existing-bot", name: "Existing bot", specialty: "Maintain Alpha", model: "existing-model" };
-  f.save({ ...f.state(), bots: [bot] });
-  const manifest = laneManifest([apiLane, webLane]);
-  manifest.spec.integrations = { github: { repositories: ["fixtures/alpha"], issueTitlePrefix: "[pod]" } };
-  f.store.register(parseManifest(manifest));
-  const args = ["adopt", bot.name, "--project", "alpha", "--lane", "api"];
-  const run = (words = args, extra: Record<string, string> = {}) =>
-    spawnSync(process.execPath, [cli, ...words], { env: { ...env, ...extra }, encoding: "utf8", input: "y\n" });
-  const interactive = async (answer: string | undefined, onPrompt: () => void, bunFlags: string[] = [], adoptArgs: string[] = []) => {
+  const env = { ...f.env, ...Object.fromEntries(agentMarkers.map(name => [name, undefined])), ...extra(f) };
+  const run = (args: string[], extra: Record<string, string> = {}) =>
+    spawnSync(process.execPath, [cli, ...args], { env: { ...env, ...extra }, encoding: "utf8", input: "y\n" });
+  const interactive = async (args: string[], answer: string | undefined, onPrompt: () => void, bunFlags: string[] = []) => {
     let output = "", prompted = false, promptError: unknown;
-    const child = Bun.spawn([process.execPath, ...bunFlags, cli, ...args, ...adoptArgs], { env, terminal: {
+    const child = Bun.spawn([process.execPath, ...bunFlags, cli, ...args], { env, terminal: {
       data(terminal, bytes) {
         output += new TextDecoder().decode(bytes);
         if (prompted || !output.includes("[y/N]")) return;
@@ -958,6 +951,22 @@ function adoptionFixture() {
       return { status, output };
     } finally { clearTimeout(timer); child.terminal?.close(); }
   };
+  return { ...f, runFromTerminal: run, interactive };
+}
+
+function adoptionFixture() {
+  const f = terminalFixture(({ home }) => ({
+    POD_TEST_OWNER_SERVICE: "1", POD_ORCA_REPO_PATH: prepareCheckout(join(home, "alpha"), "fixtures/alpha"),
+  }));
+  const bot = { id: "existing-bot", name: "Existing bot", specialty: "Maintain Alpha", model: "existing-model" };
+  f.save({ ...f.state(), bots: [bot] });
+  const manifest = laneManifest([apiLane, webLane]);
+  manifest.spec.integrations = { github: { repositories: ["fixtures/alpha"], issueTitlePrefix: "[pod]" } };
+  f.store.register(parseManifest(manifest));
+  const args = ["adopt", bot.name, "--project", "alpha", "--lane", "api"];
+  const run = (words = args, extra?: Record<string, string>) => f.runFromTerminal(words, extra);
+  const interactive = (answer: string | undefined, onPrompt: () => void, bunFlags: string[] = [], adoptArgs: string[] = []) =>
+    f.interactive([...args, ...adoptArgs], answer, onPrompt, bunFlags);
   return { ...f, bot, manifest, args, runAdopt: run, interactive };
 }
 
@@ -1014,6 +1023,269 @@ globalThis.setTimeout = (callback, ms, ...args) => wait(callback, ms === 300_000
     expect(f.store.latestProvisioning("alpha")).toBeNull();
     expect(f.state()).toEqual(before);
   } finally { f.close(); }
+});
+
+const removeAlpha = ["project", "remove", "alpha"];
+
+test("project removal requires a plain terminal and defaults to keeping the project", async () => {
+  const f = terminalFixture();
+  try {
+    f.register("alpha");
+    for (const marker of agentMarkers) {
+      for (const flags of [[], ["--yes"]]) {
+        const blocked = f.runFromTerminal([...removeAlpha, ...flags], { [marker]: "agent", POD_TEST_NO_ORCA: "1" });
+        expect(blocked.status).toBe(1);
+        expect(blocked.stderr).toMatch(/^Run pod project remove from a plain terminal/i);
+      }
+    }
+    const piped = f.runFromTerminal(removeAlpha, { POD_TEST_NO_ORCA: "1" });
+    expect(piped.status).toBe(1);
+    expect(piped.stderr).toMatch(/TTY.*--yes/i);
+    const declined = await f.interactive(removeAlpha, "", () => expect(f.store.project("alpha")).not.toBeNull());
+    expect(declined.status).toBe(0);
+    expect(declined.output).toContain("declined");
+    expect(f.store.project("alpha")).not.toBeNull();
+    const confirmed = await f.interactive(removeAlpha, "y", () => expect(f.store.project("alpha")).not.toBeNull());
+    expect(confirmed.status).toBe(0);
+    expect(confirmed.output).toContain("removed");
+    expect(f.store.project("alpha")).toBeNull();
+  } finally { f.close(); }
+});
+
+test("project removal lists all occupied worker slots and rechecks after the prompt", async () => {
+  const f = terminalFixture();
+  try {
+    const { ingest } = await activeLanes(f, [apiLane]);
+    for (const number of [1, 2, 3]) ingest(number, "Work", []);
+    const project = f.store.project("alpha")!;
+    const events = f.store.events("alpha");
+    const reserve = (index: number) => f.store.reserveWorker(project, events[index]!, "run-1", 3)!.id;
+    const workers: string[] = [];
+    const raced = await f.interactive(removeAlpha, "y", () => workers.push(reserve(0)));
+    expect(raced.status).toBe(1);
+    expect(raced.output).toContain(workers[0]!);
+    workers.push(reserve(1), reserve(2));
+    f.store.startWorker(workers[1]!, "dispatch", null);
+    f.store.db.query("UPDATE worker_runs SET state='unknown' WHERE id=?").run(workers[2]!);
+    const denied = f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" });
+    expect(denied.status).toBe(1);
+    for (const worker of workers) expect(denied.stderr).toContain(worker);
+    for (const state of ["starting", "running", "unknown"]) expect(denied.stderr).toContain(state);
+    expect(f.store.workers("alpha")).toHaveLength(3);
+    expect(f.store.project("alpha")).not.toBeNull();
+    expect(f.store.auditLog()).not.toContainEqual(expect.objectContaining({ action: "project.remove" }));
+  } finally { f.close(); }
+});
+
+test("removal clears Pod records atomically and leaves bots, Runs and the checkout for the owner", async () => {
+  const f = terminalFixture();
+  try {
+    const path = join(f.home, "lanes.yaml");
+    const manifest = laneManifest([apiLane, webLane]);
+    manifest.spec.policies = { ...manifest.spec.policies as object, allowCrossProjectAccess: true };
+    writeFileSync(path, JSON.stringify(manifest));
+    const { POD_ORCA_REPO_PATH: checkout, ...env } = f.register("alpha", path);
+    f.json(["project", "deploy", "alpha"], { ...env, POD_ORCA_REPO_PATH: checkout });
+    f.accept("pod-alpha");
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    await serviceCycle(f.store, orca, noIssues);
+    const source = "github:fixtures/alpha", updatedAt = "2026-01-01T00:00:00Z";
+    f.store.ingestIssues("alpha", source, [{ sourceId: "1", updatedAt }], updatedAt);
+    const worker = f.store.reserveWorker(f.store.project("alpha")!, f.store.events("alpha")[0]!, "run-1", 1)!;
+    f.store.settleWorker(worker.id, "succeeded", { summary: "Done" });
+    f.store.db.exec(`CREATE TABLE approvals (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id));
+      INSERT INTO approvals VALUES ('legacy-approval', 'alpha');
+      INSERT INTO issue_triage VALUES ('alpha', 'github:fixtures/alpha', '1', 2147483647, NULL);`);
+    const beta = readManifest(join(fixtures, "beta.yaml"));
+    const betaManifest = JSON.parse(beta.manifest);
+    betaManifest.spec.policies.allowCrossProjectAccess = true;
+    f.store.register({ ...beta, manifest: JSON.stringify(betaManifest) });
+    f.store.dependency("alpha", "beta", "outgoing");
+    f.store.dependency("beta", "alpha", "incoming");
+    f.store.send("alpha", "beta", "outgoing", "body");
+    f.store.send("beta", "alpha", "incoming", "body");
+    const keptMessage = f.store.send("beta", "beta", "keep", "body");
+    f.json(["project", "archive", "alpha"]);
+    const keptOrca = f.state();
+    const config = readFileSync(join(checkout, ".git", "config"), "utf8");
+    const remove = () => f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" });
+    f.store.db.exec(`CREATE TRIGGER reject_removal BEFORE INSERT ON audit_log WHEN NEW.action='project.remove'
+      BEGIN SELECT RAISE(ABORT, 'audit failed'); END;`);
+    expect(remove().stderr).toContain("audit failed");
+    expect(f.store.project("alpha")?.state).toBe("archived");
+    expect(f.store.workers("alpha")).toHaveLength(1);
+    expect(f.store.dependencies()).toHaveLength(2);
+    f.store.db.exec("DROP TRIGGER reject_removal");
+
+    const removed = remove();
+    expect(removed.status).toBe(0);
+    expect(JSON.parse(removed.stderr)).toMatchObject({
+      project: { id: "alpha", state: "archived" },
+      lanes: [
+        { name: "default", bots: ["pod-alpha"], runs: ["run-1"] },
+        { name: "api", pendingOffers: ["pod-alpha-api"] },
+        { name: "web", pendingOffers: ["pod-alpha-web"] },
+      ],
+      kept: expect.arrayContaining(["Everything on GitHub"]),
+      recordedCheckouts: [checkout],
+    });
+    expect(JSON.parse(removed.stdout)).toMatchObject({ projectId: "alpha", state: "removed" });
+    expect(f.state()).toEqual(keptOrca);
+    expect(readFileSync(join(checkout, ".git", "config"), "utf8")).toBe(config);
+    const tables = ["provisioning_runs", "approvals", "events", "source_cursors", "beat_schedule", "issue_triage", "task_refs", "worker_runs", "dependencies"];
+    for (const table of tables) expect(f.store.db.query(`SELECT * FROM ${table}`).all()).toEqual([]);
+    expect(f.store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+    expect(f.store.messages().map(message => message.id)).toEqual([keptMessage]);
+    expect(f.json(["projects", "list"]).map((item: { id: string }) => item.id)).toEqual(["beta"]);
+    expect(f.store.auditLog()).toContainEqual(expect.objectContaining({ action: "project.remove", detail: "alpha" }));
+
+    const previous = process.env.POD_DB;
+    process.env.POD_DB = f.db;
+    const health = spyOn(service, "serviceStatus").mockResolvedValue({ loaded: false, running: false, healthy: false, url: "", log: "" });
+    const output = spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      await runCli(["status"]);
+      expect(JSON.parse(String(output.mock.calls[0]?.[0])).projects.map((item: { id: string }) => item.id)).toEqual(["beta"]);
+    } finally {
+      output.mockRestore(); health.mockRestore();
+      if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    }
+    await expect(dispatchIssues(f.store, orca, "alpha")).rejects.toThrow(/unknown project/i);
+    const betaPath = prepareCheckout(join(f.home, "beta"), "fixtures/beta");
+    const adopted = f.runFromTerminal(["adopt", "pod-alpha", "--project", "beta", "--yes"], {
+      POD_TEST_OWNER_SERVICE: "1", POD_ORCA_REPO_PATH: betaPath,
+    });
+    expect(adopted.status).toBe(0);
+    expect(JSON.parse(adopted.stdout)).toMatchObject({ projectId: "beta", botId: keptOrca.bots[0]!.id });
+    expect(f.json(["project", "register", path])).toMatchObject({ id: "alpha", state: "draft" });
+    expect(f.store.provisioningRuns("alpha")).toEqual([]);
+  } finally { f.close(); }
+});
+
+test("removal waits for live provisioning and triage to finish their external operations", () => {
+  const f = terminalFixture();
+  try {
+    f.register("alpha");
+    const { run } = f.store.beginDeployment(f.store.project("alpha")!);
+    const remove = () => f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" });
+    expect(remove().stderr).toContain("Wait for provisioning to finish");
+    f.store.saveProvisioning(run, {}, "active");
+    f.store.db.query("INSERT INTO issue_triage VALUES ('alpha', 'github:fixtures/alpha', '1', ?, ?)").run(process.pid, Date.now());
+    expect(remove().stderr).toContain("Wait for issue triage to finish");
+    f.store.finishIssueTriage("alpha");
+    expect(remove().status).toBe(0);
+    expect(f.store.project("alpha")).toBeNull();
+  } finally { f.close(); }
+});
+
+test("a card read that races removal cannot provision the old bot after the same project is registered again", async () => {
+  const f = terminalFixture();
+  const resume = Promise.withResolvers<void>();
+  let cycle: Promise<unknown> | undefined;
+  try {
+    const env = f.register("alpha");
+    const deploy = ["project", "deploy", "alpha"];
+    f.json(deploy, env);
+    const oldCard = f.state().offers[0]!;
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    const lookup = orca.findAcceptedBot.bind(orca), parked = Promise.withResolvers<void>();
+    orca.findAcceptedBot = async (...args) => {
+      if (args[0]?.offer?.purpose === oldCard.purpose) {
+        parked.resolve();
+        await resume.promise;
+      }
+      return lookup(...args);
+    };
+    cycle = serviceCycle(f.store, orca, noIssues);
+    await Promise.race([parked.promise, cycle]);
+    expect(f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" }).status).toBe(0);
+    f.json(["project", "register", join(fixtures, "alpha.yaml")]);
+    f.json(deploy, env);
+    f.save({ ...f.state(), bots: [{ id: "old-card", name: oldCard.name, specialty: oldCard.purpose }] });
+    const afterAccept = f.state();
+    resume.resolve();
+    await cycle;
+    await serviceCycle(f.store, orca, noIssues);
+    expect(f.store.botBindings("old-card", oldCard.purpose).lanes).toEqual([]);
+    expect(f.store.project("alpha")?.state).toBe("awaiting_owner_acceptance");
+    expect(f.state()).toEqual(afterAccept);
+  } finally { resume.resolve(); await cycle; f.close(); }
+});
+
+test("a service Beat poll racing removal cannot publish into a new registration or clear its lease", async () => {
+  const f = terminalFixture();
+  const resume = Promise.withResolvers<void>(), finishNew = Promise.withResolvers<void>();
+  let cycle: Promise<unknown> | undefined, next: Promise<unknown> | undefined;
+  try {
+    const path = join(fixtures, "alpha.yaml"), source = "github:fixtures/alpha";
+    const project = readManifest(path);
+    const activate = () => {
+      f.store.register(project);
+      const { run } = f.store.beginDeployment(project);
+      f.store.saveProvisioning(run, {}, "active");
+    };
+    activate();
+    const orca = f.adapter({ POD_TEST_NO_ORCA: "1" });
+    const parked = Promise.withResolvers<void>(), nextParked = Promise.withResolvers<void>();
+    const now = new Date("2026-01-01T00:00:00.000Z");
+    cycle = serviceCycle(f.store, orca, { now, poll: async () => {
+      parked.resolve();
+      await resume.promise;
+      return { issues: [{ sourceId: "1", number: 1, title: "Old poll", state: "open", updatedAt: now.toISOString(), url: "" }], cursor: now.toISOString() };
+    } });
+    await Promise.race([parked.promise, cycle]);
+    expect(f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" }).status).toBe(0);
+    expect(f.store.db.query("SELECT * FROM beat_schedule").all()).toEqual([]);
+    let polledAfterRemoval = false;
+    await serviceCycle(f.store, orca, { now, poll: async () => {
+      polledAfterRemoval = true;
+      return { issues: [] };
+    } });
+    expect(polledAfterRemoval).toBe(false);
+    activate();
+    next = serviceCycle(f.store, orca, { now, poll: async () => {
+      nextParked.resolve();
+      await finishNew.promise;
+      return { issues: [] };
+    } });
+    await Promise.race([nextParked.promise, next]);
+    resume.resolve();
+    await cycle;
+    expect(f.store.events("alpha")).toEqual([]);
+    expect(f.store.cursor("alpha", source)).toBeUndefined();
+    expect(f.store.db.query("SELECT poll_pid, next_at FROM beat_schedule").all()).toEqual([{ poll_pid: process.pid, next_at: "" }]);
+  } finally { resume.resolve(); finishNew.resolve(); await Promise.all([cycle, next]); f.close(); }
+});
+
+test("an Atlas proposal awaiting checkout discovery cannot restore a removed project", async () => {
+  const f = terminalFixture();
+  const { POD_ORCA_REPO_PATH: checkout } = f.register("alpha");
+  const config = join(f.home, "gateway.json"), token = "a".repeat(32);
+  writeFileSync(config, JSON.stringify({ principals: [{ id: "atlas", role: "atlas", projects: [], discoverProjects: true, token }] }), { mode: 0o600 });
+  f.store.beginAtlasDeployment("http://127.0.0.1:8787/mcp");
+  f.store.saveAtlasDeployment({ name: "Atlas", id: "atlas", state: "active" }, "active");
+  const orca = f.adapter({ POD_TEST_NO_ORCA: "1" });
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  orca.registeredCheckout = async () => {
+    parked.resolve();
+    await resume.promise;
+    return checkout;
+  };
+  const server = startGateway(config, 0, { database: f.db, orca });
+  const proposal = fetch(`http://127.0.0.1:${server.port}/v1/projects/propose`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ repository: "fixtures/alpha" }),
+  });
+  try {
+    await Promise.race([parked.promise, proposal]);
+    expect(f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" }).status).toBe(0);
+    resume.resolve();
+    const response = await proposal;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("was removed") });
+    expect(f.store.project("alpha")).toBeNull();
+    expect(f.state().offers).toEqual([]);
+  } finally { resume.resolve(); await proposal; await server.stop(true); f.close(); }
 });
 
 test("adoption reuses only the selected bot-coordinated Run and dispatches and collects work for the bound lane", async () => {
@@ -1401,7 +1673,7 @@ test("unknown templates, unsupported offers and shell callers cannot provision O
 });
 
 test("Atlas's installed tool reaches the loopback gateway and proposes the card in its Home Chat", async () => {
-  const f = fixture();
+  const f = terminalFixture();
   const config = join(f.home, "gateway.json");
   writeFileSync(config, JSON.stringify({ principals: [] }), { mode: 0o600 });
   const server = startGateway(config, 0, { database: f.db, orca: f.adapter() });
@@ -1434,6 +1706,19 @@ test("Atlas's installed tool reaches the loopback gateway and proposes the card 
     expect(JSON.parse((portfolio.content as { text: string }[])[0].text).projects).toEqual([
       { id: "alpha", name: "Alpha", state: "active", bot: { id: "bot-2", state: "active" }, workerStatus: {} },
     ]);
+    expect((await client.listTools()).tools.map(tool => tool.name)).not.toContain("pod_remove_project");
+    const denied = await client.callTool({ name: "pod_remove_project", arguments: { id: "alpha" } });
+    expect(denied.isError).toBe(true);
+    const token = readFileSync(`${f.db}.atlas-token`, "utf8");
+    const headers = { Authorization: `Bearer ${token}` };
+    for (const [method, action] of [["DELETE", "alpha"], ["POST", "alpha/remove"]]) {
+      expect((await fetch(`http://127.0.0.1:${server.port}/v1/projects/${action}`, { method, headers })).status).toBe(404);
+    }
+    expect(f.store.project("alpha")?.state).toBe("active");
+    expect(f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" }).status).toBe(0);
+    const after = await client.callTool({ name: "pod_get_portfolio_status" });
+    expect(JSON.parse((after.content as { text: string }[])[0].text).projects).toEqual([]);
+    expect(f.store.activeAtlas()?.bot.id).toBe("bot-1");
     expect(proxied).toBe(0);
   } finally { await client.close(); await server.stop(true); await proxy.stop(true); f.close(); }
 });
