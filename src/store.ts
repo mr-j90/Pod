@@ -99,7 +99,8 @@ export class Store {
       addColumn("worker_runs", "lane", "TEXT NOT NULL DEFAULT 'default'");
       addColumn("worker_runs", "lookup_error", "TEXT");
       if (addColumn("worker_runs", "launch_pending", "INTEGER NOT NULL DEFAULT 0")) {
-        this.db.exec("UPDATE worker_runs SET launch_pending=1 WHERE state='starting'");
+        this.db.exec(`UPDATE worker_runs SET launch_pending=1 WHERE state='starting'
+          AND task_ref_id IN (SELECT id FROM task_refs WHERE task_id IS NOT NULL)`);
       }
       for (const [table, schema, fields, approvalTable] of [
         ["provisioning_runs", deploymentSchema, deploymentColumns, "approvals"],
@@ -129,25 +130,31 @@ export class Store {
       if (old && old.manifest !== project.manifest) {
         this.assertNoStartingOperation(old);
         const latest = this.latestProvisioning(project.id);
-        if (latest?.manifestHash === manifestHash(old.manifest) && canUpdateLanes(old, project)) {
+        if (latest) {
           const { repoPath, checkoutIdentity, checkoutKey, lanes: oldBindings, ...defaultBinding }: DeploymentResources = JSON.parse(latest.resources);
           const oldSpec = specFor(old), spec = specFor(project);
-          const oldLanes = new Map(projectLanes(project.id, oldSpec, oldSpec.orchestrator?.model).map(lane => [lane.name, lane]));
-          const lanes = projectLanes(project.id, spec, spec.orchestrator?.model);
-          const retained: Record<string, LaneResources> = {};
-          const resources: DeploymentResources = { repoPath, checkoutIdentity, checkoutKey, lanes: retained };
-          for (const { name, model } of lanes) {
-            const prior = oldLanes.get(name);
-            if (!prior || prior.model !== model) continue;
-            if (name === "default") Object.assign(resources, defaultBinding);
-            else if (oldBindings && Object.hasOwn(oldBindings, name)) retained[name] = oldBindings[name]!;
+          if (oldSpec.orchestrators !== undefined || spec.orchestrators !== undefined || oldBindings) {
+            const retained: Record<string, LaneResources> = {};
+            const resources: DeploymentResources = { repoPath, lanes: retained };
+            let deploymentState: ProvisioningRun["state"] = "awaiting_owner_acceptance";
+            if (latest.manifestHash === manifestHash(old.manifest) && canUpdateLanes(old, project)) {
+              Object.assign(resources, { checkoutIdentity, checkoutKey });
+              const oldLanes = new Map(projectLanes(project.id, oldSpec, oldSpec.orchestrator?.model).map(lane => [lane.name, lane]));
+              const lanes = projectLanes(project.id, spec, spec.orchestrator?.model);
+              for (const { name, model } of lanes) {
+                const prior = oldLanes.get(name);
+                if (!prior || prior.model !== model) continue;
+                if (name === "default") Object.assign(resources, defaultBinding);
+                else if (oldBindings && Object.hasOwn(oldBindings, name)) retained[name] = oldBindings[name]!;
+              }
+              const ready = lanes.filter(({ name }) => activeLane(laneResources(resources, name))).length;
+              const keepActive = old.state === "active" || old.state === "paused";
+              if (keepActive && ready === lanes.length) deploymentState = "active";
+              state = old.state === "paused" ? "paused" : keepActive && ready ? "active" : "awaiting_owner_acceptance";
+            }
+            this.db.query(`INSERT INTO provisioning_runs (${deploymentColumns}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`)
+              .run(crypto.randomUUID(), project.id, manifestHash(project.manifest), deploymentState, JSON.stringify(resources), process.pid, new Date().toISOString());
           }
-          const ready = lanes.filter(({ name }) => activeLane(laneResources(resources, name))).length;
-          const keepActive = old.state === "active" || old.state === "paused";
-          const deploymentState = keepActive && ready === lanes.length ? "active" : "awaiting_owner_acceptance";
-          this.db.query(`INSERT INTO provisioning_runs (${deploymentColumns}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`)
-            .run(crypto.randomUUID(), project.id, manifestHash(project.manifest), deploymentState, JSON.stringify(resources), process.pid, new Date().toISOString());
-          state = old.state === "paused" ? "paused" : keepActive && ready ? "active" : "awaiting_owner_acceptance";
         }
       }
       this.db.query(`INSERT INTO projects(id, name, manifest, state) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
