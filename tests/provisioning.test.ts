@@ -12,7 +12,7 @@ import { serviceCycle, serviceSettings, serviceStatus } from "../src/service";
 import * as service from "../src/service";
 import { runCli } from "../src/cli";
 import { Store } from "../src/store";
-import { parseManifest } from "../src/core";
+import { parseManifest, readManifest } from "../src/core";
 import { dispatchIssues, syncWorkers } from "../src/orchestrator";
 import type { OrcaFixture } from "./fixtures/provisioning/orca";
 import { prepareCheckout } from "./fixtures/provisioning/checkout";
@@ -923,6 +923,242 @@ function fixture() {
   };
   return { home, db, env, store, run, json, state, save, adapter, accept, register, close() { store.close(); rmSync(home, { force: true, recursive: true }); } };
 }
+
+const agentMarkers = ["ORCA_AGENT_SESSION_ID", "ORCA_AGENT_SESSION_SPAWN_TOKEN", "ORCA_STRUCTURED_SESSION",
+  "ORCA_CHAT_SCRATCH_DIR", "ORCA_TERMINAL_HANDLE"];
+
+function adoptionFixture() {
+  const f = fixture();
+  const env = { ...f.env, ...Object.fromEntries(agentMarkers.map(name => [name, undefined])),
+    POD_TEST_OWNER_SERVICE: "1", POD_ORCA_REPO_PATH: prepareCheckout(join(f.home, "alpha"), "fixtures/alpha") };
+  const bot = { id: "existing-bot", name: "Existing bot", specialty: "Maintain Alpha", model: "existing-model" };
+  f.save({ ...f.state(), bots: [bot] });
+  const manifest = laneManifest([apiLane, webLane]);
+  manifest.spec.integrations = { github: { repositories: ["fixtures/alpha"], issueTitlePrefix: "[pod]" } };
+  f.store.register(parseManifest(manifest));
+  const args = ["adopt", bot.name, "--project", "alpha", "--lane", "api"];
+  const run = (words = args, extra: Record<string, string> = {}) =>
+    spawnSync(process.execPath, [cli, ...words], { env: { ...env, ...extra }, encoding: "utf8", input: "y\n" });
+  const interactive = async (answer: string | undefined, onPrompt: () => void, bunFlags: string[] = []) => {
+    let output = "", prompted = false, promptError: unknown;
+    const child = Bun.spawn([process.execPath, ...bunFlags, cli, ...args], { env, terminal: {
+      data(terminal, bytes) {
+        output += new TextDecoder().decode(bytes);
+        if (prompted || !output.includes("[y/N]")) return;
+        prompted = true;
+        try { onPrompt(); } catch (error) { promptError = error; child.kill(); return; }
+        if (answer !== undefined) terminal.write(answer + "\n");
+      },
+    } });
+    const timer = setTimeout(() => child.kill(), 5000);
+    try {
+      const status = await child.exited;
+      if (promptError) throw promptError;
+      expect(prompted).toBe(true);
+      return { status, output };
+    } finally { clearTimeout(timer); child.terminal?.close(); }
+  };
+  return { ...f, bot, manifest, args, runAdopt: run, interactive };
+}
+
+test("adoption refuses agent sessions even with --yes and refuses piped confirmation", () => {
+  const f = adoptionFixture();
+  try {
+    const before = f.state();
+    for (const name of agentMarkers) {
+      const result = f.runAdopt([...f.args, "--yes"], { [name]: "agent", POD_TEST_NO_ORCA: "1" });
+      expect(result.status).toBe(1);
+      expect(result.stderr).toMatch(/plain terminal/i);
+    }
+    const result = f.runAdopt(undefined, { POD_TEST_NO_ORCA: "1" });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/TTY.*--yes/i);
+    expect(f.store.latestProvisioning("alpha")).toBeNull();
+    expect(f.state()).toEqual(before);
+  } finally { f.close(); }
+});
+
+test("declining adoption after inspecting the bot and lane leaves no binding or Orca changes", async () => {
+  const f = adoptionFixture();
+  try {
+    const before = f.state();
+    const result = await f.interactive("", () => {
+      expect(f.state()).toEqual(before);
+      expect(f.store.latestProvisioning("alpha")).toBeNull();
+    });
+    expect(result.status).toBe(0);
+    expect(result.output).toContain(f.bot.name);
+    expect(result.output).toContain(f.bot.id);
+    expect(result.output).toContain(f.bot.model);
+    expect(result.output).toContain("fixtures/alpha");
+    expect(result.output).toContain("api");
+    expect(result.output).toMatch(/declined/i);
+    expect(f.store.latestProvisioning("alpha")).toBeNull();
+    expect(f.state()).toEqual(before);
+  } finally { f.close(); }
+});
+
+test("an expired adoption prompt leaves no binding or Orca changes", async () => {
+  const f = adoptionFixture();
+  try {
+    const before = f.state();
+    const expire = join(f.home, "expire.ts");
+    writeFileSync(expire, `const wait = globalThis.setTimeout;
+globalThis.setTimeout = (callback, ms, ...args) => wait(callback, ms === 300_000 ? 100 : ms, ...args);`);
+    const result = await f.interactive(undefined, () => {
+      expect(f.state()).toEqual(before);
+      expect(f.store.latestProvisioning("alpha")).toBeNull();
+    }, ["--preload", expire]);
+    expect(result.status).toBe(0);
+    expect(result.output).toContain('"state": "expired"');
+    expect(f.store.latestProvisioning("alpha")).toBeNull();
+    expect(f.state()).toEqual(before);
+  } finally { f.close(); }
+});
+
+test("adoption reuses the bot's matching Run and dispatches and collects only work for the bound lane", async () => {
+  const f = adoptionFixture();
+  try {
+    const run = { id: "existing-run", objective: "Maintain fixtures/alpha", coordinator_handle: `home-${f.bot.id}` };
+    const unrelated = { ...run, id: "other-run", objective: "Maintain fixtures/alpha-tools" };
+    const stranger = { ...run, id: "stranger-run", coordinator_handle: "another-home" };
+    f.save({ ...f.state(), runs: [run, unrelated, stranger] });
+    const before = f.state();
+    const result = await f.interactive("y", () => {
+      expect(f.state()).toEqual(before);
+      expect(f.store.latestProvisioning("alpha")).toBeNull();
+    });
+    expect(result.status).toBe(0);
+    expect(result.output).toContain(run.id);
+    expect(result.output).toContain(unrelated.id);
+    expect(f.state()).toMatchObject({ offers: [], terminals: [], runs: before.runs,
+      tools: [{ name: "pod", botId: f.bot.id, source: expect.stringContaining("bot mcp") }] });
+    const resources = JSON.parse(f.store.latestProvisioning("alpha")!.resources);
+    expect(resources.lanes.api).toEqual({ repoId: "repo-alpha", caller: run.coordinator_handle, runId: run.id,
+      bot: { id: f.bot.id, name: f.bot.name, state: "active", runId: run.id } });
+    expect(f.store.project("alpha")?.state).toBe("active");
+    const cliArgs = ["bot", "mcp", f.bot.id, f.db];
+    const client = new Client({ name: "adoption-test", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, ...cliArgs] }));
+    try {
+      expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(["pod_get_project", "pod_list_workers"]);
+      const result = await client.callTool({ name: "pod_get_project" });
+      expect(result.content).toEqual([{ type: "text", text: expect.stringContaining('"id":"alpha"') }]);
+      const orca = f.adapter();
+      orca.ensureTask = async (binding, { title }) => {
+        expect(binding).toMatchObject({ runId: run.id, caller: run.coordinator_handle });
+        return title;
+      };
+      orca.dispatchWorker = async (_, taskId) => ({ dispatchId: taskId, worktree: join(f.home, "worker") });
+      let finished = false;
+      orca.getExecutionStatus = async () => finished ? { state: "succeeded", evidence: { kind: "worker_report", report: run.id } } : undefined;
+      const issue = (number: number, title: string, labels: string[]) =>
+        ({ sourceId: String(number), number, title, labels, state: "open", updatedAt: "2026-01-01T00:00:00Z" });
+      f.store.ingestIssues("alpha", "github:fixtures/alpha", [
+        issue(1, "[pod] API work", ["api"]), issue(2, "[pod][web] Web work", []), issue(3, "Outside the project filter", ["api"]),
+      ], undefined);
+      await dispatchIssues(f.store, orca, "alpha");
+      expect(f.store.workers("alpha")).toEqual([expect.objectContaining({ sourceId: "1", lane: "api", runId: run.id, state: "running" })]);
+      const adoptedState = f.state();
+      f.store.register(parseManifest({ ...f.manifest, spec: { ...f.manifest.spec, orchestrators: [webLane] } }));
+      f.store.ingestIssues("alpha", "github:fixtures/alpha", [issue(4, "[pod] New API work after removal", ["api"])], undefined);
+      finished = true;
+      await serviceCycle(f.store, orca, noIssues);
+      expect(f.store.workers("alpha")).toEqual([expect.objectContaining({ sourceId: "1", lane: "api", runId: run.id, state: "succeeded" })]);
+      expect(f.state()).toEqual(adoptedState);
+      expect((await client.callTool({ name: "pod_get_project" })).isError).toBe(true);
+    } finally { await client.close(); }
+  } finally { f.close(); }
+});
+
+test("adoption by explicit ID creates its own Run when needed, and refuses Atlas and bots already bound", () => {
+  const f = adoptionFixture();
+  try {
+    f.store.register(readManifest(join(fixtures, "beta.yaml")));
+    f.store.beginAtlasDeployment("http://127.0.0.1:8787/mcp");
+    f.store.saveAtlasDeployment({ id: "atlas-bot", name: "Atlas", state: "active" }, "active");
+    const other = { id: "atlas-bot", name: "Renamed Atlas", specialty: "Portfolio" };
+    const unrelated = { id: "other-repo", objective: "Maintain fixtures/beta", coordinator_handle: `home-${f.bot.id}` };
+    f.save({ ...f.state(), bots: [f.bot, other], runs: [unrelated] });
+    const before = f.state();
+    expect(f.runAdopt(["adopt", "Existing", "--project", "alpha", "--yes"]).stderr).toMatch(/unknown.*bot/i);
+    expect(f.runAdopt(["adopt", other.id, "--project", "alpha", "--yes"]).stderr).toMatch(/atlas/i);
+    expect(f.state()).toEqual(before);
+
+    const args = ["adopt", f.bot.id, "--project", "alpha", "--yes"];
+    const result = f.runAdopt(args);
+    expect(result.stderr).not.toContain("Error");
+    expect(result.status).toBe(0);
+    expect(f.state()).toMatchObject({ offers: [], runs: [unrelated, { id: "run-2" }], tools: [{ botId: f.bot.id, name: "pod" }] });
+    const deployment = JSON.parse(f.store.latestProvisioning("alpha")!.resources);
+    expect(deployment).toMatchObject({ runId: "run-2", bot: { id: f.bot.id, runId: "run-2", state: "active" } });
+    const adopted = f.state();
+    expect(f.runAdopt([...f.args, "--yes"]).stderr).toMatch(/already bound/i);
+    const betaPath = prepareCheckout(join(f.home, "beta"), "fixtures/beta");
+    expect(f.runAdopt(["adopt", f.bot.id, "--project", "beta", "--yes"], { POD_ORCA_REPO_PATH: betaPath }).stderr).toMatch(/already bound/i);
+    expect(f.store.latestProvisioning("beta")).toBeNull();
+    expect(f.state()).toEqual(adopted);
+  } finally { f.close(); }
+});
+
+test("an accepted lane card reserves its bot even before the service records the binding", () => {
+  const f = adoptionFixture();
+  try {
+    const args = ["project", "deploy", "alpha"];
+    const path = join(f.home, "alpha");
+    f.json(args, { POD_ORCA_REPO_PATH: path, ORCA_AGENT_SESSION_ID: "existing-bot-chat" });
+    f.accept("pod-alpha-api");
+    f.store.register(readManifest(join(fixtures, "beta.yaml")));
+    const betaPath = prepareCheckout(join(f.home, "beta"), "fixtures/beta");
+    const before = f.state();
+    const result = f.runAdopt(["adopt", "pod-alpha-api", "--project", "beta", "--yes"], { POD_ORCA_REPO_PATH: betaPath });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/already bound.*alpha \/ api/);
+    expect(f.state()).toEqual(before);
+    expect(f.store.latestProvisioning("beta")).toBeNull();
+  } finally { f.close(); }
+});
+
+test("confirmed adoption supersedes an unanswered card for the target lane", async () => {
+  const f = adoptionFixture();
+  try {
+    f.json(["project", "deploy", "alpha"], {
+      POD_ORCA_REPO_PATH: join(f.home, "alpha"), ORCA_AGENT_SESSION_ID: "existing-bot-chat",
+    });
+    const before = f.state();
+    const deployment = f.store.latestProvisioning("alpha");
+    const result = await f.interactive("y", () => {
+      expect(f.state()).toEqual(before);
+      expect(f.store.latestProvisioning("alpha")).toEqual(deployment);
+    });
+    expect(result.status).toBe(0);
+    expect(result.output).toContain("pod-alpha-api");
+    f.accept("pod-alpha-api");
+    await serviceCycle(f.store, f.adapter(), noIssues);
+    expect(f.state().runs).toHaveLength(1);
+    expect(JSON.parse(f.store.latestProvisioning("alpha")!.resources).lanes.api.bot).toMatchObject({ id: f.bot.id, state: "active" });
+  } finally { f.close(); }
+});
+
+test("a confirmed adoption retries a lost Run receipt without duplicating tools, terminals or Runs", () => {
+  const f = adoptionFixture();
+  try {
+    const args = [...f.args, "--yes"];
+    const failed = f.runAdopt(args, { POD_TEST_LOST_RUN_RECEIPT: "1" });
+    expect(failed.status).toBe(1);
+    expect(failed.stderr).toMatch(/failed without a receipt/);
+    const afterFailure = f.state();
+    expect(afterFailure.runs).toHaveLength(1);
+    expect(afterFailure.terminals).toHaveLength(1);
+    expect(afterFailure.tools).toHaveLength(1);
+    expect(f.store.project("alpha")?.state).toBe("degraded");
+    expect(f.runAdopt(args).status).toBe(0);
+    expect(f.state()).toEqual(afterFailure);
+    expect(JSON.parse(f.store.latestProvisioning("alpha")!.resources).lanes.api).toMatchObject({
+      runId: "run-1", bot: { id: f.bot.id, state: "active", runId: "run-1" },
+    });
+  } finally { f.close(); }
+});
 
 test("registered YAML projects post cards in agent sessions and activate from a headless service", async () => {
   const f = fixture();

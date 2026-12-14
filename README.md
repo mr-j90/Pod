@@ -64,11 +64,25 @@ The implicit `default` lane receives unmatched issues. Set `spec.defaultLane: fa
 
 Register the edited manifest and run `pod project deploy <id>` to post cards for the new lanes. Accept each lane’s card in Orca. The default bot uses `pod-<project>`. Named lanes use `pod-<project>-<lane>`. Accepted lanes with unchanged bot settings can keep dispatching while new cards await acceptance.
 
-Removing a lane drops its binding from Pod and preserves its bot and Run in Orca. Re-adding a lane or changing its bot model requires a fresh card. If the previous bot still uses the lane name, rename it in Orca before deploying. Workers already dispatched remain associated with their original Run and still count toward the project cap while running. When Pod retires a Run before a queued worker launches, it records the failed attempt and routes the issue again if it is still eligible.
+Removing a lane drops its binding from Pod and preserves its bot and Run in Orca. Re-adding a lane or changing its configured model requires provisioning the lane again with a fresh card or an adoption. If the previous bot still uses the lane name, rename it in Orca before deploying a fresh card. Workers already dispatched remain associated with their original Run and still count toward the project cap while running. When Pod retires a Run before a queued worker launches, it records the failed attempt and routes the issue again if it is still eligible.
 
-Set `focus` to describe the work a lane owns in one line of up to 240 characters. Pod includes it in the bot's instructions so the bot can flag work outside its scope. Changing the focus requires a fresh card, just like changing the bot's model.
+Set `focus` to describe the work a lane owns in one line of up to 240 characters. Pod includes it in new bot offers so the bot can flag work outside its scope. Changing the focus requires a fresh card or a new adoption.
 
 Both `pod status` and `pod project status <id>` show each configured lane, its focus when set, and its worker counts. A lane whose card still needs to be posted shows `card_not_posted` and the exact retry command. Worker lookup errors include the affected lane and Run, including removed lanes. Atlas includes these details in project and portfolio status.
+
+### Adopt an existing Orca bot
+
+Register the project with the intended lane first. From a plain terminal outside Orca, with the project checkout as your working directory, run:
+
+```sh
+pod adopt "my-existing-bot" --project my-project --lane api
+```
+
+Use the exact local bot name or ID. Omit `--lane` to select `default`. Pod uses the saved project checkout when available, and `POD_ORCA_REPO_PATH` can specify a checkout explicitly. Review the bot name, ID, model when Orca reports one, coordinated Runs, project and lane before answering `y`. Enter defaults to no, and the prompt expires after five minutes. A decline or timeout leaves the bot and project as they were.
+
+Use `--yes` to confirm from a plain terminal without a TTY. Pod refuses adoption in detected Orca agent sessions even with `--yes`. This is a guard against accidental agent use. An agent running as the same macOS user can alter its environment and Pod's local state, so this guard provides no security boundary.
+
+Pod refuses Atlas, bots already bound to a project, and lanes with a bound bot, accepted card or Run. If the lane has an unanswered creation card, the preview names it. After adoption, dismiss that card in Orca. Pod reuses a single Run coordinated by the bot's Orca chat when its objective contains the project's exact `owner/repo`. If there is no matching Run, Pod creates a separate coordinator terminal and Run for the lane. Pod installs a tool for reading the project's status and the lane's worker records. The bot keeps its configured model, and Pod uses the manifest's model, issue filter and lane routing for dispatch. Removing the lane stops dispatch to that Run, and Pod continues collecting its in-flight workers. The Orca bot and Run stay in place.
 
 ### Triage ambiguous issues by focus
 

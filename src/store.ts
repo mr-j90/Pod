@@ -14,7 +14,15 @@ export type PersistentBot = { name: string; offer?: { purpose: string; rosterIds
   { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
 );
 export type ProjectBot = PersistentBot & { runId?: string };
-export type LaneResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; error?: string; generationKey?: string };
+export type LaneResources = {
+  repoId?: string;
+  runId?: string;
+  caller?: string;
+  bot?: ProjectBot;
+  error?: string;
+  generationKey?: string;
+  adoption?: { botId: string; runId?: string };
+};
 export type DeploymentResources = LaneResources & { lanes?: Record<string, LaneResources>; repoPath?: string; checkoutIdentity?: string; checkoutKey?: string };
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string | null; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
 type AtlasDeployment = { state: ProvisioningRun["state"] | "awaiting_approval"; mcpUrl: string; bot: PersistentBot | null; error: string | null; chat: string | null; handoffAt: number | null };

@@ -54,7 +54,8 @@ export interface OrcaNativeConfig {
 export interface OrcaNativeReceipt { ok: true; result: Record<string, unknown> }
 export interface OrcaProject { id: string; name: string }
 export type ProjectResources = Required<Pick<LaneResources, 'repoId' | 'runId' | 'caller'>>;
-export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string; lane?: string };
+type RunCoordinator = { id: string; caller: string };
+export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string; lane?: string; existingRun?: RunCoordinator };
 type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
 type BotRoster = Awaited<ReturnType<OrcaAdapter['localBots']>>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
@@ -118,6 +119,12 @@ function titledTabs(node: unknown, title: string): string[] {
   if (!record(node)) return [];
   if (Array.isArray(node.tabs)) return rows(node.tabs, 'terminal tabs').filter(tab => tab.title === title).map(tab => field(tab, 'tabId'));
   return [...titledTabs(node.first, title), ...titledTabs(node.second, title), ...(Array.isArray(node.children) ? node.children.flatMap(child => titledTabs(child, title)) : [])];
+}
+
+export function matchesBotOffer(bot: BotRoster[number], previous: PersistentBot) {
+  const offer = previous.offer;
+  return !!offer && previous.state !== 'active' && bot.name.toLowerCase() === previous.name.toLowerCase() &&
+    bot.purpose === offer.purpose && !offer.rosterIds.includes(bot.id);
 }
 
 export class OrcaAdapter {
@@ -223,14 +230,43 @@ export class OrcaAdapter {
   async localBots() {
     return rows((await this.command('bot', 'list')).bots, 'bots').filter(bot => bot.server === undefined).map(bot => ({
       id: field(bot, 'id'), name: field(bot, 'name'), purpose: bot.specialty,
+      ...(typeof bot.model === 'string' && bot.model && { model: bot.model }),
     }));
+  }
+
+  private async runs() {
+    const runs = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.command('orchestration', 'run-list', '--full', ...(cursor ? ['--cursor', cursor] : []));
+      runs.push(...rows(page.runs, 'runs'));
+      cursor = typeof page.nextCursor === 'string' && page.nextCursor ? page.nextCursor : undefined;
+      if (cursor) {
+        if (cursors.has(cursor)) throw new OrcaAdapterError('invalid_response', 'Orca Run listing repeated a cursor');
+        cursors.add(cursor);
+      }
+    } while (cursor);
+    return runs;
+  }
+
+  async botRuns(botId: string) {
+    const [listing, runs] = await Promise.all([
+      this.command('bot', 'chats', '--bot', required(botId, 'bot ID')),
+      this.runs(),
+    ]);
+    const chats = new Set(rows(listing.chats, 'bot chats')
+      .filter(chat => !chat.closed && (!chat.home || (chat.homeOf ?? 'owner') === 'owner'))
+      .map(chat => field(chat, 'id').replace(/^orca_session_id:/, '')));
+    return runs.filter(run =>
+      typeof run.coordinator_handle === 'string' && chats.has(run.coordinator_handle.replace(/^orca_session_id:/, '')),
+    ).map(run => ({ id: field(run, 'id'), caller: field(run, 'coordinator_handle'), objective: field(run, 'objective') }));
   }
 
   async findAcceptedBot(previous?: PersistentBot | null, roster?: BotRoster): Promise<Extract<PersistentBot, { state: 'active' }> | undefined> {
     const offer = previous?.offer;
     if (!offer || previous.state === 'active') return;
-    const matches = (roster ?? await this.localBots()).filter(bot =>
-      bot.name.toLowerCase() === previous.name.toLowerCase() && bot.purpose === offer.purpose && !offer.rosterIds.includes(bot.id));
+    const matches = (roster ?? await this.localBots()).filter(bot => matchesBotOffer(bot, previous));
     if (matches.length > 1) throw new Error(`Multiple Orca bots match the ${previous.name} offer`);
     if (matches[0]) return { name: previous.name, state: 'active', id: matches[0].id };
   }
@@ -298,7 +334,8 @@ export class OrcaAdapter {
       // An existing Atlas tool may point to the Pod checkout used before pod up.
       const legacyPath = typeof tool.detail === 'string' && tool.detail.match(/\/src\/cli\.ts'? atlas mcp (.*)$/);
       const database = argv.at(-1)!;
-      if (name !== 'pod' || !legacyPath || (legacyPath[1] !== database && legacyPath[1] !== `'${database}'`)) {
+      if (name !== 'pod' || argv[2] !== 'atlas' || argv[3] !== 'mcp' ||
+          !legacyPath || (legacyPath[1] !== database && legacyPath[1] !== `'${database}'`)) {
         throw new Error(`Orca bot tool ${name} already has a different configuration`);
       }
       await this.command('bot', 'tools', 'rm', name, '--bot', botId);
@@ -314,13 +351,14 @@ export class OrcaAdapter {
   }
 
   async provisionProject(input: ProvisionInput, save: (resources: LaneResources) => void, beforeMutation: () => void): Promise<ProjectResources> {
-    const { projectId, repository, path, checkoutKey, lane = 'default' } = input;
+    const { projectId, repository, path, checkoutKey, lane = 'default', existingRun } = input;
     validateGitCheckout(input, repository);
     const mutate = (...args: string[]) => { beforeMutation(); return this.command(...args); };
     const matches = rows((await this.command('repo', 'list')).repos, 'repos').filter(repo => repo.path === path || (record(repo.gitRemoteIdentity) && repo.gitRemoteIdentity.canonicalKey === `github.com/${repository.toLowerCase()}`));
     if (matches.length > 1 || (matches.length === 1 && matches[0].path !== path)) throw new Error(`Use the checkout already registered in Orca for ${repository}`);
     const repo = matches[0] ?? entity((await mutate('repo', 'add', '--path', path, '--kind', 'git')).repo, 'repo');
     const repoId = field(repo, 'id');
+    if (existingRun) return { repoId, caller: existingRun.caller, runId: existingRun.id };
     save({ repoId });
     const worktree = `id:${repoId}::${path}`;
     const suffix = (lane === 'default' ? '' : ` / ${lane}`) + (checkoutKey ? ` [${checkoutKey}]` : '');
@@ -342,13 +380,7 @@ export class OrcaAdapter {
     const caller = field(terminal, 'handle');
     save({ repoId, caller });
     const objective = `Pod project ${projectId} (${repository.toLowerCase()})${suffix}`;
-    const runs = [];
-    let cursor: string | undefined;
-    do {
-      const page = await this.command('orchestration', 'run-list', '--full', ...(cursor ? ['--cursor', cursor] : []));
-      runs.push(...rows(page.runs, 'runs').filter(run => run.objective === objective));
-      cursor = typeof page.nextCursor === 'string' && page.nextCursor !== cursor ? page.nextCursor : undefined;
-    } while (cursor);
+    const runs = (await this.runs()).filter(run => run.objective === objective);
     if (runs.length > 1) throw new Error(`Multiple Orca Runs match ${objective}`);
     const run = runs[0] ?? entity((await mutate('orchestration', 'run-create', '--objective', objective, '--from', caller, '--full')).run, 'run');
     const runId = field(run, 'id');

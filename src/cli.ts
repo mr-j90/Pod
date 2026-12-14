@@ -8,6 +8,7 @@ import { pollRepository, tick } from "./scheduler";
 import { deployProject, dispatchIssues, listWorkers, projectExecutionStatus, syncWorkers } from "./orchestrator";
 import { atlasStatus, deployAtlas, runAtlasMcp } from "./atlas";
 import { down, runService, serviceSettings, serviceStatus, up } from "./service";
+import { adoptFromTerminal, runBotMcp } from "./adoption";
 
 const help = `Usage: pod [--help] [--version] [--json] <command>
 
@@ -15,6 +16,7 @@ Commands:
   up                               Install and start Pod on macOS
   down                             Stop the background service
   atlas deploy [--dry-run]         Post the Atlas card from an Orca bot chat
+  adopt <bot> --project <id> [--lane <name>] [--yes]  Adopt a local Orca bot from a plain terminal
   project plan <manifest>          Validate and preview a project manifest
   project register <manifest>      Register a draft project (no deployment)
   project deploy <id> [--dry-run]  Post bot cards for a project in Orca
@@ -58,11 +60,15 @@ export async function runCli(args = process.argv.slice(2)) {
     }
     else if (words.length === 2 && words[0] === "orca" && words[1] === "projects") { output(await new OrcaAdapter().listProjects()); }
     else if (words.length === 1 && words[0] === "doctor") { const adapter = new OrcaAdapter(); output({ ...await adapter.health(), adapter: (await adapter.discoverCapabilities()).adapter }); }
+    else if (words[0] === "adopt") { output(await adoptFromTerminal(words.slice(1))); }
     else {
       const command = `${words[0]} ${words[1] ?? ""}`;
       if (command === "atlas mcp") {
         requireCount(3);
         await runAtlasMcp(arg(2));
+      } else if (command === "bot mcp") {
+        requireCount(4);
+        await runBotMcp(arg(2), arg(3));
       } else if (command === "up ") {
         requireCount(1); output(await up(defaultDatabasePath(), new OrcaAdapter()));
       } else if (command === "down ") {

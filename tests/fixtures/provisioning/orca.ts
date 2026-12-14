@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 
 type Offer = { name: string; purpose: string; does: string; chatId?: string; model?: string };
-type Bot = { id: string; name: string; specialty: string };
+type Bot = { id: string; name: string; specialty: string; model?: string };
 
 export type OrcaFixture = {
   repos: { id: string; path: string }[];
@@ -19,7 +19,8 @@ const args = process.argv.slice(2);
 if (process.env.POD_TEST_NO_ORCA) throw new Error("Unexpected fake Orca command");
 const flag = (name: string) => args[args.indexOf(name) + 1];
 const file = process.env.POD_TEST_ORCA_STATE!;
-const state: OrcaFixture = JSON.parse(readFileSync(file, "utf8"));
+const original = readFileSync(file, "utf8");
+const state: OrcaFixture = JSON.parse(original);
 const reply = (result: object) => console.log(JSON.stringify({ ok: true, result }));
 const reject = (code: string, message: string) => {
   console.log(JSON.stringify({ ok: false, error: { code, message } }));
@@ -108,4 +109,5 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
   }
   default: throw new Error(`Unexpected Orca command: ${args.join(" ")}`);
 }
-writeFileSync(file, JSON.stringify(state));
+const updated = JSON.stringify(state);
+if (updated !== original) writeFileSync(file, updated);
