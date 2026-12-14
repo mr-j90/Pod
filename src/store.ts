@@ -22,7 +22,7 @@ type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: numb
 type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
 export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
-export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null; lookupError: string | null; startingAt: number | null };
+export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null; lookupError: string | null; startingAt: number | null; launchPid: number | null };
 
 const startupTimeoutMs = 10 * 60_000;
 
@@ -35,9 +35,16 @@ function hasWorkerCompletion(worker: WorkerRun) {
   } catch { return true; }
 }
 
+function startupTimedOut(worker: WorkerRun, now: number) {
+  return worker.state === "unknown" && (worker.startingAt === null || worker.startingAt <= now - startupTimeoutMs);
+}
+
+function launchSenderRunning(worker: WorkerRun) {
+  return worker.launchPid !== null && processRunning(worker.launchPid);
+}
+
 export function canReleaseWorker(worker: WorkerRun, now: number) {
-  return worker.state === "unknown" && worker.dispatchId === null && !hasWorkerCompletion(worker) &&
-    (worker.startingAt === null || worker.startingAt <= now - startupTimeoutMs);
+  return worker.dispatchId === null && startupTimedOut(worker, now) && !hasWorkerCompletion(worker) && !launchSenderRunning(worker);
 }
 
 export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
@@ -68,7 +75,7 @@ const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS
   approval_id AS approvalId, state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
 const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS eventId, t.source, t.source_id AS sourceId,
   t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.lane, w.state, w.worktree, w.evidence,
-  w.lookup_error AS lookupError, w.starting_at AS startingAt
+  w.lookup_error AS lookupError, w.starting_at AS startingAt, w.launch_pid AS launchPid
   FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
 
 export function defaultDatabasePath(): string {
@@ -77,7 +84,7 @@ export function defaultDatabasePath(): string {
   return process.env.POD_DB ?? process.env.FLEET_DB ?? (existsSync(current) || !existsSync(legacy) ? current : legacy);
 }
 
-const schemaVersion = 1;
+const schemaVersion = 2;
 
 function schemaState(db: Database) {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
@@ -110,14 +117,19 @@ const atlasColumns = "singleton, state, mcp_url, bot, error, owner";
 const atlasSchema = "singleton INTEGER PRIMARY KEY CHECK(singleton=1), state TEXT NOT NULL, mcp_url TEXT NOT NULL, bot TEXT, error TEXT, owner INTEGER, chat TEXT, handoff_at INTEGER";
 const taskRefColumns = "id, project_id, event_id, source, source_id, task_id";
 const taskRefSchema = "id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, retired INTEGER NOT NULL DEFAULT 0";
-const workerColumns = "id, task_ref_id, run_id, dispatch_id, state, worktree, evidence, starting_at, lane, launch_pending, lookup_error";
-const workerSchema = (taskRefs: string) => `id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES ${taskRefs}(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default', launch_pending INTEGER NOT NULL DEFAULT 0, lookup_error TEXT`;
+const workerColumns = "id, task_ref_id, run_id, dispatch_id, state, worktree, evidence, starting_at, lane, launch_pending, lookup_error, launch_pid";
+const workerSchema = (taskRefs: string) => `id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES ${taskRefs}(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default', launch_pending INTEGER NOT NULL DEFAULT 0, lookup_error TEXT, launch_pid INTEGER`;
 
 export const offerWaitMs = 5 * 60_000;
 
 export function processRunning(pid: number) {
   try { process.kill(pid, 0); return true; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
+  catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ESRCH") return false;
+    if (code === "EPERM") return true;
+    throw error;
+  }
 }
 
 function migrateGithubSources(db: Database) {
@@ -194,6 +206,7 @@ export class Store {
       addColumn("worker_runs", "starting_at", "INTEGER");
       addColumn("worker_runs", "lane", "TEXT NOT NULL DEFAULT 'default'");
       addColumn("worker_runs", "lookup_error", "TEXT");
+      addColumn("worker_runs", "launch_pid", "INTEGER");
       if (addColumn("worker_runs", "launch_pending", "INTEGER NOT NULL DEFAULT 0")) {
         this.db.exec(`UPDATE worker_runs SET launch_pending=1 WHERE state='starting'
           AND task_ref_id IN (SELECT id FROM task_refs WHERE task_id IS NOT NULL)`);
@@ -223,7 +236,7 @@ export class Store {
           ALTER TABLE ${table}_new RENAME TO ${table};`);
       }
       addColumn("atlas_deployment", "handoff_at", "INTEGER");
-      if (schema.needsUpgrade) migrateGithubSources(this.db);
+      if (schema.needsUpgrade && schema.version === 0) migrateGithubSources(this.db);
       this.db.exec(`PRAGMA user_version = ${schemaVersion}`);
     }).immediate();
   }
@@ -525,7 +538,7 @@ export class Store {
       if (active.length >= limit || active.filter(worker => worker.lane === lane.name).length >= lane.maxConcurrentWorkers) return;
       const queued = workers.find(worker => worker.source === event.source && worker.sourceId === event.sourceId && worker.state === "queued" && worker.runId === runId && worker.lane === lane.name);
       if (queued) {
-        this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL, launch_pending=0, starting_at=? WHERE id=?").run(Date.now(), queued.id);
+        this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL, launch_pending=0, launch_pid=NULL, starting_at=? WHERE id=?").run(Date.now(), queued.id);
         return { id: queued.id, taskId: queued.taskId, retryOf: queued.dispatchId ?? undefined };
       }
       const ref = crypto.randomUUID(), id = crypto.randomUUID();
@@ -546,7 +559,8 @@ export class Store {
     this.db.query(`UPDATE worker_runs SET
       state=CASE WHEN ${mayHaveLaunched} THEN 'unknown' ELSE 'failed' END,
       evidence=CASE WHEN ${mayHaveLaunched} THEN ? ELSE ? END,
-      launch_pending=CASE WHEN ${mayHaveLaunched} THEN 1 ELSE 0 END
+      launch_pending=CASE WHEN ${mayHaveLaunched} THEN 1 ELSE 0 END,
+      launch_pid=CASE WHEN ${mayHaveLaunched} THEN launch_pid END
       WHERE (state='starting' AND (starting_at IS NULL OR starting_at <= ?))
          OR (state='unknown' AND dispatch_id IS NULL AND NOT (${hasTask}))`).run(uncertain, beforeLaunch, now.getTime() - startupTimeoutMs);
   }
@@ -556,9 +570,10 @@ export class Store {
       if (!worker) throw new Error(`Unknown worker: ${id}`);
       if (worker.dispatchId !== null) throw new Error("Cannot release a worker with a recorded Dispatch ID");
       if (hasWorkerCompletion(worker)) throw new Error("Cannot release a worker with completion evidence");
-      if (!canReleaseWorker(worker, Date.now())) throw new Error("Only an unknown worker whose startup timed out can be released");
+      if (!startupTimedOut(worker, Date.now())) throw new Error("Only an unknown worker whose startup timed out can be released");
+      if (launchSenderRunning(worker)) throw new Error(`Dispatcher PID ${worker.launchPid} is still running. The launch may still be in progress.`);
       const evidence = { error: "released by owner" };
-      this.db.query("UPDATE worker_runs SET state='failed', launch_pending=0, lookup_error=NULL, evidence=? WHERE id=?")
+      this.db.query("UPDATE worker_runs SET state='failed', launch_pending=0, launch_pid=NULL, lookup_error=NULL, evidence=? WHERE id=?")
         .run(JSON.stringify(evidence), id);
       this.audit("worker.release", id);
       return { id, state: "failed", evidence };
@@ -568,23 +583,29 @@ export class Store {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);
   }
   markWorkerLaunching(id: string, worktree?: string) {
-    const result = this.db.query("UPDATE worker_runs SET launch_pending=1, worktree=? WHERE id=? AND state='starting' AND launch_pending=0")
-      .run(worktree ?? null, id);
+    const result = this.db.query("UPDATE worker_runs SET launch_pending=1, launch_pid=?, worktree=? WHERE id=? AND state='starting' AND launch_pending=0")
+      .run(process.pid, worktree ?? null, id);
     if (!result.changes) throw new Error("Worker reservation expired before launch");
+    return this.db.transaction(() => {
+      const allowed = this.db.query(`SELECT 1 FROM worker_runs
+        WHERE id=? AND launch_pid=? AND launch_pending=1 AND state IN ('starting', 'unknown')`).get(id, process.pid);
+      if (!allowed) throw new Error("Worker reservation was released before launch");
+    }).immediate;
   }
   failWorkerStart(id: string, error: string, retryable: boolean, commandDidNotStart: boolean) {
     this.db.transaction(() => {
-      const result = this.db.query<{ state: WorkerRun["state"] }, [boolean, boolean, boolean, string, string, boolean]>(`UPDATE worker_runs SET
+      const result = this.db.query<{ state: WorkerRun["state"] }, [boolean, boolean, boolean, boolean, string, string, boolean]>(`UPDATE worker_runs SET
         state=CASE WHEN launch_pending=1 AND NOT ? THEN 'unknown' WHEN ? THEN 'queued' ELSE 'failed' END,
-        launch_pending=CASE WHEN ? THEN 0 ELSE launch_pending END, evidence=?
+        launch_pending=CASE WHEN ? THEN 0 ELSE launch_pending END,
+        launch_pid=CASE WHEN NOT ? THEN launch_pid END, evidence=?
         WHERE id=? AND (state='starting' OR (state='unknown' AND launch_pending=1 AND ?)) RETURNING state`)
-        .get(commandDidNotStart, retryable, commandDidNotStart, JSON.stringify({ error }), id, commandDidNotStart);
+        .get(commandDidNotStart, retryable, commandDidNotStart, commandDidNotStart, JSON.stringify({ error }), id, commandDidNotStart);
       if (result) this.audit(`worker.${result.state}`, id);
     }).immediate();
   }
   startWorker(id: string, dispatchId: string, worktree: string | null) {
     this.db.transaction(() => {
-      const result = this.db.query(`UPDATE worker_runs SET dispatch_id=?, worktree=COALESCE(?, worktree), launch_pending=0, lookup_error=NULL,
+      const result = this.db.query(`UPDATE worker_runs SET dispatch_id=?, worktree=COALESCE(?, worktree), launch_pending=0, launch_pid=NULL, lookup_error=NULL,
         state=CASE WHEN state IN ('succeeded', 'failed') THEN state ELSE 'running' END,
         evidence=CASE WHEN state IN ('succeeded', 'failed') THEN evidence END
         WHERE id=? AND (state='starting' OR (launch_pending=1 AND state IN ('unknown', 'succeeded', 'failed')))`).run(dispatchId, worktree, id);

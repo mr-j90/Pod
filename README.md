@@ -81,7 +81,7 @@ pod workers list pod
 
 Pod sends issue content as untrusted JSON alongside fixed acceptance criteria. It starts Codex in a dedicated Orca worktree with local workspace write access, no shell network access, and connectors disabled. The checkout must be free of project-level Codex configuration. A human reviews and publishes the worker's changes. `workers sync` collects results, and `workers list` shows the recorded lane, Orca task, dispatch, and completion evidence.
 
-If an uncertain startup times out, project status shows its lane, Run, and `pod workers release <worker-id>`. Check the task in Orca and confirm that no worker is still running before releasing the slot. Pod refuses the release if it has recorded a Dispatch ID or completion evidence.
+If an uncertain startup times out and its dispatcher has exited, project status shows its lane, Run, and `pod workers release <worker-id>`. Check the task in Orca and confirm that any launch request has finished and no worker is still running before releasing the slot. Pod refuses release while the original dispatcher is alive or when it has recorded a Dispatch ID or completion evidence.
 
 Dispatch considers issues in order of their first recorded receipt timestamp. When timestamps tie, the earlier SQLite insertion comes first. Dispatch uses the latest stored update for each issue.
 
