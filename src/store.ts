@@ -86,15 +86,20 @@ export class Store {
       CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
-      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default');`);
+      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default', launch_pending INTEGER NOT NULL DEFAULT 0);`);
       const columns = (table: string) => this.db.query<{ name: string; notnull: number }, []>(`PRAGMA table_info(${table})`).all();
       const addColumn = (table: string, name: string, type: string) => {
-        if (!columns(table).some(column => column.name === name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+        if (columns(table).some(column => column.name === name)) return false;
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+        return true;
       };
       addColumn("messages", "attempts", "INTEGER NOT NULL DEFAULT 0");
       addColumn("events", "envelope_metadata", "TEXT");
       addColumn("worker_runs", "starting_at", "INTEGER");
       addColumn("worker_runs", "lane", "TEXT NOT NULL DEFAULT 'default'");
+      if (addColumn("worker_runs", "launch_pending", "INTEGER NOT NULL DEFAULT 0")) {
+        this.db.exec("UPDATE worker_runs SET launch_pending=1 WHERE state='starting'");
+      }
       for (const [table, schema, fields, approvalTable] of [
         ["provisioning_runs", deploymentSchema, deploymentColumns, "approvals"],
         ["atlas_deployment", atlasSchema, atlasColumns, "atlas_approvals"],
@@ -372,7 +377,7 @@ export class Store {
       if (active.length >= limit || active.filter(worker => worker.lane === lane.name).length >= lane.maxConcurrentWorkers) return;
       const queued = workers.find(worker => worker.source === event.source && worker.sourceId === event.sourceId && worker.state === "queued" && worker.runId === runId && worker.lane === lane.name);
       if (queued) {
-        this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL, starting_at=? WHERE id=?").run(Date.now(), queued.id);
+        this.db.query("UPDATE worker_runs SET state='starting', evidence=NULL, launch_pending=0, starting_at=? WHERE id=?").run(Date.now(), queued.id);
         return { id: queued.id, taskId: queued.taskId, retryOf: queued.dispatchId ?? undefined };
       }
       const ref = crypto.randomUUID(), id = crypto.randomUUID();
@@ -387,20 +392,41 @@ export class Store {
     }).immediate();
   }
   expireStartingWorkers(now: Date) {
-    const evidence = JSON.stringify({ error: "Worker startup timed out. Check Orca for an unrecorded dispatch before retrying this issue." });
-    this.db.query(`UPDATE worker_runs SET state='failed', evidence=? WHERE state='starting'
-      AND (starting_at IS NULL OR starting_at <= ?)`).run(evidence, now.getTime() - 10 * 60_000);
+    const beforeLaunch = JSON.stringify({ error: "Worker startup timed out before launch." });
+    const uncertain = JSON.stringify({ error: "Orca startup receipt timed out. The worker slot is held until the dispatch outcome is known." });
+    this.db.query(`UPDATE worker_runs SET
+      state=CASE WHEN launch_pending=1 THEN 'unknown' ELSE 'failed' END,
+      evidence=CASE WHEN launch_pending=1 THEN ? ELSE ? END WHERE state='starting'
+      AND (starting_at IS NULL OR starting_at <= ?)`).run(uncertain, beforeLaunch, now.getTime() - 10 * 60_000);
   }
   recordNativeTask(workerId: string, taskId: string) {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);
   }
+  markWorkerLaunching(id: string) {
+    const result = this.db.query("UPDATE worker_runs SET launch_pending=1 WHERE id=? AND state='starting' AND launch_pending=0").run(id);
+    if (!result.changes) throw new Error("Worker reservation expired before launch");
+  }
+  failWorkerStart(id: string, error: string, retryable: boolean, commandDidNotStart: boolean) {
+    this.db.transaction(() => {
+      const result = this.db.query<{ state: WorkerRun["state"] }, [boolean, boolean, boolean, string, string, boolean]>(`UPDATE worker_runs SET
+        state=CASE WHEN launch_pending=1 AND NOT ? THEN 'unknown' WHEN ? THEN 'queued' ELSE 'failed' END,
+        launch_pending=CASE WHEN ? THEN 0 ELSE launch_pending END, evidence=?
+        WHERE id=? AND (state='starting' OR (state='unknown' AND launch_pending=1 AND ?)) RETURNING state`)
+        .get(commandDidNotStart, retryable, commandDidNotStart, JSON.stringify({ error }), id, commandDidNotStart);
+      if (result) this.audit(`worker.${result.state}`, id);
+    }).immediate();
+  }
   startWorker(id: string, dispatchId: string, worktree: string | null) {
     this.db.transaction(() => {
-      this.db.query("UPDATE worker_runs SET dispatch_id=?, worktree=?, state='running' WHERE id=? AND state='starting'").run(dispatchId, worktree, id);
+      const result = this.db.query(`UPDATE worker_runs SET dispatch_id=?, worktree=?, launch_pending=0,
+        state=CASE WHEN state IN ('succeeded', 'failed') THEN state ELSE 'running' END,
+        evidence=CASE WHEN state IN ('succeeded', 'failed') THEN evidence END
+        WHERE id=? AND (state='starting' OR (launch_pending=1 AND state IN ('unknown', 'succeeded', 'failed')))`).run(dispatchId, worktree, id);
+      if (!result.changes) throw new Error("Cannot record the Orca receipt for this reservation");
       this.audit("worker.dispatch", id);
     }).immediate();
   }
-  settleWorker(id: string, state: "queued" | "succeeded" | "failed" | "unknown", evidence: unknown) {
+  settleWorker(id: string, state: "succeeded" | "failed", evidence: unknown) {
     this.db.transaction(() => {
       const result = this.db.query("UPDATE worker_runs SET state=?, evidence=? WHERE id=? AND state IN ('starting', 'running', 'unknown')").run(state, JSON.stringify(evidence), id);
       if (result.changes) this.audit(`worker.${state}`, id);

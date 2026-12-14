@@ -381,7 +381,7 @@ export class OrcaAdapter {
     }
   }
 
-  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string): Promise<{ dispatchId: string; worktree: string }> {
+  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string, beforeStart = () => {}): Promise<{ dispatchId: string; worktree: string }> {
     const repo = `id:${project.repoId}`;
     const listing = await this.command('worktree', 'list', '--repo', repo);
     if (listing.truncated === true) throw new Error('Orca worktree listing was truncated');
@@ -393,6 +393,7 @@ export class OrcaAdapter {
     const terminal = entity((await this.command('terminal', 'create', '--worktree', `id:${field(worktree, 'id')}`, '--title', name, '--command', command)).terminal, 'worker terminal');
     const handle = field(terminal, 'handle');
     await this.command('terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '20000');
+    beforeStart();
     const result = await this.command('orchestration', 'worker-start', '--task', taskId, '--run', project.runId, '--from', project.caller, '--terminal', handle, '--timeout-ms', '55000', '--full', ...(retryOf ? ['--retry-of', retryOf] : []));
     const dispatchId = typeof result.dispatchId === 'string' ? result.dispatchId : record(result.dispatch) ? field(result.dispatch, 'id') : undefined;
     if (!dispatchId) throw new OrcaAdapterError('unavailable', `Orca worker-start returned no dispatch ID (stage: ${String(result.failedStage ?? result.stage ?? result.state)})`);
@@ -400,17 +401,19 @@ export class OrcaAdapter {
   }
 
   async getExecutionStatus(worker: WorkerRun): Promise<{ state: 'succeeded' | 'failed'; evidence: WorkerEvidence } | undefined> {
-    if (!worker.dispatchId || !worker.taskId) return;
+    if (!worker.taskId) return;
     const result = await this.command('orchestration', 'task-list', '--run', worker.runId, '--full');
     const task = rows(result.tasks, 'tasks').find(task => task.id === worker.taskId);
     if (typeof task?.result === 'string') {
       let report: unknown;
       try { report = JSON.parse(task.result); } catch { report = undefined; }
       if (record(report) && report.provenance === 'worker_report') return { state: report.outcome === 'succeeded' ? 'succeeded' : 'failed', evidence: { kind: 'worker_done', report } };
-      if (record(report) && report.provenance === 'pod_worker_report' && report.dispatchId === worker.dispatchId && (report.outcome === 'succeeded' || report.outcome === 'failed')) {
+      if (worker.dispatchId && record(report) && report.provenance === 'pod_worker_report' && report.dispatchId === worker.dispatchId &&
+          (report.outcome === 'succeeded' || report.outcome === 'failed')) {
         return { state: report.outcome, evidence: { kind: 'worker_report', report } };
       }
     }
+    if (!worker.dispatchId) return;
     const report = worker.worktree && await readWorkerReport(worker.worktree);
     const status = await this.command('orchestration', 'worker-show', '--dispatch', worker.dispatchId, '--full');
     const projection = entity(status.projection, 'worker projection');

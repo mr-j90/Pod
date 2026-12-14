@@ -168,7 +168,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
 }
 
 export async function syncWorkers(store: Store, adapter: Adapter, projectId?: string) {
-  const workers = store.workers(projectId).filter(worker => worker.state === "running" || (worker.state === "unknown" && worker.dispatchId));
+  const workers = store.workers(projectId).filter(worker => worker.state === "running" || (worker.state === "unknown" && worker.taskId));
   if (workers.length) await requireCapabilities(adapter, "getExecutionStatus");
   for (const worker of workers) {
     const result = await adapter.getExecutionStatus(worker);
@@ -257,10 +257,13 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
     try {
       const taskId = reservation.taskId ?? await adapter.ensureTask(binding, { title, spec: task });
       if (!reservation.taskId) store.recordNativeTask(reservation.id, taskId);
-      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf);
+      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf,
+        () => store.markWorkerLaunching(reservation.id));
       store.startWorker(reservation.id, worker.dispatchId, worker.worktree);
     } catch (error) {
-      store.settleWorker(reservation.id, error instanceof OrcaAdapterError && error.code === "worker_preflight" ? "queued" : "unknown", { error: error instanceof Error ? error.message : String(error) });
+      const receiptCode = error instanceof OrcaAdapterError ? error.receiptCode : undefined;
+      store.failWorkerStart(reservation.id, error instanceof Error ? error.message : String(error),
+        error instanceof OrcaAdapterError && error.code === "worker_preflight", receiptCode === "command_not_started");
       if (spec.orchestrators === undefined) throw error;
       failure ??= { error };
     }
