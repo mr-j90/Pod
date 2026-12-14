@@ -95,7 +95,7 @@ export async function runCli(args = process.argv.slice(2)) {
               requireCount(dryRun ? 3 : 2);
               output(await deployAtlas(store, new OrcaAdapter(), dryRun)); break;
             }
-            case "project register": { requireCount(3); const project = readManifest(arg(2)); store.register(project); output(store.project(project.id)); break; }
+            case "project register": requireCount(3); output(store.register(readManifest(arg(2)))); break;
             case "project deploy": {
               const dryRun = words[3] === "--dry-run";
               requireCount(dryRun ? 4 : 3);

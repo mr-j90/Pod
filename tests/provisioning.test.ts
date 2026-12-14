@@ -1220,8 +1220,7 @@ test("a service Beat poll racing removal cannot publish into a new registration 
     const path = join(fixtures, "alpha.yaml"), source = "github:fixtures/alpha";
     const project = readManifest(path);
     const activate = () => {
-      f.store.register(project);
-      const { run } = f.store.beginDeployment(project);
+      const { run } = f.store.beginDeployment(f.store.register(project));
       f.store.saveProvisioning(run, {}, "active");
     };
     activate();
@@ -1286,6 +1285,99 @@ test("an Atlas proposal awaiting checkout discovery cannot restore a removed pro
     expect(f.store.project("alpha")).toBeNull();
     expect(f.state().offers).toEqual([]);
   } finally { resume.resolve(); await proposal; await server.stop(true); f.close(); }
+});
+
+test("an Atlas proposal cannot claim provisioning for an identical replacement registration", async () => {
+  const f = terminalFixture();
+  const { POD_ORCA_REPO_PATH: checkout } = f.register("alpha");
+  const manifest = JSON.parse(f.store.project("alpha")!.manifest);
+  const config = join(f.home, "gateway.json"), token = "a".repeat(32);
+  writeFileSync(config, JSON.stringify({ principals: [{ id: "atlas", role: "atlas", projects: [], discoverProjects: true, token }] }), { mode: 0o600 });
+  f.save({ ...f.state(), bots: [{ id: "atlas", name: "Atlas", specialty: "Coordinate the Pod project portfolio." }] });
+  f.store.beginAtlasDeployment("http://127.0.0.1:8787/mcp");
+  f.store.saveAtlasDeployment({ name: "Atlas", id: "atlas", state: "active" }, "active");
+  const orca = f.adapter();
+  const original = Store.prototype.beginDeployment;
+  let replaced = false;
+  const claim = spyOn(Store.prototype, "beginDeployment").mockImplementation(function (this: Store, ...args) {
+    if (args[0].id === "alpha" && !replaced) {
+      expect(f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" }).status).toBe(0);
+      expect(f.json(["project", "register", join(fixtures, "alpha.yaml")])).toMatchObject({ state: "draft" });
+      replaced = true;
+    }
+    return original.apply(this, args);
+  });
+  const server = startGateway(config, 0, { database: f.db, orca });
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.port}/v1/projects/propose`, {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ manifest, repoPath: checkout }),
+    });
+    expect(replaced).toBe(true);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("registration changed") });
+    expect(f.store.project("alpha")?.state).toBe("draft");
+    expect(f.store.provisioningRuns("alpha")).toEqual([]);
+    expect(f.state().offers).toEqual([]);
+  } finally { claim.mockRestore(); await server.stop(true); f.close(); }
+});
+
+test("a re-registered project provisions a distinct terminal and Run and reuses them on retry", async () => {
+  const f = terminalFixture();
+  try {
+    const env = f.register("alpha");
+    const manifest = join(fixtures, "alpha.yaml"), deploy = ["project", "deploy", "alpha"];
+    const before = f.store.project("alpha")!;
+    f.json(deploy, env);
+    f.accept("pod-alpha");
+    const owner = { POD_TEST_OWNER_SERVICE: "1" };
+    await serviceCycle(f.store, f.adapter(owner), noIssues);
+    const oldOrca = f.state();
+    expect(oldOrca.runs).toHaveLength(1);
+    expect(oldOrca.terminals).toHaveLength(1);
+    expect(f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" }).status).toBe(0);
+    f.json(["project", "register", manifest]);
+    expect(f.store.provisioningRuns("alpha")).toEqual([]);
+    renameFakeBot(f, "pod-alpha");
+    f.json(deploy, env);
+    f.accept("pod-alpha");
+    await serviceCycle(f.store, f.adapter({ ...owner, POD_TEST_LOST_RUN_RECEIPT: "1" }), noIssues);
+    const missedReceipt = f.state();
+    expect(missedReceipt.runs).toHaveLength(2);
+    expect(missedReceipt.terminals).toHaveLength(2);
+    expect(missedReceipt.runs[0]).toEqual(oldOrca.runs[0]);
+    expect(missedReceipt.terminals[0]).toEqual(oldOrca.terminals[0]);
+    expect(missedReceipt.terminals[1]?.title).not.toBe(oldOrca.terminals[0]?.title);
+    expect(missedReceipt.runs[1]?.objective).not.toBe(oldOrca.runs[0]?.objective);
+    await serviceCycle(f.store, f.adapter(owner), noIssues);
+    expect(f.state()).toEqual(missedReceipt);
+    expect(f.json(["project", "status", "alpha"]).lanes[0]).toMatchObject({
+      state: "active", runId: missedReceipt.runs[1]?.id, bot: { id: missedReceipt.bots[1]?.id },
+    });
+    const replacement = f.store.project("alpha")!;
+    expect(replacement.registrationId).toMatch(/^[\da-f-]{36}$/);
+    expect(replacement.registrationId).not.toBe(before.registrationId);
+    const edited = join(f.home, "edited.json");
+    const name = "Renamed Alpha";
+    writeFileSync(edited, JSON.stringify({ ...JSON.parse(replacement.manifest), metadata: { id: "alpha", name } }));
+    expect(f.json(["project", "register", edited])).toMatchObject({ name, registrationId: replacement.registrationId });
+  } finally { f.close(); }
+});
+
+test("project removal refuses a version 7 database until pod up upgrades it", () => {
+  const f = terminalFixture();
+  try {
+    f.register("alpha");
+    const columns = f.store.db.query<{ name: string }, []>("PRAGMA table_info(projects)").all();
+    if (columns.some(column => column.name === "registration_id")) f.store.db.exec("ALTER TABLE projects DROP COLUMN registration_id");
+    f.store.db.exec("PRAGMA user_version = 7");
+    const denied = f.runFromTerminal([...removeAlpha, "--yes"], { POD_TEST_NO_ORCA: "1" });
+    expect(denied.status).toBe(1);
+    expect(denied.stderr).toMatch(/run pod up/i);
+    expect(f.store.db.query("SELECT id FROM projects").all()).toEqual([{ id: "alpha" }]);
+    expect(f.store.db.query("PRAGMA user_version").get()).toEqual({ user_version: 7 });
+    expect(f.store.auditLog()).not.toContainEqual(expect.objectContaining({ action: "project.remove" }));
+  } finally { f.close(); }
 });
 
 test("adoption reuses only the selected bot-coordinated Run and dispatches and collects work for the bound lane", async () => {

@@ -2,20 +2,19 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store, type Project } from "../src/store";
+import { Store, type ProjectManifest } from "../src/store";
 
-const project = (id: string, allow = true): Project => ({ id, name: id, state: "draft", manifest: JSON.stringify({ spec: { policies: { allowCrossProjectAccess: allow } } }) });
+const project = (id: string, allow = true): ProjectManifest => ({ id, name: id, state: "draft", manifest: JSON.stringify({ spec: { policies: { allowCrossProjectAccess: allow } } }) });
 describe("local coordination", () => {
   test("upgrade merges GitHub case aliases and preserves historical issue reservations", () => {
     const dir = mkdtempSync(join(tmpdir(), "pod-case-migration-"));
     const path = join(dir, "state.sqlite");
-    const record = { ...project("one"), state: "active" as const };
     const canonical = "github:fixture/project", alias = "github:Fixture/Project";
     const updatedAt = "2026-01-01T00:00:00.000Z", latest = "2026-01-02T00:00:00.000Z";
     const issue = { sourceId: "123", number: 123, title: "Issue", state: "open", updatedAt };
     let store = new Store(path);
     try {
-      store.register(record);
+      const record = store.register({ ...project("one"), state: "active" });
       store.ingestIssues(record.id, canonical, [issue], updatedAt);
       const [event] = store.events(record.id);
       const worker = store.reserveWorker(record, event, "run-live", 1)!;

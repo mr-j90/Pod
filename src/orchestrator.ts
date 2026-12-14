@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } from "./checkout";
 import { eligibleIssue, githubRepository, githubSource, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, routeIssue, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
-import { activeLane, canReleaseWorker, laneResources, manifestHash, waitForTriage, type DeploymentResources, type LaneResources, type LiveLaunchRoute, type Project, type Store, type StoredEvent, type WorkerRun } from "./store";
+import { activeLane, canReleaseWorker, deploymentGenerationKey, laneResources, manifestHash, waitForTriage, type DeploymentResources, type LaneResources, type LiveLaunchRoute, type Project, type ProjectManifest, type Store, type StoredEvent, type WorkerRun } from "./store";
 import { sameIssueForTriage, type GithubIssue } from "./beat";
 import { classifyIssue, defaultTriage, type TriageOptions } from "./triage";
 
@@ -44,7 +44,7 @@ export async function requireCapabilities(adapter: Pick<Adapter, "discoverCapabi
   for (const operation of operations) if (!support[operation]) throw new OrcaAdapterError("unsupported", `Orca runtime does not support ${operation}`);
 }
 
-function deploymentPlan(project: Project, { name, version }: typeof projectOrchestratorTemplate, repoPath?: string, lanes?: Lane[]) {
+function deploymentPlan(project: ProjectManifest, { name, version }: typeof projectOrchestratorTemplate, repoPath?: string, lanes?: Lane[]) {
   const path = resolve(repoPath ?? process.env.POD_ORCA_REPO_PATH ?? process.cwd());
   const actions = lanes
     ? ["post one Orca bot card per new lane", "wait for owner acceptance of each card", "register Git checkout", "reconcile each lane's coordinator and Run", "activate accepted lanes"]
@@ -65,7 +65,7 @@ function deploymentSettings(id: string, spec: ProjectSpec) {
   return { repository: repositoryFor(spec), lanes };
 }
 
-export function planProjectProposal(project: Project, repoPath?: string) {
+export function planProjectProposal(project: ProjectManifest, repoPath?: string) {
   projectId(project.id);
   const spec = specFor(project);
   const { repository, lanes } = deploymentSettings(project.id, spec);
@@ -176,7 +176,8 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
           save(name, { ...provisioned, bot: { ...acceptedBot, runId: provisioned.runId }, error: undefined });
         } else {
           const botName = binding.bot?.name ?? projectBotName(id, name === "default" ? legacySuffix : name);
-          const generationKey = binding.generationKey ?? (usesLanes && !binding.bot ? run.id.slice(0, 16) : undefined);
+          const generationKey = binding.generationKey ??
+            (usesLanes && !binding.bot ? deploymentGenerationKey(run.id, resources.checkoutKey) : undefined);
           const instructions = focus ? `${does} Lane focus: ${focus}. Flag issues outside this scope to the owner.` : does;
           const bot = await adapter.ensurePersistentBot({ name: botName, purpose: "Coordinate Pod project work.",
             does: `${instructions} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`,
