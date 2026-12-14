@@ -172,10 +172,21 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
 
 export async function syncWorkers(store: Store, adapter: Adapter, projectId?: string) {
   const workers = store.workers(projectId).filter(worker => worker.state === "running" || (worker.state === "unknown" && worker.taskId));
-  if (workers.length) await requireCapabilities(adapter, "getExecutionStatus");
+  if (!workers.length) return listWorkers(store, projectId);
+  try { await requireCapabilities(adapter, "getExecutionStatus"); }
+  catch (error) {
+    for (const worker of workers) store.recordWorkerLookup(worker, error instanceof Error ? error.message : String(error));
+    return listWorkers(store, projectId);
+  }
   for (const worker of workers) {
-    const result = await adapter.getExecutionStatus(worker);
+    let result;
+    try { result = await adapter.getExecutionStatus(worker); }
+    catch (error) {
+      store.recordWorkerLookup(worker, error instanceof Error ? error.message : String(error));
+      continue;
+    }
     if (result) store.settleWorker(worker.id, result.state, result.evidence);
+    else store.recordWorkerLookup(worker, null);
   }
   return listWorkers(store, projectId);
 }
@@ -184,20 +195,25 @@ export function listWorkers(store: Store, projectId?: string) {
   return store.workers(projectId).map(worker => ({ ...worker, evidence: worker.evidence ? JSON.parse(worker.evidence) : null }));
 }
 
-export function laneStatus(store: Store, project: Project) {
+export function projectExecutionStatus(store: Store, project: Project) {
   const latest = store.latestProvisioning(project.id);
-  const resources: DeploymentResources = latest?.manifestHash === manifestHash(project.manifest) ? JSON.parse(latest.resources) : {};
+  const deployed = latest?.manifestHash === manifestHash(project.manifest);
+  const resources: DeploymentResources = deployed ? JSON.parse(latest.resources) : {};
   const workers = store.workers(project.id);
-  return projectLanes(project.id, specFor(project)).map(({ name }) => {
+  const workerLookupErrors = workers.flatMap(({ id, lane, runId, lookupError }) =>
+    lookupError === null ? [] : [{ workerId: id, lane, runId, error: lookupError }]);
+  const lanes = projectLanes(project.id, specFor(project)).map(({ name }) => {
     const { bot, runId, error } = laneResources(resources, name);
     const workerStatus: Partial<Record<WorkerRun["state"], number>> = {};
     const assigned = workers.filter(worker => worker.lane === name);
     for (const { state } of assigned) workerStatus[state] = (workerStatus[state] ?? 0) + 1;
-    const state = bot?.state ?? "draft";
-    return { name, state: error ? "degraded" : state, bot: bot && {
+    const needsCard = deployed && !bot;
+    const state = needsCard ? "card_not_posted" : error ? "degraded" : bot?.state ?? "draft";
+    return { name, state, ...(needsCard && { retryCommand: `pod project deploy ${project.id}` }), bot: bot && {
       name: bot.name, state: bot.state, ...(bot.state === "active" && { id: bot.id }),
     }, runId, error, workerCount: assigned.length, workerStatus };
   });
+  return { lanes, ...(workerLookupErrors.length && { workerLookupErrors }) };
 }
 
 function routeIssue(lanes: Lane[], issue: GithubIssue) {

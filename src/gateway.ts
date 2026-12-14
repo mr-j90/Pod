@@ -8,7 +8,7 @@ import { readAtlasToken } from './atlas';
 import { canUpdateLanes, defaultProject, githubRepository, parseManifest, projectLanes, specFor } from './core';
 import { findOrCloneCheckout, type cloneRepository } from './checkout';
 import { OrcaAdapter } from './orca';
-import { deployProject, laneStatus, planProjectProposal } from './orchestrator';
+import { deployProject, planProjectProposal, projectExecutionStatus } from './orchestrator';
 import { activeLane, laneResources, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
@@ -70,7 +70,8 @@ function projectBotSummary(store: Store, project: ProjectSummary) {
 }
 
 function projectLaneDetails(store: Store, project: Project) {
-  return specFor(project).orchestrators === undefined ? {} : { lanes: laneStatus(store, project) };
+  const { lanes, ...execution } = projectExecutionStatus(store, project);
+  return specFor(project).orchestrators === undefined ? execution : { ...execution, lanes };
 }
 
 function portfolioStatus(store: Store, principal: Principal) {

@@ -233,7 +233,7 @@ test("a project can opt out of the default lane and leave the project cap unset"
     orca.dispatchWorker = async (_, taskId) => ({ dispatchId: taskId, worktree: join(f.home, "worker") });
     const updatedAt = "2026-01-01T00:00:00Z";
     const issues = [
-      { number: 1, title: "API", labels: ["api"] }, { number: 2, title: "[web] Page" }, { number: 3, title: "No match" },
+      { number: 1, title: "API", labels: ["api"] }, { number: 2, title: "[web] Page", labels: [] }, { number: 3, title: "No match", labels: [] },
     ].map(issue => ({ ...issue, sourceId: String(issue.number), state: "open", updatedAt }));
     f.store.ingestIssues("alpha", "github:fixtures/alpha", issues, undefined);
     const workers = await dispatchIssues(f.store, orca, "alpha");

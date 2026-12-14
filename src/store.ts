@@ -22,7 +22,7 @@ type AtlasRow = Omit<AtlasDeployment, "bot"> & { bot: string | null; owner: numb
 type EventRow = { id: string; projectId: string; source: string; sourceId: string; occurredAt: string; receivedAt: string; payload: string; envelopeMetadata: string | null };
 type GithubIssueEventMetadata = { version: 1; type: "github.issue"; correlationId: string; deduplicationKey: string; priority: "normal" };
 export type StoredEvent = Omit<EventRow, "payload" | "envelopeMetadata"> & GithubIssueEventMetadata & { payload: GithubIssue };
-export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null };
+export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null; lookupError: string | null };
 
 export function manifestHash(manifest: string): string { return createHash("sha256").update(manifest).digest("hex"); }
 
@@ -49,7 +49,7 @@ function githubIssueV1Metadata(projectId: string, source: string, sourceId: stri
 const provisioningSelect = `SELECT id, project_id AS projectId, manifest_hash AS manifestHash,
   approval_id AS approvalId, state, resources, error, owner, updated_at AS updatedAt FROM provisioning_runs`;
 const workerSelect = `SELECT w.id, t.project_id AS projectId, t.event_id AS eventId, t.source, t.source_id AS sourceId,
-  t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.lane, w.state, w.worktree, w.evidence
+  t.task_id AS taskId, w.dispatch_id AS dispatchId, w.run_id AS runId, w.lane, w.state, w.worktree, w.evidence, w.lookup_error AS lookupError
   FROM worker_runs w JOIN task_refs t ON t.id = w.task_ref_id`;
 
 function defaultDatabasePath(): string {
@@ -86,7 +86,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), event_id TEXT NOT NULL REFERENCES events(id), source TEXT NOT NULL, source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
-      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default', launch_pending INTEGER NOT NULL DEFAULT 0);`);
+      CREATE TABLE IF NOT EXISTS worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT NOT NULL UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL, dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER, lane TEXT NOT NULL DEFAULT 'default', launch_pending INTEGER NOT NULL DEFAULT 0, lookup_error TEXT);`);
       const columns = (table: string) => this.db.query<{ name: string; notnull: number }, []>(`PRAGMA table_info(${table})`).all();
       const addColumn = (table: string, name: string, type: string) => {
         if (columns(table).some(column => column.name === name)) return false;
@@ -97,6 +97,7 @@ export class Store {
       addColumn("events", "envelope_metadata", "TEXT");
       addColumn("worker_runs", "starting_at", "INTEGER");
       addColumn("worker_runs", "lane", "TEXT NOT NULL DEFAULT 'default'");
+      addColumn("worker_runs", "lookup_error", "TEXT");
       if (addColumn("worker_runs", "launch_pending", "INTEGER NOT NULL DEFAULT 0")) {
         this.db.exec("UPDATE worker_runs SET launch_pending=1 WHERE state='starting'");
       }
@@ -178,10 +179,10 @@ export class Store {
   latestProvisioning(project: string) {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC LIMIT 1`).get(project);
   }
-  beginDeployment(project: Project, checkout?: Checkout, expected?: ProvisioningRun) {
   hasEarlierDeployment(project: string) {
     return this.db.query<{ present: number }, [string]>("SELECT 1 AS present FROM provisioning_runs WHERE project_id=? LIMIT 1 OFFSET 1").get(project) !== null;
   }
+  beginDeployment(project: Project, checkout?: Checkout, expected?: ProvisioningRun) {
     return this.db.transaction(() => {
       const current = this.project(project.id);
       const hash = manifestHash(project.manifest);
@@ -432,7 +433,7 @@ export class Store {
   }
   startWorker(id: string, dispatchId: string, worktree: string | null) {
     this.db.transaction(() => {
-      const result = this.db.query(`UPDATE worker_runs SET dispatch_id=?, worktree=?, launch_pending=0,
+      const result = this.db.query(`UPDATE worker_runs SET dispatch_id=?, worktree=?, launch_pending=0, lookup_error=NULL,
         state=CASE WHEN state IN ('succeeded', 'failed') THEN state ELSE 'running' END,
         evidence=CASE WHEN state IN ('succeeded', 'failed') THEN evidence END
         WHERE id=? AND (state='starting' OR (launch_pending=1 AND state IN ('unknown', 'succeeded', 'failed')))`).run(dispatchId, worktree, id);
@@ -440,9 +441,14 @@ export class Store {
       this.audit("worker.dispatch", id);
     }).immediate();
   }
+  recordWorkerLookup(worker: WorkerRun, error: string | null) {
+    this.db.query(`UPDATE worker_runs SET lookup_error=?
+      WHERE id=? AND dispatch_id IS ? AND state IN ('running', 'unknown') AND lookup_error IS NOT ?`)
+      .run(error, worker.id, worker.dispatchId, error);
+  }
   settleWorker(id: string, state: "succeeded" | "failed", evidence: unknown) {
     this.db.transaction(() => {
-      const result = this.db.query("UPDATE worker_runs SET state=?, evidence=? WHERE id=? AND state IN ('starting', 'running', 'unknown')").run(state, JSON.stringify(evidence), id);
+      const result = this.db.query("UPDATE worker_runs SET state=?, evidence=?, lookup_error=NULL WHERE id=? AND state IN ('starting', 'running', 'unknown')").run(state, JSON.stringify(evidence), id);
       if (result.changes) this.audit(`worker.${state}`, id);
     }).immediate();
   }
