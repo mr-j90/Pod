@@ -8,7 +8,7 @@ test("Beat persists the GitHub issue envelope and deduplicates repeated updates"
   const projectId = "one", source = "github:org/repo";
   store.register({ id: projectId, name: "One", state: "active", manifest: JSON.stringify({ spec: { beat: { enabled: true, pollingInterval: "5m" }, integrations: { github: { repositories: ["org/repo"] } } } }) });
   const issue = {
-    id: 42, number: 7, title: "Example", body: "Issue details", state: "open",
+    id: 42, number: 7, title: "Example", body: "Issue details", state: "open", labels: [{ name: "API" }, { name: "triage" }],
     html_url: "https://github.com/org/repo/issues/7", updated_at: "2026-01-01T00:00:00Z",
   };
   const requests: URL[] = [];
@@ -20,7 +20,7 @@ test("Beat persists the GitHub issue envelope and deduplicates repeated updates"
   try {
     expect(await tick(store, { now: new Date("2026-01-01T00:05:00Z"), poll })).toEqual([{ projectId, source, status: "polled" }]);
     const occurredAt = "2026-01-01T00:00:00.000Z";
-    const payload = { sourceId: "42", number: 7, title: "Example", body: "Issue details", state: "open", url: issue.html_url, updatedAt: occurredAt };
+    const payload = { sourceId: "42", number: 7, title: "Example", body: "Issue details", state: "open", labels: ["API", "triage"], url: issue.html_url, updatedAt: occurredAt };
     const events = store.events(projectId);
     expect(events).toEqual([{
       id: expect.any(String), version: 1, type: "github.issue", source, projectId, sourceId: "42",

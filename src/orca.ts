@@ -5,7 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { codexCheckoutRoots, validateGitCheckout, type Checkout } from './checkout';
 import { maxBotNameLength, orchestratorModel } from './core';
-import { offerWaitMs, type DeploymentResources, type PersistentBot, type WorkerRun } from './store';
+import { offerWaitMs, type LaneResources, type PersistentBot, type WorkerRun } from './store';
 
 const execFileAsync = promisify(execFile);
 
@@ -53,11 +53,13 @@ export interface OrcaNativeConfig {
 
 export interface OrcaNativeReceipt { ok: true; result: Record<string, unknown> }
 export interface OrcaProject { id: string; name: string }
-export type ProjectResources = Required<Pick<DeploymentResources, 'repoId' | 'runId' | 'caller'>>;
-export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string };
+export type ProjectResources = Required<Pick<LaneResources, 'repoId' | 'runId' | 'caller'>>;
+export type ProvisionInput = Checkout & { projectId: string; repository: string; checkoutKey?: string; lane?: string };
 type BotOffer = { name: string; purpose: string; does: string; reports: string; model?: string; offerFromBot?: string };
 type BotRoster = Awaited<ReturnType<OrcaAdapter['localBots']>>;
 export type WorkerEvidence = { kind: 'worker_done' | 'worker_report' | 'worker_failure'; report: unknown };
+type WorkerExecutionStatus = { dispatchId?: string; state: 'succeeded' | 'failed'; evidence: WorkerEvidence }
+  | { dispatchId: string; state?: undefined };
 export const workerReport = '.pod-worker-result.json';
 
 function required(value: string, name: string, limit = 512, multiline = false): string {
@@ -82,6 +84,11 @@ function rows(value: unknown, label: string): Record<string, unknown>[] {
 function field(value: Record<string, unknown>, key: string): string {
   if (typeof value[key] !== 'string' || !value[key]) throw new OrcaAdapterError('invalid_response', `Orca returned no ${key}`);
   return value[key];
+}
+
+function returnedDispatchId(result: Record<string, unknown>) {
+  const id = result.dispatchId ?? result.dispatch_id ?? (record(result.dispatch) ? result.dispatch.id : undefined);
+  return typeof id === 'string' && id.trim() ? id : undefined;
 }
 
 async function commandResult(runner: OrcaCommandRunner, args: string[], chatId?: string): Promise<Record<string, unknown>> {
@@ -306,8 +313,8 @@ export class OrcaAdapter {
     if (matches[0]) return field(matches[0], 'path');
   }
 
-  async provisionProject(input: ProvisionInput, save: (resources: DeploymentResources) => void, beforeMutation: () => void): Promise<ProjectResources> {
-    const { projectId, repository, path, checkoutKey } = input;
+  async provisionProject(input: ProvisionInput, save: (resources: LaneResources) => void, beforeMutation: () => void): Promise<ProjectResources> {
+    const { projectId, repository, path, checkoutKey, lane = 'default' } = input;
     validateGitCheckout(input, repository);
     const mutate = (...args: string[]) => { beforeMutation(); return this.command(...args); };
     const matches = rows((await this.command('repo', 'list')).repos, 'repos').filter(repo => repo.path === path || (record(repo.gitRemoteIdentity) && repo.gitRemoteIdentity.canonicalKey === `github.com/${repository.toLowerCase()}`));
@@ -316,7 +323,7 @@ export class OrcaAdapter {
     const repoId = field(repo, 'id');
     save({ repoId });
     const worktree = `id:${repoId}::${path}`;
-    const suffix = checkoutKey ? ` [${checkoutKey}]` : '';
+    const suffix = (lane === 'default' ? '' : ` / ${lane}`) + (checkoutKey ? ` [${checkoutKey}]` : '');
     const title = `Pod: ${projectId}${suffix}`;
     const listTerminals = async () => {
       const listing = await this.command('terminal', 'list', '--worktree', worktree, '--include-visual-layouts');
@@ -381,7 +388,7 @@ export class OrcaAdapter {
     }
   }
 
-  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string): Promise<{ dispatchId: string; worktree: string }> {
+  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string, beforeStart?: (worktree?: string) => () => void): Promise<{ dispatchId: string; worktree: string }> {
     const repo = `id:${project.repoId}`;
     const listing = await this.command('worktree', 'list', '--repo', repo);
     if (listing.truncated === true) throw new Error('Orca worktree listing was truncated');
@@ -393,34 +400,40 @@ export class OrcaAdapter {
     const terminal = entity((await this.command('terminal', 'create', '--worktree', `id:${field(worktree, 'id')}`, '--title', name, '--command', command)).terminal, 'worker terminal');
     const handle = field(terminal, 'handle');
     await this.command('terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '20000');
+    const confirmLaunch = beforeStart?.(path);
+    confirmLaunch?.();
     const result = await this.command('orchestration', 'worker-start', '--task', taskId, '--run', project.runId, '--from', project.caller, '--terminal', handle, '--timeout-ms', '55000', '--full', ...(retryOf ? ['--retry-of', retryOf] : []));
-    const dispatchId = typeof result.dispatchId === 'string' ? result.dispatchId : record(result.dispatch) ? field(result.dispatch, 'id') : undefined;
+    const dispatchId = returnedDispatchId(result);
     if (!dispatchId) throw new OrcaAdapterError('unavailable', `Orca worker-start returned no dispatch ID (stage: ${String(result.failedStage ?? result.stage ?? result.state)})`);
     return { dispatchId, worktree: path };
   }
 
-  async getExecutionStatus(worker: WorkerRun): Promise<{ state: 'succeeded' | 'failed'; evidence: WorkerEvidence } | undefined> {
-    if (!worker.dispatchId || !worker.taskId) return;
+  async getExecutionStatus(worker: WorkerRun): Promise<WorkerExecutionStatus | undefined> {
+    if (!worker.taskId) return;
     const result = await this.command('orchestration', 'task-list', '--run', worker.runId, '--full');
     const task = rows(result.tasks, 'tasks').find(task => task.id === worker.taskId);
     if (typeof task?.result === 'string') {
       let report: unknown;
       try { report = JSON.parse(task.result); } catch { report = undefined; }
       if (record(report) && report.provenance === 'worker_report') return { state: report.outcome === 'succeeded' ? 'succeeded' : 'failed', evidence: { kind: 'worker_done', report } };
-      if (record(report) && report.provenance === 'pod_worker_report' && report.dispatchId === worker.dispatchId && (report.outcome === 'succeeded' || report.outcome === 'failed')) {
+      if (worker.dispatchId && record(report) && report.provenance === 'pod_worker_report' && report.dispatchId === worker.dispatchId &&
+          (report.outcome === 'succeeded' || report.outcome === 'failed')) {
         return { state: report.outcome, evidence: { kind: 'worker_report', report } };
       }
     }
+    const dispatchId = worker.dispatchId ?? returnedDispatchId(await this.command('orchestration', 'dispatch-show', '--task', worker.taskId, '--full'));
+    if (!dispatchId) throw new OrcaAdapterError('unavailable', `Orca has no Dispatch ID for task ${worker.taskId}`);
     const report = worker.worktree && await readWorkerReport(worker.worktree);
-    const status = await this.command('orchestration', 'worker-show', '--dispatch', worker.dispatchId, '--full');
+    const status = await this.command('orchestration', 'worker-show', '--dispatch', dispatchId, '--full');
     const projection = entity(status.projection, 'worker projection');
     const stage = entity(projection.stage, 'worker stage');
     const liveness = entity(projection.liveness, 'worker liveness');
     const exact = record(status.observation) && status.observation.exactWorker === true;
     if (report && ((exact && stage.activity === 'done') || liveness.verdict === 'exited')) {
-      return { state: report.outcome, evidence: { kind: 'worker_report', report: { provenance: 'pod_worker_report', dispatchId: worker.dispatchId, ...report } } };
+      return { dispatchId, state: report.outcome, evidence: { kind: 'worker_report', report: { provenance: 'pod_worker_report', dispatchId, ...report } } };
     }
-    if (liveness.verdict === 'exited') return { state: 'failed', evidence: { kind: 'worker_failure', report: stage.detail ?? 'Worker exited without a report' } };
+    if (liveness.verdict === 'exited') return { dispatchId, state: 'failed', evidence: { kind: 'worker_failure', report: stage.detail ?? 'Worker exited without a report' } };
+    if (!worker.dispatchId) return { dispatchId };
   }
   invokeBot(): never { return this.unsupported('invokeBot'); }
   ensureAutomation(): never { return this.unsupported('ensureAutomation'); }

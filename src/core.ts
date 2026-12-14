@@ -19,19 +19,23 @@ export function projectId(value: unknown): string {
   }
   return id;
 }
-export function projectBotName(id: string, checkoutKey?: string) {
-  const suffix = checkoutKey ? `-${checkoutKey}` : "";
+export function projectBotName(id: string, qualifier?: string) {
+  const suffix = qualifier ? `-${qualifier}` : "";
   return `${projectBotPrefix}${projectId(id).slice(0, maxBotNameLength - projectBotPrefix.length - suffix.length)}${suffix}`;
 }
-export function orchestratorModel(value: unknown): string | undefined {
+export function orchestratorModel(value: unknown, field = "spec.orchestrator.model"): string | undefined {
   if (value === undefined) return;
-  const model = string(value, "spec.orchestrator.model");
-  if (model.length > 80 || model.startsWith("-") || /[\u0000-\u001f]/.test(model)) throw new Error("Invalid spec.orchestrator.model");
+  const model = string(value, field);
+  if (model.length > 80 || model.startsWith("-") || /[\u0000-\u001f]/.test(model)) throw new Error(`Invalid ${field}`);
   return model;
 }
 export function githubRepository(value: unknown): value is string {
   return typeof value === "string" && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\/[a-z0-9_.-]+$/i.test(value) &&
     !/\/\.\.?$/.test(value);
+}
+
+export function githubSource(repository: string) {
+  return `github:${repository.toLowerCase()}`;
 }
 
 export function defaultProject(repository: string, id = repository.split("/")[1].toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "project") {
@@ -41,7 +45,7 @@ export function defaultProject(repository: string, id = repository.split("/")[1]
       reportsTo: "atlas",
       orchestrator: { template: "project-orchestrator", version: "0.1.0", provider: "codex" },
       beat: { enabled: true, pollingInterval: "1m", preferWebhooks: false },
-      integrations: { github: { repositories: [repository], credentialRef: "github-cli", issueTitlePrefix: "[pod-e2e]" } },
+      integrations: { github: { repositories: [repository.toLowerCase()], credentialRef: "github-cli", issueTitlePrefix: "[pod-e2e]" } },
       execution: { maxConcurrentWorkers: 1, requireReview: true },
       policies: { allowProductionDeploy: false, allowProtectedBranchMerge: false, allowCrossProjectAccess: false },
       lifecycle: { desiredState: "active" },
@@ -52,10 +56,84 @@ export function issueTitlePrefix(value: unknown): string | undefined {
   if (value === undefined) return;
   return string(value, "GitHub issueTitlePrefix");
 }
-export function workerConcurrency(value: unknown): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new Error("spec.execution.maxConcurrentWorkers must be a positive safe integer");
+export function workerConcurrency(value: unknown, field = "spec.execution.maxConcurrentWorkers"): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new Error(`${field} must be a positive safe integer`);
   return value;
 }
+
+export type ProjectSpec = {
+  beat?: { enabled?: boolean; pollingInterval?: string };
+  lifecycle?: { desiredState?: string };
+  orchestrator?: { template?: string; version?: string; provider?: string; model?: string };
+  orchestrators?: unknown;
+  defaultLane?: unknown;
+  integrations?: { github?: { repositories?: string[]; issueTitlePrefix?: string } };
+  execution?: { maxConcurrentWorkers?: number };
+};
+
+export function specFor(project: Project): ProjectSpec { return JSON.parse(project.manifest).spec ?? {}; }
+
+export type Lane = { name: string; labels: string[]; titlePrefix?: string; maxConcurrentWorkers: number; model?: string };
+
+export function projectWorkerLimit(orchestrators: unknown, limit: unknown) {
+  return orchestrators !== undefined && limit === undefined ? Infinity : workerConcurrency(limit);
+}
+
+export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators" | "defaultLane">, baseModel?: string, legacyLimit = 1): Lane[] {
+  const fallback = { name: "default", labels: [], maxConcurrentWorkers: 1, model: baseModel };
+  if (spec.defaultLane !== undefined && typeof spec.defaultLane !== "boolean") throw new Error("spec.defaultLane must be a boolean");
+  if (spec.orchestrators === undefined) {
+    if (spec.defaultLane === false) throw new Error("spec.defaultLane can be false only when spec.orchestrators is set");
+    return [{ ...fallback, maxConcurrentWorkers: legacyLimit }];
+  }
+  if (!Array.isArray(spec.orchestrators)) throw new Error("spec.orchestrators must be an array");
+  const names = new Set<string>();
+  const lanes: Lane[] = [];
+  for (const item of spec.orchestrators) {
+    const lane = object(item, "spec.orchestrators entry");
+    const name = string(lane.name, "Lane name");
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || (name !== "default" && projectBotPrefix.length + id.length + name.length + 1 > maxBotNameLength)) {
+      throw new Error(`Invalid lane name ${name}. Use a lowercase hyphenated identifier that fits in the Orca bot name`);
+    }
+    if (names.has(name)) throw new Error(`Duplicate lane name ${name}`);
+    names.add(name);
+    const field = `Lane ${name}`;
+    const maxConcurrentWorkers = lane.maxConcurrentWorkers === undefined ? 1 : workerConcurrency(lane.maxConcurrentWorkers, `${field} maxConcurrentWorkers`);
+    const model = orchestratorModel(lane.model, `${field} model`) ?? baseModel;
+    if (name === "default") {
+      if (lane.match !== undefined || spec.defaultLane === false) throw new Error("The default lane has no match and requires spec.defaultLane to be enabled");
+      lanes.unshift({ ...fallback, maxConcurrentWorkers, model });
+      continue;
+    }
+    const match = object(lane.match, `${field} match`);
+    if (match.labels !== undefined && !Array.isArray(match.labels)) throw new Error(`${field} match.labels must be an array`);
+    const labels = (match.labels ?? []).map(label => string(label, `${field} match.labels entry`).toLowerCase());
+    const titlePrefix = match.titlePrefix === undefined ? undefined : string(match.titlePrefix, `${field} match.titlePrefix`);
+    if (!labels.length && !titlePrefix) throw new Error(`${field} match needs labels or a titlePrefix`);
+    for (const other of lanes) {
+      const duplicateLabel = labels.find(label => other.labels.includes(label));
+      if (duplicateLabel) throw new Error(`Lanes ${other.name} and ${name} overlap on label ${duplicateLabel}`);
+    }
+    lanes.push({ name, labels, titlePrefix, maxConcurrentWorkers, model });
+  }
+  if (!names.has("default") && spec.defaultLane !== false) lanes.unshift(fallback);
+  if (!lanes.length) throw new Error("spec.orchestrators must configure at least one lane");
+  return lanes;
+}
+
+export function canUpdateLanes(previous: Project, project: Project) {
+  const before = specFor(previous), after = specFor(project);
+  const left = before.orchestrator, right = after.orchestrator;
+  const canonicalRepositories = (spec: ProjectSpec) => {
+    const repositories = spec.integrations?.github?.repositories;
+    return Array.isArray(repositories) ? repositories.map(repo => githubRepository(repo) ? repo.toLowerCase() : repo) : repositories;
+  };
+  return (before.orchestrators !== undefined || after.orchestrators !== undefined) &&
+    before.lifecycle?.desiredState === "active" && after.lifecycle?.desiredState === "active" &&
+    left?.provider === right?.provider && left?.template === right?.template && left?.version === right?.version &&
+    JSON.stringify(canonicalRepositories(before)) === JSON.stringify(canonicalRepositories(after));
+}
+
 export function nextBeatPollAt(value: unknown, now = new Date()): string {
   const match = typeof value === "string" ? /^(\d+)(s|m|h)$/.exec(value) : null;
   const seconds = match ? Number(match[1]) * (match[2] === "h" ? 3600 : match[2] === "m" ? 60 : 1) : 0;
@@ -85,7 +163,8 @@ export function parseManifest(parsed: unknown): Project {
   const policies = object(spec.policies, "spec.policies");
   for (const key of ["allowProductionDeploy", "allowProtectedBranchMerge", "allowCrossProjectAccess"]) if (typeof policies[key] !== "boolean") throw new Error(`spec.policies.${key} must be boolean`);
   const execution = object(spec.execution, "spec.execution");
-  workerConcurrency(execution.maxConcurrentWorkers);
+  const limit = projectWorkerLimit(spec.orchestrators, execution.maxConcurrentWorkers);
+  projectLanes(id, spec, undefined, limit);
   if (typeof execution.requireReview !== "boolean") throw new Error("spec.execution.requireReview must be boolean");
   const lifecycle = object(spec.lifecycle, "spec.lifecycle");
   if (typeof lifecycle.desiredState !== "string" || !["active", "paused", "archived"].includes(lifecycle.desiredState)) throw new Error("spec.lifecycle.desiredState must be active, paused, or archived");

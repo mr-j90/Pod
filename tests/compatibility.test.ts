@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,6 +9,8 @@ import { serviceCycle } from "../src/service";
 import { OrcaAdapter } from "../src/orca";
 import { startGateway } from "../src/gateway";
 import { readManifest } from "../src/core";
+import { runCli } from "../src/cli";
+import * as service from "../src/service";
 
 test("database selection preserves legacy data and honors explicit configuration", () => {
   const home = mkdtempSync(join(tmpdir(), "pod-home-"));
@@ -82,10 +84,16 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
       legacy.query("INSERT INTO atlas_deployment VALUES (1, 'approved-atlas', 'active', ?, ?, NULL, NULL)").run(
         `http://127.0.0.1:${server.port}/mcp`, JSON.stringify({ id: atlasId, name: "Atlas", state: "active" }));
       legacy.query("INSERT INTO events VALUES ('event-legacy', 'pod', 'github:mr-j90/Pod', '42', ?, ?, '{}')").run(timestamp, timestamp);
+      legacy.query("INSERT INTO events VALUES ('event-prelaunch', 'pod', 'github:mr-j90/Pod', '43', ?, ?, '{}')").run(timestamp, timestamp);
       legacy.exec(`INSERT INTO task_refs VALUES ('ref-legacy', 'pod', 'event-legacy', 'github:mr-j90/Pod', '42', 'task-legacy');
-        INSERT INTO worker_runs VALUES ('worker-legacy', 'ref-legacy', 'run_ee00963046ab', 'dispatch-legacy', 'running', '/checkout', NULL);`);
+        INSERT INTO worker_runs VALUES ('worker-legacy', 'ref-legacy', 'run_ee00963046ab', 'dispatch-legacy', 'running', '/checkout', NULL);
+        INSERT INTO task_refs VALUES ('ref-prelaunch', 'pod', 'event-prelaunch', 'github:mr-j90/Pod', '43', NULL);
+        INSERT INTO worker_runs VALUES ('worker-prelaunch', 'ref-prelaunch', 'run_ee00963046ab', NULL, 'starting', NULL, NULL);`);
     } finally { legacy.close(); }
-    store = new Store(path);
+    store = new Store(path, { migrate: true });
+    expect(store.db.query("SELECT launch_pending FROM worker_runs WHERE id='worker-prelaunch'").get()).toEqual({ launch_pending: 0 });
+    // An earlier migration could have set the launch bit even without a native task.
+    store.db.exec("UPDATE worker_runs SET launch_pending=1 WHERE id='worker-prelaunch'");
     const calls: string[] = [];
     let tool = `/old/bun /old/Pod/src/cli.ts atlas mcp ${path}`;
     const encode = (result: object) => JSON.stringify({ ok: true, result });
@@ -109,19 +117,44 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     };
     orca.getExecutionStatus = async worker => ({ state: "succeeded", evidence: { kind: "worker_report", report: worker.dispatchId } });
     await serviceCycle(store, orca, { now: new Date(timestamp), poll: async ({ owner, repo }) => {
-      expect(`${owner}/${repo}`).toBe("mr-j90/Pod");
+      expect(`${owner}/${repo}`).toBe("mr-j90/pod");
       return { issues: [{ sourceId: "99", number: 99, title: "[pod-e2e] New issue", state: "open", updatedAt: timestamp, url: "https://github.com/mr-j90/Pod/issues/99" }] };
     } }, true);
     await serviceCycle(store, orca, { now: new Date(timestamp), poll: async () => { throw new Error("Beat should wait for the next interval"); } });
     expect(store.activeAtlas()?.bot.id).toBe(atlasId);
     expect(store.provisioningRuns("pod")).toEqual([expect.objectContaining({ id: "provision-pod", state: "active", approvalId: "approved-pod", resources: JSON.stringify(resources) })]);
-    expect(store.workers("pod").map(worker => [worker.dispatchId, worker.state])).toEqual([
-      ["dispatch-legacy", "succeeded"], ["dispatch-task-new", "succeeded"],
+    expect(store.workers("pod").map(worker => [worker.dispatchId, worker.lane, worker.runId, worker.state])).toEqual([
+      ["dispatch-legacy", "default", "run_ee00963046ab", "succeeded"], [null, "default", "run_ee00963046ab", "failed"],
+      ["dispatch-task-new", "default", "run_ee00963046ab", "succeeded"],
     ]);
+    expect(store.workers("pod")[1]?.evidence).toContain("before launch");
+    const status = spawnSync(process.execPath, [resolve("src/cli.ts"), "project", "status", "pod"], {
+      env: { ...process.env, HOME: dir, POD_DB: path }, encoding: "utf8",
+    });
+    expect(status.status).toBe(0);
+    expect(JSON.parse(status.stdout).lanes).toEqual([expect.objectContaining({
+      name: "default", state: "active", bot: { name: "pod-pod", id: "pod-pod-id", state: "active" }, runId: "run_ee00963046ab", workerCount: 3,
+    })]);
+    const previous = process.env.POD_DB;
+    process.env.POD_DB = path;
+    const health = spyOn(service, "serviceStatus").mockResolvedValue({ loaded: true, running: true, healthy: true, url: "", log: "" });
+    const output = spyOn(process.stdout, "write").mockReturnValue(true);
+    let summary: string;
+    try {
+      await runCli(["status"]);
+      summary = String(output.mock.calls[0]?.[0]);
+    } finally {
+      output.mockRestore(); health.mockRestore();
+      if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    }
+    expect(JSON.parse(summary)).toMatchObject({
+      atlas: { state: "active", bot: { id: atlasId } },
+      projects: [{ id: "pod", lanes: JSON.parse(status.stdout).lanes }],
+    });
     expect(calls).toEqual(["bot tools", "bot tools rm", "bot tools add", "orchestration task-create"]);
     expect(tool).toContain(resolve("src/cli.ts"));
     const portfolio = await fetch(`http://127.0.0.1:${server.port}/v1/portfolio/status`, { headers: { Authorization: `Bearer ${token}` } });
-    expect(await portfolio.json()).toMatchObject({ projects: [{ id: "pod", state: "active", bot: { id: "pod-pod-id" }, workerStatus: { succeeded: 2 } }] });
+    expect(await portfolio.json()).toMatchObject({ projects: [{ id: "pod", state: "active", bot: { id: "pod-pod-id" }, workerStatus: { succeeded: 2, failed: 1 } }] });
     expect(store.db.query("SELECT a.signature FROM provisioning_runs p JOIN approvals a ON a.id=p.approval_id").get()).toEqual({ signature: "legacy-project-signature" });
     expect(store.db.query("SELECT a.signature FROM atlas_deployment d JOIN atlas_approvals a ON a.id=d.approval_id").get()).toEqual({ signature: "legacy-atlas-signature" });
     expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -145,7 +178,7 @@ test("the event envelope is readable for rows created before its metadata was st
       legacy.query("INSERT INTO events VALUES ('event-42', ?, ?, ?, ?, ?, ?)").run(projectId, source, payload.sourceId, occurredAt, receivedAt, JSON.stringify(payload));
     } finally { legacy.close(); }
 
-    const store = new Store(path);
+    const store = new Store(path, { migrate: true });
     try {
       store.ingestIssues(projectId, source, [payload], occurredAt);
       expect(store.events()).toEqual([{
@@ -153,6 +186,10 @@ test("the event envelope is readable for rows created before its metadata was st
         occurredAt, receivedAt, correlationId: JSON.stringify([projectId, source, payload.sourceId]),
         deduplicationKey: JSON.stringify([projectId, source, payload.sourceId, occurredAt]), priority: "normal", payload,
       }]);
+      const [first] = store.events();
+      const withLabels = { ...payload, labels: ["api"] };
+      store.ingestIssues(projectId, source, [withLabels], occurredAt);
+      expect(store.events()).toEqual([{ ...first, payload: withLabels }]);
     } finally { store.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

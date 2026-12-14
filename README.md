@@ -20,9 +20,9 @@ An agent running as the owner’s macOS user can edit Pod’s local database and
 
 ## Advanced setup
 
-The service runs the loopback gateway, reconciles accepted cards, polls due sources, dispatches workers, and collects results. `pod up` writes a private gateway config beside the database and reuses the Atlas token stored there. Beat uses the GitHub CLI’s login for scheduled polling. The service log path appears in `pod status`. A dispatch that stays in startup for ten minutes is recorded as failed and releases its worker slot. Check Orca for an unrecorded dispatch before retrying that issue.
+The service runs the loopback gateway, reconciles accepted cards, polls due sources, dispatches workers, and collects results. `pod up` writes a private gateway config beside the database and reuses the Atlas token stored there. Beat uses the GitHub CLI’s login for scheduled polling. The service log path appears in `pod status`. After ten minutes, a startup that has yet to reach Orca's worker-start call fails and releases its slot. If a start receipt is lost, Pod looks up the dispatch by its task ID and can collect the report from the recorded worktree. A worker whose launch or completion is still uncertain keeps its slot. `pod workers list <id>` shows the affected worker and Run.
 
-Existing active Pod projects and Atlas keep their identities when you upgrade. If you started an older gateway by hand on the same port, stop that gateway before running `pod up`.
+Existing active Pod projects and Atlas keep their identities when you upgrade. When the database needs an upgrade, `pod up` stops the previous background service, waits for it to exit, upgrades the database, and restarts the service. Stop any older gateways or dispatch commands you started by hand before running `pod up`.
 
 ### Use a custom project manifest
 
@@ -39,6 +39,34 @@ POD_ORCA_REPO_PATH=/path/to/checkout pod project deploy my-project
 
 Accept the card in Atlas’s Home Chat. The service finishes provisioning. `pod project status my-project` shows the pending offer, Run, and any errors. `pod doctor` shows Orca connectivity and capabilities. `pod orca projects` lists Orca projects.
 
+### Split a project into lanes
+
+Add `spec.orchestrators` to share one repository across several orchestrators. Each lane has its own Orca bot, Run, and worker limit.
+
+```yaml
+spec:
+  orchestrators:
+    - name: api
+      match: { labels: [api] }
+      maxConcurrentWorkers: 2
+      model: gpt-6.1-terra
+    - name: web
+      match: { titlePrefix: "[pod-e2e] [web]" }
+  execution:
+    maxConcurrentWorkers: 3
+    requireReview: true
+```
+
+Lane names must be unique lowercase hyphenated identifiers. Label matching is case insensitive and accepts any label listed for the lane. A label can belong to only one lane. Title prefixes are case sensitive. If a lane specifies both, the issue must meet both conditions. Pod evaluates named lanes in manifest order and assigns the issue to the first match. An issue waits for that lane if it is full or awaiting acceptance. A reserved or queued task keeps its original lane even if the issue changes. The project’s GitHub `issueTitlePrefix`, if set, still applies before lane routing.
+
+The implicit `default` lane receives unmatched issues. Set `spec.defaultLane: false` to leave unmatched issues undispatched. To configure the fallback’s model or worker limit, add an entry named `default` with no `match`. Lane limits default to one worker, and lane models inherit `spec.orchestrator.model`. When `orchestrators` is present, `spec.execution.maxConcurrentWorkers` is an optional project-wide cap that also counts in-flight workers from removed lanes. Without `orchestrators`, the existing project worker limit applies to the single default lane.
+
+Register the edited manifest and run `pod project deploy <id>` to post cards for the new lanes. Accept each lane’s card in Orca. The default bot uses `pod-<project>`. Named lanes use `pod-<project>-<lane>`. Accepted lanes with unchanged bot settings can keep dispatching while new cards await acceptance.
+
+Removing a lane drops its binding from Pod and preserves its bot and Run in Orca. Re-adding a lane or changing its bot model requires a fresh card. If the previous bot still uses the lane name, rename it in Orca before deploying. Workers already dispatched remain associated with their original Run and still count toward the project cap while running. When Pod retires a Run before a queued worker launches, it records the failed attempt and routes the issue again if it is still eligible.
+
+Both `pod status` and `pod project status <id>` show each configured lane and its worker counts. A lane whose card still needs to be posted shows `card_not_posted` and the exact retry command. Worker lookup errors include the affected lane and Run, including removed lanes. Atlas includes these details in project and portfolio status.
+
 ### Run GitHub issue processing manually
 
 ```sh
@@ -49,9 +77,11 @@ pod workers sync pod
 pod workers list pod
 ```
 
-`beat tick` polls due sources for active projects. `beat poll <project-id> <owner/repo>` polls a configured repository immediately. Beat persists its cursor and deduplicates updates. The Pod manifest selects open issues whose title begins with `[pod-e2e]`. `project dispatch` reads stored events for an active deployment and creates at most one native task per issue, within `spec.execution.maxConcurrentWorkers`.
+`beat tick` polls due sources for active projects. `beat poll <project-id> <owner/repo>` polls a configured repository immediately. Beat persists issue labels and its cursor, and deduplicates updates. If an older event lacks labels and those labels could change its assigned lane, the issue waits until Beat sees it with labels. An issue older than the polling cursor may need a GitHub update before Beat sees it again. The Pod manifest selects open issues whose title begins with `[pod-e2e]`. `project dispatch` reads stored events for an active deployment and creates at most one native task per issue, within the configured worker limits.
 
-Pod sends issue content as untrusted JSON alongside fixed acceptance criteria. It starts Codex in a dedicated Orca worktree with local workspace write access, no shell network access, and connectors disabled. The checkout must be free of project-level Codex configuration. A human reviews and publishes the worker's changes. `workers sync` collects results, and `workers list` shows the recorded Orca task, dispatch, and completion evidence. A start whose outcome is uncertain holds its worker slot for inspection.
+Pod sends issue content as untrusted JSON alongside fixed acceptance criteria. It starts Codex in a dedicated Orca worktree with local workspace write access, no shell network access, and connectors disabled. The checkout must be free of project-level Codex configuration. A human reviews and publishes the worker's changes. `workers sync` collects results, and `workers list` shows the recorded lane, Orca task, dispatch, and completion evidence.
+
+If an uncertain startup times out and its dispatcher has exited, project status shows its lane, Run, and `pod workers release <worker-id>`. Check the task in Orca and confirm that any launch request has finished and no worker is still running before releasing the slot. Pod refuses release while the original dispatcher is alive or when it has recorded a Dispatch ID or completion evidence.
 
 Dispatch considers issues in order of their first recorded receipt timestamp. When timestamps tie, the earlier SQLite insertion comes first. Dispatch uses the latest stored update for each issue.
 

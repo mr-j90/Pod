@@ -5,11 +5,11 @@ import { readFileSync, statSync } from 'node:fs';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { dirname, isAbsolute } from 'node:path';
 import { readAtlasToken } from './atlas';
-import { defaultProject, githubRepository, parseManifest } from './core';
+import { canUpdateLanes, defaultProject, githubRepository, parseManifest, projectLanes, specFor } from './core';
 import { findOrCloneCheckout, type cloneRepository } from './checkout';
 import { OrcaAdapter } from './orca';
-import { deployProject, planProjectProposal } from './orchestrator';
-import { manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
+import { deployProject, planProjectProposal, projectExecutionStatus } from './orchestrator';
+import { activeLane, assertDatabaseReady, defaultDatabasePath, laneResources, manifestHash, Store, type DeploymentResources, type Project, type ProjectBot, type WorkerRun } from './store';
 
 type Principal = { id: string; token: string; role: 'project' | 'atlas'; projects: string[]; discoverProjects: boolean };
 type Config = { principals: Principal[] };
@@ -51,21 +51,27 @@ function projectInventory(store: Store, principal: Principal): ProjectSummary[] 
 
   return store.db.transaction(() => store.projects().flatMap(project => {
     if (!projectInScope(project, principal)) return [];
-    const hash = manifestHash(project.manifest);
-    const deployment = store.provisioningRuns(project.id).find(run => run.state === 'active' && run.manifestHash === hash);
-    if (!deployment) return [];
-    const { bot }: DeploymentResources = JSON.parse(deployment.resources);
+    const deployment = store.latestProvisioning(project.id);
+    if (deployment?.manifestHash !== manifestHash(project.manifest)) return [];
+    const resources: DeploymentResources = JSON.parse(deployment.resources);
+    const primary = projectLanes(project.id, specFor(project)).map(({ name }) => laneResources(resources, name)).find(activeLane);
+    const bot = primary?.bot;
     return bot?.state === 'active' ? [{ ...projectSummary(project), bot: { id: bot.id, state: bot.state } }] : [];
   }))();
 }
 
 function projectBotSummary(store: Store, project: ProjectSummary) {
   if (project.bot) return project.bot;
-  const latest = store.provisioningRuns(project.id)[0];
+  const latest = store.latestProvisioning(project.id);
   const { bot }: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
   if (!bot) return null;
   if (bot.state === 'active') return { id: bot.id, state: bot.state };
   return { name: bot.name, state: bot.state };
+}
+
+function projectLaneDetails(store: Store, project: Project) {
+  const { lanes, ...execution } = projectExecutionStatus(store, project);
+  return specFor(project).orchestrators === undefined ? execution : { ...execution, lanes };
 }
 
 function portfolioStatus(store: Store, principal: Principal) {
@@ -75,7 +81,7 @@ function portfolioStatus(store: Store, principal: Principal) {
     const projects = inventory.map(project => {
       const workerStatus: Partial<Record<WorkerRun['state'], number>> = {};
       for (const { state } of store.workers(project.id)) workerStatus[state] = (workerStatus[state] ?? 0) + 1;
-      return { ...project, bot: projectBotSummary(store, project), workerStatus };
+      return { ...project, bot: projectBotSummary(store, project), workerStatus, ...projectLaneDetails(store, store.project(project.id)!) };
     });
     const openDependencies = store.dependencies().filter(({ state, projectId, dependsOn }) =>
       state === 'open' && visible.has(projectId) && visible.has(dependsOn));
@@ -94,7 +100,9 @@ export function startGateway(configPath: string, port = 0, options: {
   clone?: typeof cloneRepository;
 } = {}) {
   const config = loadConfig(configPath);
-  const openStore = () => new Store(options.database);
+  const database = options.database ?? defaultDatabasePath();
+  assertDatabaseReady(database);
+  const openStore = () => new Store(database);
   const orca = options.orca ?? new OrcaAdapter();
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid port');
   const server = Bun.serve({ hostname: '127.0.0.1', port, maxRequestBodySize: 65536, idleTimeout: 120, async fetch(request) {
@@ -152,7 +160,7 @@ export function startGateway(configPath: string, port = 0, options: {
       if (principal.role === 'atlas') {
         mcp.registerTool('pod_get_portfolio_status', { description: 'Brief Atlas on visible projects and their open dependencies', inputSchema: {} }, () => call('/v1/portfolio/status'));
         mcp.registerTool('pod_add_project', { description: 'Add a GitHub owner/repo with defaults and post an owner card in Atlas’s Home Chat. Pod completes setup after the owner accepts.', inputSchema: repositoryInput }, data => call('/v1/projects/propose', 'POST', data));
-        mcp.registerTool('pod_propose_project', { description: 'Add a project from a custom manifest and post the owner card in Atlas’s Home Chat. Pod completes setup automatically after acceptance.', inputSchema: manifestInput }, data => call('/v1/projects/propose', 'POST', data));
+        mcp.registerTool('pod_propose_project', { description: 'Apply a custom project manifest and post one Orca bot card per new lane in Atlas’s Home Chat. Pod activates each lane after the owner accepts its card.', inputSchema: manifestInput }, data => call('/v1/projects/propose', 'POST', data));
       }
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       await mcp.connect(transport);
@@ -186,7 +194,7 @@ export function startGateway(configPath: string, port = 0, options: {
         if (!allowed()) return reply({ error: 'Forbidden' }, 403);
         const atlas = store.activeAtlas();
         if (!atlas) return reply({ error: 'Run pod up and connect Atlas before adding a project' }, 409);
-        const previous = store.provisioningRuns(project.id)[0];
+        const previous = store.latestProvisioning(project.id);
         const savedPath: string | undefined = previous && JSON.parse(previous.resources).repoPath;
         const repoPath = 'manifest' in data ? data.repoPath ?? savedPath : savedPath ??
           await findOrCloneCheckout(repository!, dirname(store.path), await orca.registeredCheckout(repository!), options.clone);
@@ -196,7 +204,10 @@ export function startGateway(configPath: string, port = 0, options: {
         const registered = store.db.transaction(() => {
           if (!allowed()) return false;
           const old = store.project(project.id);
-          if (old && old.manifest !== project.manifest && old.state !== 'draft') throw new Error(`Project ${project.id} is already ${old.state}`);
+          if (old && old.manifest !== project.manifest && old.state !== 'draft' &&
+              (!['active', 'awaiting_owner_acceptance', 'degraded'].includes(old.state) || !canUpdateLanes(old, project))) {
+            throw new Error(`Project ${project.id} is already ${old.state}`);
+          }
           if (!old || old.manifest !== project.manifest) store.register(project);
           return true;
         }).immediate();
@@ -254,13 +265,13 @@ export function startGateway(configPath: string, port = 0, options: {
       const project = /^\/v1\/projects\/([a-z0-9-]+)(?:\/status)?$/.exec(url.pathname);
       if (project) {
         const id = project[1]!;
+        const item = store.project(id);
         if (principal.discoverProjects) {
           const summary = projectInventory(store, principal).find(item => item.id === id);
-          return summary ? reply(summary) : reply({ error: 'Forbidden' }, 403);
+          return summary && item ? reply({ ...summary, ...projectLaneDetails(store, item) }) : reply({ error: 'Forbidden' }, 403);
         }
         if (!principal.projects.includes(id)) return reply({ error: 'Forbidden' }, 403);
-        const item = store.project(id);
-        return item ? reply(projectSummary(item)) : reply({ error: 'Not found' }, 404);
+        return item ? reply({ ...projectSummary(item), ...projectLaneDetails(store, item) }) : reply({ error: 'Not found' }, 404);
       }
       const inbox = /^\/v1\/agents\/([a-z0-9-]+)\/inbox$/.exec(url.pathname);
       if (inbox) {

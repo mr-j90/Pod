@@ -1,4 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -21,7 +23,7 @@ async function unusedSettings(store: Store, home: string, path = "/usr/bin") {
   const listener = ephemeral();
   const { port } = listener;
   await listener.stop(true);
-  return { ...serviceSettings(store, { home, path, orcaCommand: fixtureOrca }), origin: `http://127.0.0.1:${port}`, port };
+  return { ...serviceSettings(store.path, { home, path, orcaCommand: fixtureOrca }), origin: `http://127.0.0.1:${port}`, port };
 }
 
 function fixture() {
@@ -86,7 +88,7 @@ test("up installs one private login service, repairs it and requests the Atlas c
   };
   try {
     f.bots.push({ id: "existing", name: "pod-pod" });
-    const start = () => up(f.store, f.orca, settings, launchctl);
+    const start = () => up(f.store.path, f.orca, settings, launchctl);
     expect(await start()).toMatchObject({ next: expect.stringContaining("pod-pod") });
     expect(await start()).toMatchObject({ next: expect.stringContaining("pod-pod") });
     const tokenPath = `${f.store.path}.atlas-token`;
@@ -119,6 +121,98 @@ test("up installs one private login service, repairs it and requests the Atlas c
   } finally { f.close(); }
 });
 
+test("only up upgrades an old service database after its in-flight dispatcher exits", async () => {
+  const f = fixture();
+  const settings = await unusedSettings(f.store, f.home);
+  await up(f.store.path, f.orca, settings, async ([verb]) => verb === "print" ? missing : running);
+  const plist = readFileSync(settings.plist, "utf8");
+  const project = { ...readManifest(resolve("tests/fixtures/provisioning/alpha.yaml")), state: "active" as const };
+  f.store.register(project);
+  const { run } = f.store.beginDeployment(project);
+  const resources = { runId: "existing-run", caller: "coordinator", repoId: "repo",
+    bot: { name: "pod-alpha", id: "existing-bot", state: "active" as const, runId: "existing-run" } };
+  f.store.saveProvisioning(run, resources, "active");
+  f.store.ingestIssues("alpha", "github:fixtures/alpha", [
+    { sourceId: "1", number: 1, title: "Old reservation", state: "open", updatedAt: "2026-01-01T00:00:00Z" },
+    { sourceId: "2", number: 2, title: "Next issue", state: "open", updatedAt: "2026-01-01T00:00:00Z" },
+  ], undefined);
+  f.store.db.exec(`DROP TABLE worker_runs;
+    DROP TABLE task_refs;
+    CREATE TABLE task_refs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, event_id TEXT NOT NULL, source TEXT NOT NULL,
+      source_id TEXT NOT NULL, task_id TEXT UNIQUE, UNIQUE(project_id, source, source_id));
+    CREATE TABLE worker_runs (id TEXT PRIMARY KEY, task_ref_id TEXT UNIQUE REFERENCES task_refs(id), run_id TEXT NOT NULL,
+      dispatch_id TEXT UNIQUE, state TEXT NOT NULL, worktree TEXT, evidence TEXT, starting_at INTEGER);
+    PRAGMA user_version=0;`);
+  const retired = join(f.home, "old-worker-exited");
+  const old = Bun.spawn([process.execPath, "-e", `
+    import { Database } from "bun:sqlite";
+    import { writeFileSync } from "node:fs";
+    const db = new Database(process.argv.at(-2));
+    db.exec(\`INSERT INTO task_refs (id, project_id, event_id, source, source_id)
+      SELECT 'old-ref', project_id, id, source, source_id FROM events WHERE source_id='1'
+      ON CONFLICT(project_id, source, source_id) DO NOTHING;
+      INSERT INTO worker_runs VALUES ('old-worker', 'old-ref', 'existing-run', NULL, 'starting', NULL, NULL, 0);\`);
+    process.on("SIGTERM", () => setTimeout(() => {
+      writeFileSync(process.argv.at(-1), JSON.stringify(db.query("PRAGMA user_version").get()));
+      db.close();
+      process.exit(0);
+    }, 150));
+    console.log("reserved");
+    setInterval(() => {}, 1000);
+  `, f.store.path, retired], { stdout: "pipe" });
+  try {
+    const output = await old.stdout.getReader().read();
+    expect(new TextDecoder().decode(output.value)).toContain("reserved");
+    const ordinary = spawnSync(process.execPath, [resolve("src/cli.ts"), "projects", "list"], {
+      env: { ...process.env, POD_DB: f.store.path }, encoding: "utf8",
+    });
+    expect(ordinary.status).toBe(1);
+    expect(ordinary.stderr).toMatch(/run pod up/i);
+    writeFileSync(settings.config, '{"principals":[]}\n', { mode: 0o600 });
+    let gateway: ReturnType<typeof startGateway> | undefined;
+    try {
+      expect(() => { gateway = startGateway(settings.config, 0, { database: f.store.path, orca: f.orca }); }).toThrow(/run pod up/i);
+    } finally { await gateway?.stop(true); }
+    const readVersion = () => {
+      const db = new Database(f.store.path, { readonly: true });
+      try { return db.query("PRAGMA user_version").get(); } finally { db.close(); }
+    };
+    const commands: string[] = [];
+    let loaded = true;
+    const launch = async ([verb]: string[]) => {
+      if (verb === "print") return loaded ? { ok: true, output: `state = running\npid = ${old.pid}` } : missing;
+      commands.push(verb);
+      if (verb === "bootout") {
+        expect(readVersion()).toEqual({ user_version: 0 });
+        loaded = false;
+        old.kill("SIGTERM");
+      }
+      if (verb === "bootstrap") {
+        expect(JSON.parse(readFileSync(retired, "utf8"))).toEqual({ user_version: 0 });
+        expect(readVersion()).not.toEqual({ user_version: 0 });
+      }
+      return { ok: true, output: "" };
+    };
+    expect(await up(f.store.path, f.orca, settings, launch)).toMatchObject({ service: "started" });
+    expect(commands).toEqual(["bootout", "bootstrap"]);
+    expect(readFileSync(settings.plist, "utf8")).toBe(plist);
+    expect(f.store.latestProvisioning("alpha")).toMatchObject({ id: run.id, resources: JSON.stringify(resources) });
+    const dispatched: string[] = [];
+    f.orca.ensureTask = async (_, { title }) => title;
+    f.orca.dispatchWorker = async ({ runId }, taskId) => {
+      dispatched.push(runId);
+      return { dispatchId: taskId, worktree: f.home };
+    };
+    await serviceCycle(f.store, f.orca, noIssues);
+    expect(f.store.workers("alpha").map(({ sourceId, state }) => [sourceId, state])).toEqual([["1", "failed"], ["2", "running"]]);
+    expect(dispatched).toEqual(["existing-run"]);
+  } finally {
+    if (old.exitCode === null) old.kill("SIGKILL");
+    await old.exited;
+    f.close();
+  }
+});
+
 test("with no existing bot, up explains how to post an Atlas card from a setup bot", async () => {
   const f = fixture();
   const settings = await unusedSettings(f.store, f.home);
@@ -126,7 +220,7 @@ test("with no existing bot, up explains how to post an Atlas card from a setup b
   const attached: string[] = [];
   f.orca.ensureBotTool = async id => { attached.push(id); };
   try {
-    expect(await up(f.store, f.orca, settings, launchctl)).toMatchObject({ next: expect.stringMatching(/create.*Pod Setup.*Orca.*atlas deploy/i) });
+    expect(await up(f.store.path, f.orca, settings, launchctl)).toMatchObject({ next: expect.stringMatching(/create.*Pod Setup.*Orca.*atlas deploy/i) });
     expect(f.mutations()).toEqual([]);
     f.bots.push({ name: "Pod Setup", id: "setup" });
     await deployAtlas(f.store, f.orca, false);
@@ -312,10 +406,10 @@ test("gateway readiness rejects an unrelated listener that returns HTTP 200 and 
   const f = fixture();
   const other = ephemeral();
   try {
-    const settings = { ...serviceSettings(f.store, { home: f.home }), origin: `http://127.0.0.1:${other.port}`, port: other.port! };
+    const settings = { ...serviceSettings(f.store.path, { home: f.home }), origin: `http://127.0.0.1:${other.port}`, port: other.port! };
     const launchctl = async () => running;
     expect(await serviceStatus(settings, launchctl)).toMatchObject({ running: true, healthy: false, error: expect.stringMatching(/port.*in use/i) });
-    await expect(up(f.store, f.orca, settings, launchctl)).rejects.toThrow(/port.*in use/i);
+    await expect(up(f.store.path, f.orca, settings, launchctl)).rejects.toThrow(/port.*in use/i);
     expect(f.mutations()).toEqual([]);
   } finally { await other.stop(true); f.close(); }
 });
@@ -328,8 +422,8 @@ test("pod up appends an active PATH export when the login profile has only a com
   try {
     writeFileSync(profile, `# ${exportPath}\n`);
     const launchctl = async ([verb]: string[]) => verb === "print" ? missing : running;
-    await up(f.store, f.orca, settings, launchctl);
-    await up(f.store, f.orca, settings, launchctl);
+    await up(f.store.path, f.orca, settings, launchctl);
+    await up(f.store.path, f.orca, settings, launchctl);
     expect(readFileSync(profile, "utf8").split("\n").filter(line => line === exportPath)).toEqual([exportPath]);
   } finally { f.close(); }
 });

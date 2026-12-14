@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 import { version } from "../package.json";
-import { readManifest } from "./core";
-import { Store } from "./store";
+import { githubRepository, githubSource, readManifest, specFor } from "./core";
+import { defaultDatabasePath, Store } from "./store";
 import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
 import { startGateway } from "./gateway";
 import { tick } from "./scheduler";
-import { deployProject, dispatchIssues, listWorkers, syncWorkers } from "./orchestrator";
+import { deployProject, dispatchIssues, listWorkers, projectExecutionStatus, syncWorkers } from "./orchestrator";
 import { atlasStatus, deployAtlas, runAtlasMcp } from "./atlas";
 import { down, runService, serviceSettings, serviceStatus, up } from "./service";
 
@@ -18,7 +18,7 @@ Commands:
   atlas deploy [--dry-run]         Post the Atlas card from an Orca bot chat
   project plan <manifest>          Validate and preview a project manifest
   project register <manifest>      Register a draft project (no deployment)
-  project deploy <id> [--dry-run]  Post a project bot card in Orca
+  project deploy <id> [--dry-run]  Post bot cards for a project in Orca
   project dispatch <id>            Dispatch workers for stored GitHub issues
   project status <id>              Show a project
   project pause|resume|archive <id> Change lifecycle state
@@ -32,6 +32,7 @@ Commands:
   beat tick                        Poll due configured sources for active projects
   workers list [project]           List stored worker runs and completion evidence
   workers sync [project]           Collect worker results from Orca
+  workers release <worker-id>      Release an uncertain startup after checking Orca
   messages send <from> <to> <subject> <body>
   messages list [project]          List durable messages
   messages deliver <id> <recipient> Record a delivery attempt (maximum 3)
@@ -63,6 +64,10 @@ export async function runCli(args = process.argv.slice(2)) {
       if (command === "atlas mcp") {
         requireCount(3);
         await runAtlasMcp(arg(2));
+      } else if (command === "up ") {
+        requireCount(1); output(await up(defaultDatabasePath(), new OrcaAdapter()));
+      } else if (command === "down ") {
+        requireCount(1); output(await down(serviceSettings(defaultDatabasePath())));
       } else if (command === "service run") {
         requireCount(5);
         const store = new Store(arg(2));
@@ -70,13 +75,12 @@ export async function runCli(args = process.argv.slice(2)) {
         finally { store.close(); }
       } else if (command === "project plan") {
         requireCount(3); const project = readManifest(arg(2));
-        output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", "post an Orca bot card"] });
+        const cardAction = specFor(project).orchestrators === undefined ? "post an Orca bot card" : "post Orca bot cards";
+        output({ projectId: project.id, name: project.name, valid: true, actions: ["register draft", cardAction] });
       } else {
         const store = new Store();
         try {
           switch (command) {
-            case "up ": requireCount(1); output(await up(store, new OrcaAdapter())); break;
-            case "down ": requireCount(1); output(await down(serviceSettings(store))); break;
             case "atlas deploy": {
               const dryRun = words[2] === "--dry-run";
               requireCount(dryRun ? 3 : 2);
@@ -91,32 +95,30 @@ export async function runCli(args = process.argv.slice(2)) {
             case "project dispatch": requireCount(3); output(await dispatchIssues(store, new OrcaAdapter(), arg(2))); break;
             case "workers list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(listWorkers(store, words[2])); break;
             case "workers sync": if (words.length > 3) throw new Error("Wrong number of arguments"); output(await syncWorkers(store, new OrcaAdapter(), words[2])); break;
+            case "workers release": requireCount(3); output(store.releaseWorker(arg(2))); break;
             case "beat tick": requireCount(2); output(await tick(store, { token: process.env.GITHUB_TOKEN })); break;
             case "beat poll": {
               requireCount(4);
               const project = store.project(arg(2));
               if (!project) throw new Error(`Unknown project: ${arg(2)}`);
-              const manifest: unknown = JSON.parse(project.manifest);
-              const spec = typeof manifest === "object" && manifest !== null && "spec" in manifest ? manifest.spec : undefined;
-              const integrations = typeof spec === "object" && spec !== null && "integrations" in spec ? spec.integrations : undefined;
-              const github = typeof integrations === "object" && integrations !== null && "github" in integrations ? integrations.github : undefined;
-              const repos = typeof github === "object" && github !== null && "repositories" in github ? github.repositories : undefined;
-              if (!Array.isArray(repos) || !repos.includes(arg(3))) throw new Error("Repository is not configured for this project");
-              const parts = arg(3).split("/");
-              if (parts.length !== 2 || !parts[0] || !parts[1]) throw new Error("Repository must be owner/name");
+              const repository = arg(3);
+              if (!githubRepository(repository)) throw new Error("Repository must be owner/name");
+              const source = githubSource(repository);
+              const repos = specFor(project).integrations?.github?.repositories;
+              if (!Array.isArray(repos) || !repos.some(repo => githubRepository(repo) && githubSource(repo) === source)) throw new Error("Repository is not configured for this project");
+              const [owner, repo] = repository.toLowerCase().split("/");
               if (project.state === "paused" || project.state === "archived") throw new Error("Paused or archived projects cannot be polled");
-              const source = `github:${arg(3)}`;
-              const result = await pollGithubIssues({ owner: parts[0], repo: parts[1], token: process.env.GITHUB_TOKEN, cursor: store.cursor(project.id, source) });
+              const result = await pollGithubIssues({ owner, repo, token: process.env.GITHUB_TOKEN, cursor: store.cursor(project.id, source) });
               store.ingestIssues(project.id, source, result.issues, result.cursor);
               output({ project: project.id, source, detected: result.issues.length, cursor: result.cursor }); break;
             }
             case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
             case "projects list": requireCount(2); output(store.projects()); break;
-            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
+            case "project status": { requireCount(3); const project = store.project(arg(2)); if (!project) throw new Error(`Unknown project: ${arg(2)}`); output({ ...project, ...projectExecutionStatus(store, project), provisioning: store.provisioningRuns(project.id).map(run => ({ ...run, resources: JSON.parse(run.resources) })) }); break; }
             case "project pause": requireCount(3); store.setState(arg(2), "paused"); output(store.project(arg(2))); break;
             case "project resume": requireCount(3); store.setState(arg(2), "active"); output(store.project(arg(2))); break;
             case "project archive": requireCount(3); store.setState(arg(2), "archived"); output(store.project(arg(2))); break;
-            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects(), dependencies: store.dependencies() }); break;
+            case "status ": requireCount(1); output({ service: process.platform === "darwin" ? await serviceStatus(serviceSettings(store.path)) : { loaded: false, running: false, healthy: false }, atlas: await atlasStatus(store), projects: store.projects().map(project => ({ ...project, ...projectExecutionStatus(store, project) })), dependencies: store.dependencies() }); break;
             case "messages send": requireCount(6); output({ id: store.send(arg(2), arg(3), arg(4), arg(5)) }); break;
             case "messages list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.messages(words[2])); break;
             case "messages deliver": requireCount(4); output(store.deliver(arg(2), arg(3))); break;
