@@ -3,10 +3,21 @@ import { githubRepository, githubSource, nextBeatPollAt } from "./core";
 import { Store } from "./store";
 
 type Poller = typeof pollGithubIssues;
+
+export async function pollRepository(store: Store, project: string, repository: string, {
+  poll = pollGithubIssues, token, nextAt,
+}: { poll?: Poller; token?: string; nextAt?: string } = {}) {
+  const source = githubSource(repository), [owner, repo] = repository.toLowerCase().split("/");
+  const generation = store.beginIssuePoll(project, source);
+  const result = await poll({ owner, repo, token, cursor: store.cursor(project, source) });
+  const accepted = store.ingestIssues(project, source, result.issues, result.cursor, { generation, nextAt });
+  if (!accepted) return { project, source, detected: 0, cursor: store.cursor(project, source), superseded: true };
+  return { project, source, detected: result.issues.length, cursor: result.cursor };
+}
+
 export async function tick(store: Store, options: { now?: Date; poll?: Poller; token?: string } = {}) {
   const now = options.now ?? new Date();
-  const poll = options.poll ?? pollGithubIssues;
-  const results: { projectId: string; source: string; status: "polled" | "failed"; error?: string }[] = [];
+  const results: { projectId: string; source: string; status: "polled" | "failed" | "superseded"; error?: string }[] = [];
   for (const project of store.projects()) {
     if (project.state !== "active") continue;
     const manifest: unknown = JSON.parse(project.manifest);
@@ -20,13 +31,9 @@ export async function tick(store: Store, options: { now?: Date; poll?: Poller; t
       const source = githubSource(repo);
       const row = store.db.query("SELECT next_at AS nextAt FROM beat_schedule WHERE project_id=? AND source=?").get(project.id, source);
       if (typeof row === "object" && row !== null && "nextAt" in row && typeof row.nextAt === "string" && row.nextAt > now.toISOString()) continue;
-      const [owner, name] = repo.toLowerCase().split("/");
-      if (!owner || !name) continue;
       try {
-        const result = await poll({ owner, repo: name, token: options.token, cursor: store.cursor(project.id, source) });
-        store.ingestIssues(project.id, source, result.issues, result.cursor);
-        store.db.query("INSERT INTO beat_schedule VALUES (?, ?, ?) ON CONFLICT(project_id, source) DO UPDATE SET next_at=excluded.next_at").run(project.id, source, nextAt);
-        results.push({ projectId: project.id, source, status: "polled" });
+        const result = await pollRepository(store, project.id, repo, { poll: options.poll, token: options.token, nextAt });
+        results.push({ projectId: project.id, source, status: result.superseded ? "superseded" : "polled" });
       } catch (error) { results.push({ projectId: project.id, source, status: "failed", error: error instanceof Error ? error.message : String(error) }); }
     }
   }

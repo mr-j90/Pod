@@ -2,10 +2,9 @@
 import { version } from "../package.json";
 import { githubRepository, githubSource, readManifest, specFor } from "./core";
 import { defaultDatabasePath, Store } from "./store";
-import { pollGithubIssues } from "./beat";
 import { OrcaAdapter } from "./orca";
 import { startGateway } from "./gateway";
-import { tick } from "./scheduler";
+import { pollRepository, tick } from "./scheduler";
 import { deployProject, dispatchIssues, listWorkers, projectExecutionStatus, syncWorkers } from "./orchestrator";
 import { atlasStatus, deployAtlas, runAtlasMcp } from "./atlas";
 import { down, runService, serviceSettings, serviceStatus, up } from "./service";
@@ -106,11 +105,8 @@ export async function runCli(args = process.argv.slice(2)) {
               const source = githubSource(repository);
               const repos = specFor(project).integrations?.github?.repositories;
               if (!Array.isArray(repos) || !repos.some(repo => githubRepository(repo) && githubSource(repo) === source)) throw new Error("Repository is not configured for this project");
-              const [owner, repo] = repository.toLowerCase().split("/");
               if (project.state === "paused" || project.state === "archived") throw new Error("Paused or archived projects cannot be polled");
-              const result = await pollGithubIssues({ owner, repo, token: process.env.GITHUB_TOKEN, cursor: store.cursor(project.id, source) });
-              store.ingestIssues(project.id, source, result.issues, result.cursor);
-              output({ project: project.id, source, detected: result.issues.length, cursor: result.cursor }); break;
+              output(await pollRepository(store, project.id, repository, { token: process.env.GITHUB_TOKEN })); break;
             }
             case "events list": if (words.length > 3) throw new Error("Wrong number of arguments"); output(store.events(words[2])); break;
             case "projects list": requireCount(2); output(store.projects()); break;

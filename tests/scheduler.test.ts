@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { pollGithubIssues } from "../src/beat";
+import { defaultProject } from "../src/core";
 import { Store } from "../src/store";
 import { tick } from "../src/scheduler";
 
@@ -70,4 +74,50 @@ test("tick isolates failures, skips paused projects and catches up only when due
   await tick(store, { now: new Date(now.getTime() + 300000), poll });
   expect(store.events("one")).toHaveLength(1);
   store.close();
+});
+
+test("a manual CLI poll fences an overlapping older Beat response even when issue timestamps tie", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pod-beat-overlap-"));
+  const database = join(dir, "pod.sqlite");
+  const previous = new Store(database);
+  previous.db.exec("ALTER TABLE beat_schedule DROP COLUMN generation; PRAGMA user_version = 4");
+  previous.close();
+  const store = new Store(database, { migrate: true });
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const project = { ...defaultProject("org/repo"), state: "active" as const }, source = "github:org/repo";
+  const timestamp = "2026-01-01T00:00:00.000Z";
+  const issue = { sourceId: "1", number: 1, title: "[pod-e2e] Issue", state: "open" as const, updatedAt: timestamp,
+    url: "https://github.com/org/repo/issues/1", labels: ["pod:lane:api"] };
+  store.register(project);
+  const older = tick(store, { now: new Date(timestamp), poll: async () => {
+    parked.resolve();
+    await resume.promise;
+    return { issues: [issue], cursor: "2026-01-01T00:01:00.000Z" };
+  } });
+  try {
+    await Promise.race([parked.promise, older]);
+    const manual = Bun.spawn([process.execPath, "-e", `
+      import { runCli } from "./src/cli";
+      globalThis.fetch = async input => {
+        if (String(input).split("?")[0] !== "https://api.github.com/repos/org/repo/issues") throw new Error("Unexpected fetch");
+        return Response.json([{ id: 1, number: 1, title: ${JSON.stringify(issue.title)}, state: "open",
+          updated_at: ${JSON.stringify(timestamp)}, html_url: ${JSON.stringify(issue.url)}, labels: [{ name: "pod:lane:web" }] }]);
+      };
+      await runCli(["beat", "poll", "repo", "Org/Repo"]);
+    `], { cwd: join(import.meta.dir, ".."), env: { ...process.env, POD_DB: store.path, HOME: dir }, stdout: "pipe", stderr: "pipe" });
+    const [code, stdout, stderr] = await Promise.all([manual.exited, manual.stdout.text(), manual.stderr.text()]);
+    if (code !== 0) throw new Error(stderr);
+    expect(JSON.parse(stdout).detected).toBe(1);
+    expect(store.events()[0]?.payload.labels).toEqual(["pod:lane:web"]);
+    resume.resolve();
+    expect(await older).toEqual([{ projectId: project.id, source, status: "superseded" }]);
+    expect(store.events()[0]?.payload.labels).toEqual(["pod:lane:web"]);
+    expect(store.cursor(project.id, source)).toBe(timestamp);
+    expect(store.db.query("SELECT next_at FROM beat_schedule WHERE project_id=? AND source=?").get(project.id, source)).toEqual({ next_at: "" });
+  } finally {
+    resume.resolve();
+    await older;
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

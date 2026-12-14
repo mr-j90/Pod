@@ -100,7 +100,7 @@ export function defaultDatabasePath(): string {
   return process.env.POD_DB ?? process.env.FLEET_DB ?? (existsSync(current) || !existsSync(legacy) ? current : legacy);
 }
 
-const schemaVersion = 4;
+const schemaVersion = 5;
 
 function schemaState(db: Database) {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
@@ -206,7 +206,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, source_id TEXT NOT NULL, occurred_at TEXT NOT NULL, received_at TEXT NOT NULL, payload TEXT NOT NULL, UNIQUE(project_id, source, source_id, occurred_at));
       CREATE TABLE IF NOT EXISTS source_cursors (project_id TEXT NOT NULL REFERENCES projects(id), source TEXT NOT NULL, cursor TEXT NOT NULL, PRIMARY KEY(project_id, source));
-      CREATE TABLE IF NOT EXISTS beat_schedule (project_id TEXT NOT NULL, source TEXT NOT NULL, next_at TEXT NOT NULL, PRIMARY KEY(project_id, source));
+      CREATE TABLE IF NOT EXISTS beat_schedule (project_id TEXT NOT NULL, source TEXT NOT NULL, next_at TEXT NOT NULL,
+        generation INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id, source));
       CREATE TABLE IF NOT EXISTS provisioning_runs (${deploymentSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS atlas_deployment (${atlasSchema}, approval_id TEXT);
       CREATE TABLE IF NOT EXISTS task_refs (${taskRefSchema});
@@ -225,6 +226,7 @@ export class Store {
         this.db.query("UPDATE issue_triage SET owner=NULL, write_attempted_at=? WHERE write_pending=1").run(Date.now());
         this.db.exec("DELETE FROM issue_triage WHERE write_attempted_at IS NULL; ALTER TABLE issue_triage DROP COLUMN write_pending");
       }
+      addColumn("beat_schedule", "generation", "INTEGER NOT NULL DEFAULT 0");
       addColumn("messages", "attempts", "INTEGER NOT NULL DEFAULT 0");
       addColumn("events", "envelope_metadata", "TEXT");
       addColumn("worker_runs", "starting_at", "INTEGER");
@@ -504,9 +506,15 @@ export class Store {
     if (typeof row === "object" && row !== null && "cursor" in row && typeof row.cursor === "string") return row.cursor;
     return undefined;
   }
-  ingestIssues(project: string, source: string, issues: { sourceId: string; updatedAt: string }[], cursor: string | undefined) {
+  beginIssuePoll(project: string, source: string) {
+    return this.db.query<{ generation: number }, [string, string]>(`INSERT INTO beat_schedule (project_id, source, next_at, generation) VALUES (?, ?, '', 1)
+      ON CONFLICT(project_id, source) DO UPDATE SET generation=generation+1 RETURNING generation`).get(project, canonicalSource(source))!.generation;
+  }
+  ingestIssues(project: string, source: string, issues: { sourceId: string; updatedAt: string }[], cursor: string | undefined,
+    poll?: { generation: number; nextAt?: string }) {
     source = canonicalSource(source);
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
+      if (poll && !this.db.query("SELECT 1 FROM beat_schedule WHERE project_id=? AND source=? AND generation=?").get(project, source, poll.generation)) return false;
       const record = this.project(project);
       if (!record) throw new Error(`Unknown project: ${project}`);
       if (record.state === "paused" || record.state === "archived") throw new Error("Paused or archived projects cannot ingest events");
@@ -517,8 +525,10 @@ export class Store {
         insert.run(crypto.randomUUID(), project, source, issue.sourceId, issue.updatedAt, new Date().toISOString(), JSON.stringify(issue), JSON.stringify(metadata));
       }
       if (cursor) this.db.query("INSERT INTO source_cursors VALUES (?, ?, ?) ON CONFLICT(project_id, source) DO UPDATE SET cursor=MAX(source_cursors.cursor, excluded.cursor)").run(project, source, cursor);
+      if (poll?.nextAt) this.db.query("UPDATE beat_schedule SET next_at=? WHERE project_id=? AND source=?").run(poll.nextAt, project, source);
       this.audit("events.ingest", `${project}:${source}:${issues.length}`);
-    })();
+      return true;
+    }).immediate();
   }
   events(project?: string): StoredEvent[] {
     const order = "ORDER BY received_at, rowid";

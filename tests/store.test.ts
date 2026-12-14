@@ -28,7 +28,7 @@ describe("local coordination", () => {
       store.db.exec("INSERT INTO worker_runs (id, task_ref_id, run_id, state) VALUES ('alias-worker', 'alias-ref', 'run-alias', 'queued')");
       store.db.query("INSERT INTO source_cursors VALUES (?, ?, ?)").run(record.id, alias, latest);
       store.db.exec("CREATE TABLE IF NOT EXISTS beat_schedule (project_id TEXT, source TEXT, next_at TEXT, PRIMARY KEY(project_id, source))");
-      const schedule = store.db.query("INSERT INTO beat_schedule VALUES (?, ?, ?)");
+      const schedule = store.db.query("INSERT INTO beat_schedule(project_id, source, next_at) VALUES (?, ?, ?)");
       schedule.run(record.id, canonical, updatedAt);
       schedule.run(record.id, alias, latest);
       store.db.exec("PRAGMA user_version=0");
