@@ -388,7 +388,7 @@ export class OrcaAdapter {
     }
   }
 
-  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string, beforeStart?: (worktree?: string) => () => void): Promise<{ dispatchId: string; worktree: string }> {
+  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string, beforeStart?: (worktree?: string) => () => void | Promise<void>): Promise<{ dispatchId: string; worktree: string }> {
     const repo = `id:${project.repoId}`;
     const listing = await this.command('worktree', 'list', '--repo', repo);
     if (listing.truncated === true) throw new Error('Orca worktree listing was truncated');
@@ -400,8 +400,8 @@ export class OrcaAdapter {
     const terminal = entity((await this.command('terminal', 'create', '--worktree', `id:${field(worktree, 'id')}`, '--title', name, '--command', command)).terminal, 'worker terminal');
     const handle = field(terminal, 'handle');
     await this.command('terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '20000');
-    const confirmLaunch = beforeStart?.(path);
-    confirmLaunch?.();
+    const confirmation = beforeStart?.(path)();
+    if (confirmation) await confirmation;
     const result = await this.command('orchestration', 'worker-start', '--task', taskId, '--run', project.runId, '--from', project.caller, '--terminal', handle, '--timeout-ms', '55000', '--full', ...(retryOf ? ['--retry-of', retryOf] : []));
     const dispatchId = returnedDispatchId(result);
     if (!dispatchId) throw new OrcaAdapterError('unavailable', `Orca worker-start returned no dispatch ID (stage: ${String(result.failedStage ?? result.stage ?? result.state)})`);

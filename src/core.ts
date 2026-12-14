@@ -146,13 +146,13 @@ export function eligibleIssue(issue: GithubIssue, prefix?: string) {
 }
 
 export function routeIssue(lanes: Lane[], issue: GithubIssue): { lane?: Lane; explicit?: string[]; conflict?: boolean; triage?: boolean } {
-  const explicit = routingLabels(issue.labels);
+  const focused = lanes.some(lane => lane.focus !== undefined);
+  const explicit = focused ? routingLabels(issue.labels) : [];
   if (explicit.length) {
     const label = explicit[0].toLowerCase();
     const lane = lanes.find(lane => laneLabel(lane.name) === label);
     return { explicit, lane, conflict: explicit.length !== 1 || (!lane && label !== laneLabel("default")) };
   }
-  const focused = lanes.some(lane => lane.focus !== undefined);
   const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : undefined;
   if (focused && !labels) return {};
   const matches: Lane[] = [];
@@ -165,7 +165,8 @@ export function routeIssue(lanes: Lane[], issue: GithubIssue): { lane?: Lane; ex
     if (!focused) return { lane };
     matches.push(lane);
   }
-  return { lane: matches[0] ?? lanes.find(lane => lane.name === "default"), triage: focused && matches.length !== 1 };
+  if (focused) return matches.length === 1 ? { lane: matches[0] } : { triage: true };
+  return { lane: lanes.find(lane => lane.name === "default") };
 }
 
 export function canUpdateLanes(previous: Project, project: Project) {

@@ -248,24 +248,14 @@ function verifyTriageIssue(event: StoredEvent, issue: GithubIssue) {
 }
 
 async function tryTriage(store: Store, triage: TriageOptions, repository: string, lanes: Lane[], project: Project, event: StoredEvent, deploymentId: string, model?: string) {
-  let fresh: GithubIssue | undefined;
-  let attempted = false;
-  const read = async () => verifyTriageIssue(event, await triage.github.readIssue(repository, event.payload.number));
   try {
-    fresh = await read();
-    if (!sameIssueForTriage(event.payload, fresh, false)) return false;
+    const fresh = verifyTriageIssue(event, await triage.github.readIssue(repository, event.payload.number));
+    if (!sameIssueForTriage(event.payload, fresh, false)) return;
     const { label, comment } = await classifyIssue(triage, fresh, lanes, model);
-    await triage.github.recordDecision(repository, fresh, label, comment, () => {
-      if (!store.markTriageWrite(project, deploymentId, event)) return false;
-      attempted = true;
-      return true;
-    });
-    return false;
+    await triage.github.recordDecision(repository, fresh, label, comment,
+      () => store.markTriageWrite(project, deploymentId, event.source, fresh));
   } catch {
     store.audit("issue.triage.failed", `${project.id}:${event.source}#${event.payload.number}`);
-    if (attempted) return false;
-    const latest = fresh && await read().catch(() => undefined);
-    return !latest || sameIssueForTriage(event.payload, latest, false);
   } finally { store.finishIssueTriage(project.id); }
 }
 
@@ -281,10 +271,11 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string,
   const baseModel = orchestratorModel(spec.orchestrator?.model);
   const triageModel = orchestratorModel(spec.triage?.model, "spec.triage.model") ?? baseModel;
   const lanes = projectLanes(id, spec, baseModel, limit);
+  const focused = lanes.some(lane => lane.focus !== undefined);
   const resources: DeploymentResources = JSON.parse(deployment.resources);
   if (spec.orchestrators === undefined && deployment.state !== "active") throw new Error(`Dispatch requires an active deployment of ${id}`);
   const workers = await syncWorkers(store, adapter, id);
-  const queued = new Set(workers.filter(worker => worker.state === "queued" && worker.source === source).map(worker => worker.sourceId));
+  const queued = new Map(workers.filter(worker => worker.state === "queued" && worker.source === source).map(worker => [worker.sourceId, worker.lane]));
   const bindings = new Map<string, ProjectResources>();
   for (const { name } of lanes) {
     const binding = laneResources(resources, name);
@@ -301,15 +292,16 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string,
     const issue = event.payload;
     if (event.source !== source || !eligibleIssue(issue, prefix)) continue;
     const route = routeIssue(lanes, issue);
-    const attempt = store.issueTriage(event);
+    const attempt = focused ? store.issueTriage(event) : null;
     if (route.conflict || waitForTriage(attempt, !!route.explicit)) continue;
     if (route.triage && !attempt && !queued.has(event.sourceId)) {
       if (!canTriage || !store.claimIssueTriage(project, event, deployment.id, limit)) continue;
       canTriage = false;
-      const useFallback = await tryTriage(store, triage, repository, lanes, project, event, deployment.id, triageModel);
-      if (!useFallback) continue;
+      await tryTriage(store, triage, repository, lanes, project, event, deployment.id, triageModel);
+      continue;
     }
-    const lane = route.lane;
+    const assigned = focused ? undefined : queued.get(event.sourceId);
+    const lane = assigned === undefined ? route.lane : lanes.find(item => item.name === assigned);
     if (!lane) continue;
     const binding = bindings.get(lane.name);
     if (!binding) continue;
@@ -327,8 +319,16 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string,
     try {
       const taskId = reservation.taskId ?? await adapter.ensureTask(binding, { title, spec: task });
       if (!reservation.taskId) store.recordNativeTask(reservation.id, taskId);
-      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf,
-        worktree => store.markWorkerLaunching(reservation.id, worktree, route));
+      const beforeStart = (worktree?: string) => {
+        if (!focused) return store.markWorkerLaunching(reservation.id, worktree);
+        return async () => {
+          let live: GithubIssue;
+          try { live = verifyTriageIssue(event, await triage.github.readIssue(repository, issue.number)); }
+          catch { throw new OrcaAdapterError("worker_preflight", `Could not verify ${title} before launch`); }
+          store.markWorkerLaunching(reservation.id, worktree, { issue: live, requireLabel: !!route.explicit })();
+        };
+      };
+      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf, beforeStart);
       store.startWorker(reservation.id, worker.dispatchId, worker.worktree);
     } catch (error) {
       const receiptCode = error instanceof OrcaAdapterError ? error.receiptCode : undefined;

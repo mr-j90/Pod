@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import { sameIssueForTriage, type GithubIssue } from "./beat";
 import type { Checkout } from "./checkout";
-import { canUpdateLanes, eligibleIssue, issueTitlePrefix, laneLabel, projectLanes, routeIssue, routingLabels, specFor } from "./core";
+import { canUpdateLanes, eligibleIssue, issueTitlePrefix, projectLanes, routeIssue, specFor } from "./core";
 
 export type Project = { id: string; name: string; manifest: string; state: "draft" | "provisioning" | "awaiting_owner_acceptance" | "active" | "paused" | "degraded" | "archived" };
 export type Message = { id: string; from: string; to: string; subject: string; body: string; state: "pending" | "delivered" | "acknowledged" | "resolved" | "expired" | "failed"; createdAt: string; attempts: number };
@@ -26,11 +26,10 @@ type IssueKey = Pick<StoredEvent, "projectId" | "source" | "sourceId">;
 export type WorkerRun = { id: string; projectId: string; eventId: string; source: string; sourceId: string; taskId: string | null; dispatchId: string | null; runId: string; lane: string; state: "queued" | "starting" | "running" | "succeeded" | "failed" | "unknown"; worktree: string | null; evidence: string | null; lookupError: string | null; startingAt: number | null; launchPid: number | null };
 
 const startupTimeoutMs = 10 * 60_000;
-const triageWriteWaitMs = 10 * 60_000;
 type IssueTriage = { owner: number | null; attemptedAt: number | null };
 
 export function waitForTriage(attempt: IssueTriage | null, labelled: boolean) {
-  return !!attempt && (attempt.owner !== null || (!labelled && attempt.attemptedAt !== null && Date.now() < attempt.attemptedAt + triageWriteWaitMs));
+  return !!attempt && (attempt.owner !== null || (!labelled && attempt.attemptedAt !== null));
 }
 
 function hasWorkerCompletion(worker: WorkerRun) {
@@ -578,11 +577,11 @@ export class Store {
         .run(project.id, source, sourceId, process.pid).changes === 1;
     }).immediate();
   }
-  markTriageWrite(project: Project, deploymentId: string, event: StoredEvent) {
+  markTriageWrite(project: Project, deploymentId: string, source: string, classified: GithubIssue) {
     return this.db.transaction(() => {
       if (this.dispatchError(project, deploymentId)) return false;
-      const latest = this.latestIssue(event);
-      if (!latest || !sameIssueForTriage(event.payload, JSON.parse(latest.payload))) return false;
+      const latest = this.latestIssue({ projectId: project.id, source, sourceId: classified.sourceId });
+      if (!latest || !sameIssueForTriage(classified, JSON.parse(latest.payload))) return false;
       return this.db.query(`UPDATE issue_triage SET write_attempted_at=COALESCE(write_attempted_at, ?) WHERE project_id=? AND owner=?`)
         .run(Date.now(), project.id, process.pid).changes === 1;
     }).immediate();
@@ -620,9 +619,6 @@ export class Store {
       const error = this.dispatchError(project, deploymentId);
       if (error) throw new Error(error);
       if (!this.currentIssue(event)) return;
-      const labels = routingLabels(event.payload.labels);
-      const labelled = labels.length === 1 && labels[0].toLowerCase() === laneLabel(lane.name);
-      if ((labels.length && !labelled) || waitForTriage(this.issueTriage(event), labelled)) return;
       const workers = this.workers(project.id);
       const active = workers.filter(holdsWorkerSlot);
       const triaging = this.triageOwner(project.id) === undefined ? 0 : 1;
@@ -674,23 +670,25 @@ export class Store {
   recordNativeTask(workerId: string, taskId: string) {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);
   }
-  private launchRouteIsCurrent(worker: WorkerRun, reservedRoute?: ReturnType<typeof routeIssue>) {
-    const project = this.project(worker.projectId), event = this.latestIssue(worker);
-    if (project?.state !== "active" || !event) return false;
-    const spec = specFor(project), issue = decodeEvent(event).payload;
+  private liveRouteMatches(worker: WorkerRun, project: Project, issue: GithubIssue, requireLabel: boolean) {
+    const spec = specFor(project);
     if (!eligibleIssue(issue, issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix))) return false;
     const route = routeIssue(projectLanes(project.id, spec), issue);
-    return route.lane?.name === worker.lane && !route.conflict && (!reservedRoute?.explicit || !!route.explicit) &&
-      (!route.triage || !!reservedRoute?.triage) && !waitForTriage(this.issueTriage(worker), !!route.explicit);
+    return route.lane?.name === worker.lane && !route.conflict && (!requireLabel || !!route.explicit) &&
+      !waitForTriage(this.issueTriage(worker), !!route.explicit);
   }
-  markWorkerLaunching(id: string, worktree?: string, reservedRoute?: ReturnType<typeof routeIssue>) {
+  markWorkerLaunching(id: string, worktree?: string, live?: { issue: GithubIssue; requireLabel: boolean }) {
     const changed = "Issue routing changed before launch";
     const recorded = this.db.transaction(() => {
       const worker = this.db.query<WorkerRun, [string]>(`${workerSelect} WHERE w.id=? AND w.state='starting' AND w.launch_pending=0`).get(id);
       if (!worker) throw new Error("Worker reservation expired before launch");
-      if (!this.launchRouteIsCurrent(worker, reservedRoute)) {
-        this.retireWorkerBeforeLaunch(id, changed, "starting");
-        return false;
+      if (live) {
+        const project = this.project(worker.projectId);
+        if (project?.state !== "active" || !this.liveRouteMatches(worker, project, live.issue, live.requireLabel)) {
+          if (project?.state === "active") this.ingestIssues(project.id, worker.source, [live.issue], undefined);
+          this.retireWorkerBeforeLaunch(id, changed, "starting");
+          return false;
+        }
       }
       this.db.query("UPDATE worker_runs SET launch_pending=1, launch_pid=?, worktree=? WHERE id=?").run(process.pid, worktree ?? null, id);
       return true;

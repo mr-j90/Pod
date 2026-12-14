@@ -1,8 +1,9 @@
-import { expect, setSystemTime, test } from "bun:test";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GithubIssue } from "../src/beat";
+import { runCli } from "../src/cli";
 import { defaultProject, parseManifest } from "../src/core";
 import { OrcaAdapter, OrcaAdapterError } from "../src/orca";
 import { dispatchIssues, projectExecutionStatus } from "../src/orchestrator";
@@ -40,7 +41,10 @@ function fixture({ focus = true, limit = 8, defaultLane = true, apiLimit = 4, mo
     state: "ready", capabilities: ["orchestration.contract.v1", "worktree.create-idempotency.v1"] } } }), undefined, undefined,
     async args => { throw new Error(`Unexpected Orca command ${args.join(" ")}`); });
   orca.ensureTask = async ({ runId }, { title }) => { calls.push({ task: title, lane: runId }); return `${runId}:${title}:${calls.length}`; };
-  orca.dispatchWorker = async (_, task) => ({ dispatchId: task, worktree: dir });
+  orca.dispatchWorker = async (_, task, _name, _model, _retry, beforeStart) => {
+    await beforeStart?.(dir)();
+    return { dispatchId: task, worktree: dir };
+  };
   orca.getExecutionStatus = async () => undefined;
 
   const issues = new Map<number, GithubIssue>();
@@ -110,7 +114,7 @@ test("focus triage classifies only ambiguous issues and dispatches via the recor
 test("projects without focus preserve #24 matching and do not call triage or GitHub writes", async () => {
   const f = fixture({ focus: false });
   try {
-    f.add(1, "[web] Billing dashboard", ["api", "web"]);
+    f.add(1, "[web] Billing dashboard", ["api", "web", "pod:lane:web"]);
     f.add(2, "Unmatched", []);
     await f.dispatch();
     expect(f.workers()).toEqual([["1", "api"], ["2", "default"]]);
@@ -120,7 +124,7 @@ test("projects without focus preserve #24 matching and do not call triage or Git
   } finally { f.close(); }
 });
 
-test.each(["error", "timeout"] as const)("triage %s falls back within the current cycle", async failure => {
+test.each(["error", "timeout"] as const)("triage %s holds ambiguous issues and lets a later owner assignment launch", async failure => {
   const f = fixture();
   try {
     const attempts: AbortSignal[] = [];
@@ -133,12 +137,12 @@ test.each(["error", "timeout"] as const)("triage %s falls back within the curren
     f.add(1, "[web] Billing dashboard", ["api", "web"]);
     f.add(2, "Unmatched", []);
     await f.dispatch();
-    expect(f.workers()).toEqual([["1", "api"]]);
+    expect(f.workers()).toEqual([]);
     expect(attempts).toHaveLength(1);
     if (failure === "timeout") expect(attempts[0]?.aborted).toBe(true);
+    f.add(1, "[web] Billing dashboard", ["api", "web", "pod:lane:api"]);
     await f.dispatch();
-    await f.dispatch();
-    expect(f.workers()).toEqual([["1", "api"], ["2", "default"]]);
+    expect(f.workers()).toEqual([["1", "api"]]);
     expect(attempts).toHaveLength(2);
     expect(f.writes).toEqual([]);
   } finally { f.close(); }
@@ -179,8 +183,9 @@ test("dispatch cannot reserve an issue during classification or a GitHub label w
     deliverReceipt.resolve();
     await initial;
     expect(f.workers()).toEqual([]);
-    f.triage.github.readIssue = async () => { throw new Error("Unexpected confirmation read"); };
+    const priorReads = f.reads.length;
     await Promise.all([f.dispatch(), f.dispatch(other)]);
+    expect(f.reads.slice(priorReads)).toEqual([1]);
     expect(f.workers()).toEqual([["1", "web"]]);
     expect(f.inputs).toHaveLength(1);
     expect(f.calls).toHaveLength(1);
@@ -191,7 +196,8 @@ test.each([
   ["owner correction", ["pod:lane:web"], "web", true], ["label removal", [], undefined, true],
   ["routing conflict", ["pod:lane:api", "pod:lane:web"], undefined, true], ["deterministic correction", ["web"], "web", false],
   ["a label removal that leaves the same selector", ["api"], "api", false, ["api", "pod:lane:api"]],
-] as const)("launch intent rechecks the current route after %s", async (_, labels, expected, triaged, initial = ["api"]) => {
+  ["a GitHub issue closure", ["api"], undefined, false, ["api"], "closed"],
+] as const)("launch intent rechecks the current route after %s", async (_, labels, expected, triaged, initial = ["api"], state = "open") => {
   const f = fixture();
   const other = new Store(f.store.path);
   const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
@@ -204,7 +210,7 @@ test.each([
       f.observe();
     }
     const start: typeof f.orca.dispatchWorker = async ({ runId }, task, _name, _model, _retry, beforeStart) => {
-      beforeStart!(f.store.path)();
+      await beforeStart!(f.store.path)();
       starts.push(runId);
       return { dispatchId: task, worktree: f.store.path };
     };
@@ -213,7 +219,9 @@ test.each([
     try {
       await Promise.race([parked.promise, pending]);
       expect(other.workers()[0]).toMatchObject({ state: "starting", lane: "api" });
-      other.ingestIssues(f.project.id, source, [{ ...f.issues.get(1)!, labels: [...labels], updatedAt: "2026-01-01T00:00:01.000Z" }], undefined);
+      const changed = { ...f.issues.get(1)!, state, labels: [...labels], updatedAt: "2026-01-01T00:00:01.000Z" };
+      f.issues.set(1, changed);
+      other.ingestIssues(f.project.id, source, [changed], undefined);
       await f.dispatch(other);
       expect(starts).toEqual([]);
     } finally { resume.resolve(); await pending; }
@@ -223,14 +231,14 @@ test.each([
     await f.dispatch(other);
     expect(starts).toEqual(expected ? [expected] : []);
     if (!expected) {
-      other.ingestIssues(f.project.id, source, [{ ...f.issues.get(1)!, labels: ["pod:lane:web"], updatedAt: "2026-01-01T00:00:02.000Z" }], undefined);
+      f.add(1, "[web] Billing dashboard", ["pod:lane:web"], { updatedAt: "2026-01-01T00:00:02.000Z" });
       await f.dispatch(other);
       expect(starts).toEqual(["web"]);
     }
   } finally { other.close(); f.close(); }
 });
 
-test("a model failure rechecks for an owner's label before applying the fallback", async () => {
+test("a later observed owner label resolves a model failure", async () => {
   const f = fixture();
   try {
     f.add(1, "Onboarding dashboard", []);
@@ -382,6 +390,7 @@ test.each([
     const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
     try {
       const issue = f.add(1, "Onboarding", []), path = `repos/${repository}/issues/1`;
+      const launchRead = f.triage.github.readIssue;
       const sent: string[] = [];
       let reads = 0;
       f.triage.github = githubTriage(async args => {
@@ -400,7 +409,8 @@ test.each([
         other.ingestIssues(f.project.id, source, [{ ...issue, ...update }], undefined);
       } finally { resume.resolve(); await pending; }
       expect(sent).toEqual(shouldLabel ? [`${path}/comments`, `${path}/labels`] : [`${path}/comments`]);
-      if (shouldLabel) other.ingestIssues(f.project.id, source, [{ ...issue, ...update, labels: ["pod:lane:web"] }], undefined);
+      if (shouldLabel || "labels" in update) f.add(1, "Onboarding", ["pod:lane:web"], { updatedAt: "2026-01-01T00:00:01.000Z" });
+      f.triage.github.readIssue = launchRead;
       await f.dispatch(other);
       expect(f.workers()).toEqual(shouldLabel || "labels" in update ? [["1", "web"]] : []);
     } finally { other.close(); f.close(); }
@@ -412,6 +422,7 @@ test("a contender cannot discard a successful Beat observation by starting a fai
   const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   const issue = f.add(1, "Billing dashboard", ["pod:lane:api"]);
   const correction = { ...issue, labels: ["pod:lane:web"], updatedAt: "2026-01-01T00:00:01.000Z" };
+  f.issues.set(1, correction);
   const now = new Date(correction.updatedAt);
   const inFlight = tick(f.store, { now, poll: async () => {
     parked.resolve();
@@ -431,7 +442,109 @@ test("a contender cannot discard a successful Beat observation by starting a fai
   } finally { resume.resolve(); await inFlight; other.close(); f.close(); }
 });
 
-test("an unobserved mutation can fall back after ten minutes without another write", async () => {
+test("a service cycle checks live routing while a manual CLI poll holds the Beat guard", async () => {
+  const f = fixture(), other = new Store(f.store.path);
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const previous = process.env.POD_DB;
+  const issue = f.add(1, "Billing dashboard", ["pod:lane:api"]);
+  const live = { ...issue, labels: ["pod:lane:web"] };
+  f.issues.set(1, live);
+  process.env.POD_DB = f.store.path;
+  const fetch = spyOn(globalThis, "fetch").mockImplementation(async input => {
+    expect(new URL(String(input)).pathname).toBe(`/repos/${repository}/issues`);
+    parked.resolve();
+    await resume.promise;
+    return Response.json([{ ...live, id: 1, html_url: live.url, updated_at: live.updatedAt }]);
+  });
+  const manual = runCli(["beat", "poll", f.project.id, repository]);
+  try {
+    await Promise.race([parked.promise, manual]);
+    await serviceCycle(other, f.orca, { triage: f.triage, poll: async () => { throw new Error("A live manual poll holds the guard"); } });
+    expect(f.store.workers().some(worker => worker.dispatchId)).toBe(false);
+    expect(f.store.events().at(-1)?.payload.labels).toEqual(["pod:lane:web"]);
+    expect(f.reads).toEqual([1]);
+    resume.resolve();
+    await manual;
+    await f.dispatch(other);
+    expect(f.store.workers().filter(worker => worker.dispatchId).map(worker => worker.lane)).toEqual(["web"]);
+  } finally {
+    resume.resolve();
+    await manual;
+    fetch.mockRestore();
+    if (previous === undefined) delete process.env.POD_DB; else process.env.POD_DB = previous;
+    other.close();
+    f.close();
+  }
+});
+
+test("an elapsed poll cannot expose a stale route to launch while a contender would fail", async () => {
+  const f = fixture(), other = new Store(f.store.path);
+  const parked = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const issue = f.add(1, "Billing dashboard", ["pod:lane:api"]);
+  const live = { ...issue, labels: ["pod:lane:web"], updatedAt: "2026-01-01T00:00:01.000Z" };
+  f.issues.set(1, live);
+  setSystemTime(new Date(updatedAt));
+  const pending = tick(f.store, { now: new Date(), poll: async () => {
+    parked.resolve();
+    await resume.promise;
+    return { issues: [live], cursor: live.updatedAt };
+  } });
+  try {
+    await Promise.race([parked.promise, pending]);
+    setSystemTime(new Date(Date.parse(updatedAt) + 120_000));
+    const contender = await tick(other, { now: new Date(), poll: async () => { throw new Error("Fake GitHub HTTP 403"); } });
+    await expect(f.dispatch(other)).rejects.toThrow("Issue routing changed before launch");
+    expect(f.store.workers().some(worker => worker.dispatchId)).toBe(false);
+    expect(f.store.events().find(event => event.occurredAt === live.updatedAt)?.payload.labels).toEqual(["pod:lane:web"]);
+    expect(contender[0]?.status).toBe("skipped");
+    resume.resolve();
+    expect((await pending)[0]?.status).toBe("polled");
+    await f.dispatch();
+    expect(f.store.workers().filter(worker => worker.dispatchId).map(worker => worker.lane)).toEqual(["web"]);
+  } finally { resume.resolve(); await pending; setSystemTime(); other.close(); f.close(); }
+});
+
+test("a timed-out launch read defers an otherwise deterministic match", async () => {
+  const f = fixture();
+  try {
+    f.add(1, "Billing", ["api"]);
+    const read = f.triage.github.readIssue;
+    f.triage.github.readIssue = async () => { throw new DOMException("Fake GitHub timeout", "TimeoutError"); };
+    await f.dispatch().catch(() => undefined);
+    expect(f.store.workers()[0]).toMatchObject({ state: "queued", dispatchId: null, launchPid: null });
+    f.triage.github.readIssue = read;
+    await f.dispatch();
+    expect(f.store.workers()[0]).toMatchObject({ state: "running", lane: "api" });
+  } finally { f.close(); }
+});
+
+test("a body restored to the original Beat snapshot cannot authorize a write for different classifier input", async () => {
+  const f = fixture(), other = new Store(f.store.path);
+  const issue = f.add(1, "Onboarding", [], { body: "Billing API" });
+  const classified = { ...issue, body: "Dashboard visuals", updatedAt: "2026-01-01T00:00:01.000Z" };
+  const path = `repos/${repository}/issues/1`, writes: string[] = [];
+  f.issues.set(1, classified);
+  const classify = f.triage.classify;
+  f.triage.classify = async (...args) => {
+    const decision = await classify(...args);
+    other.ingestIssues(f.project.id, source, [classified], undefined);
+    return decision;
+  };
+  let reads = 0;
+  f.triage.github = githubTriage(async ([endpoint]) => {
+    if (endpoint !== path) { if (endpoint.startsWith(`${path}/`)) writes.push(endpoint); return "{}"; }
+    if (++reads === 3) other.ingestIssues(f.project.id, source, [{ ...issue, updatedAt: "2026-01-01T00:00:02.000Z" }], undefined);
+    return JSON.stringify({ ...classified, id: 1, html_url: classified.url, updated_at: classified.updatedAt });
+  });
+  try {
+    await f.dispatch();
+    expect(f.inputs.map(input => input.body)).toEqual(["Dashboard visuals"]);
+    expect(writes).toEqual([`${path}/comments`]);
+    expect(f.workers()).toEqual([]);
+  } finally { other.close(); f.close(); }
+});
+
+test("an unobserved mutation requires an explicit routing label after the old fallback window", async () => {
   const f = fixture();
   try {
     setSystemTime(new Date(updatedAt));
@@ -445,8 +558,11 @@ test("an unobserved mutation can fall back after ten minutes without another wri
     setSystemTime(new Date(Date.parse(updatedAt) + 10 * 60_000));
     f.observe();
     await f.dispatch();
-    expect(f.workers()).toEqual([["1", "default"]]);
+    expect(f.workers()).toEqual([]);
     expect(f.inputs).toHaveLength(1);
+    f.add(1, "Unmatched", ["pod:lane:default"]);
+    await f.dispatch();
+    expect(f.workers()).toEqual([["1", "default"]]);
   } finally { setSystemTime(); f.close(); }
 });
 
@@ -495,7 +611,7 @@ test("an ordinary issue edit before triage leaves the issue eligible", async () 
     await f.dispatch();
     f.observe();
     await f.dispatch();
-    expect(f.inputs.map(issue => issue.body)).toEqual(["Dashboard work after the edit"]);
+    expect(f.inputs.map(issue => issue.body)).toEqual(["Dashboard work after the edit", "Dashboard work after the edit"]);
     expect(f.workers()).toEqual([["1", "web"]]);
   } finally { f.close(); }
 });
@@ -528,21 +644,25 @@ test.each([["create", 1, []], ["comment", 2, []], ["apply", 3, ["comments"]]] as
     } finally { other.close(); f.close(); }
   });
 
-test("a definite pre-write GitHub error falls back in the current cycle", async () => {
+test("a definite pre-write GitHub error leaves ambiguous work eligible for another triage call", async () => {
   const f = fixture();
   try {
     const issue = f.add(1, "Dashboard", []);
+    const available = f.triage.github;
     f.triage.github = githubTriage(async ([endpoint]) => {
       if (endpoint.endsWith("/issues/1")) return JSON.stringify({ id: 1, number: 1, title: issue.title, body: issue.body,
         state: "open", labels: [], html_url: issue.url, updated_at: updatedAt });
       throw new Error("Fake GitHub label lookup forbidden");
     });
     await f.dispatch();
-    expect(f.workers()).toEqual([["1", "default"]]);
+    expect(f.workers()).toEqual([]);
+    f.triage.github = available;
+    await f.dispatch();
+    expect(f.writes).toHaveLength(1);
   } finally { f.close(); }
 });
 
-test("an ambiguous issue can retry triage after a model failure leaves the fallback full", async () => {
+test("an ambiguous issue can retry triage after a model failure", async () => {
   const f = fixture();
   try {
     f.add(1, "General work", ["pod:lane:default"]);
@@ -562,7 +682,7 @@ test.each([["known prelaunch failure", false], ["uncertain launch", true]] as co
   try {
     const start = f.orca.dispatchWorker;
     f.orca.dispatchWorker = async (_binding, _taskId, _name, _model, _retry, beforeLaunch) => {
-      if (uncertain) beforeLaunch!(f.store.path)();
+      if (uncertain) await beforeLaunch!(f.store.path)();
       throw new OrcaAdapterError("worker_preflight", "Fake start failed");
     };
     f.add(1, "Billing", ["pod:lane:api"]);
