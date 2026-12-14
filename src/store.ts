@@ -446,10 +446,14 @@ export class Store {
   expireStartingWorkers(now: Date) {
     const beforeLaunch = JSON.stringify({ error: "Worker startup timed out before launch." });
     const uncertain = JSON.stringify({ error: "Orca startup receipt timed out. The worker slot is held until the dispatch outcome is known." });
+    const hasTask = "task_ref_id IN (SELECT id FROM task_refs WHERE task_id IS NOT NULL)";
+    const mayHaveLaunched = `(dispatch_id IS NOT NULL OR (launch_pending=1 AND ${hasTask}))`;
     this.db.query(`UPDATE worker_runs SET
-      state=CASE WHEN launch_pending=1 THEN 'unknown' ELSE 'failed' END,
-      evidence=CASE WHEN launch_pending=1 THEN ? ELSE ? END WHERE state='starting'
-      AND (starting_at IS NULL OR starting_at <= ?)`).run(uncertain, beforeLaunch, now.getTime() - 10 * 60_000);
+      state=CASE WHEN ${mayHaveLaunched} THEN 'unknown' ELSE 'failed' END,
+      evidence=CASE WHEN ${mayHaveLaunched} THEN ? ELSE ? END,
+      launch_pending=CASE WHEN ${mayHaveLaunched} THEN 1 ELSE 0 END
+      WHERE (state='starting' AND (starting_at IS NULL OR starting_at <= ?))
+         OR (state='unknown' AND dispatch_id IS NULL AND NOT (${hasTask}))`).run(uncertain, beforeLaunch, now.getTime() - 10 * 60_000);
   }
   recordNativeTask(workerId: string, taskId: string) {
     this.db.query("UPDATE task_refs SET task_id=? WHERE id=(SELECT task_ref_id FROM worker_runs WHERE id=?)").run(taskId, workerId);

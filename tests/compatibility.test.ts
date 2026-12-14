@@ -91,6 +91,9 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
         INSERT INTO worker_runs VALUES ('worker-prelaunch', 'ref-prelaunch', 'run_ee00963046ab', NULL, 'starting', NULL, NULL);`);
     } finally { legacy.close(); }
     store = new Store(path);
+    expect(store.db.query("SELECT launch_pending FROM worker_runs WHERE id='worker-prelaunch'").get()).toEqual({ launch_pending: 0 });
+    // An earlier migration could have set the launch bit even without a native task.
+    store.db.exec("UPDATE worker_runs SET launch_pending=1 WHERE id='worker-prelaunch'");
     const calls: string[] = [];
     let tool = `/old/bun /old/Pod/src/cli.ts atlas mcp ${path}`;
     const encode = (result: object) => JSON.stringify({ ok: true, result });
