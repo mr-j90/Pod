@@ -41,9 +41,12 @@ export async function requireCapabilities(adapter: Pick<Adapter, "discoverCapabi
   for (const operation of operations) if (!support[operation]) throw new OrcaAdapterError("unsupported", `Orca runtime does not support ${operation}`);
 }
 
-function deploymentPlan(project: Project, { name, version }: typeof projectOrchestratorTemplate, repoPath?: string) {
+function deploymentPlan(project: Project, { name, version }: typeof projectOrchestratorTemplate, repoPath?: string, lanes?: Lane[]) {
   const path = resolve(repoPath ?? process.env.POD_ORCA_REPO_PATH ?? process.cwd());
-  return { projectId: project.id, manifestHash: manifestHash(project.manifest), path, template: { name, version }, actions: ["post Orca bot offer", "wait for owner acceptance", "register Git checkout", "reconcile project coordinator and Run", "activate project"] };
+  const actions = lanes
+    ? ["post one Orca bot card per new lane", "wait for owner acceptance of each card", "register Git checkout", "reconcile each lane's coordinator and Run", "activate accepted lanes"]
+    : ["post Orca bot offer", "wait for owner acceptance", "register Git checkout", "reconcile project coordinator and Run", "activate project"];
+  return { projectId: project.id, manifestHash: manifestHash(project.manifest), path, template: { name, version }, actions, ...(lanes && { lanes }) };
 }
 
 function requireActiveCodex(spec: ProjectSpec) {
@@ -63,10 +66,10 @@ export function planProjectProposal(project: Project, repoPath?: string) {
   projectId(project.id);
   const spec = specFor(project);
   const { repository, lanes } = deploymentSettings(project.id, spec);
-  const plan = deploymentPlan(project, resolveTemplate(spec), repoPath);
+  const plan = deploymentPlan(project, resolveTemplate(spec), repoPath, spec.orchestrators === undefined ? undefined : lanes);
   const checkout = resolveCheckout(plan.path);
   validateGitCheckout(checkout, repository);
-  return { plan: { ...plan, path: checkout.path, repository, ...(spec.orchestrators !== undefined && { lanes }) }, checkout };
+  return { plan: { ...plan, path: checkout.path, repository }, checkout };
 }
 
 export async function deployProject(store: Store, adapter: Adapter, target: string | Project, options: {
@@ -78,8 +81,8 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   const resolvedTemplate = resolveTemplate(spec);
   const { repository, lanes } = deploymentSettings(id, spec);
   const suggestedPath = options.repoPath ?? (options.reconcile ? undefined : process.env.POD_ORCA_REPO_PATH);
-  const plan = deploymentPlan(project, resolvedTemplate, suggestedPath);
-  if (options.dryRun) return { ...plan, repository, ...(spec.orchestrators !== undefined && { lanes }), dryRun: true };
+  const plan = deploymentPlan(project, resolvedTemplate, suggestedPath, spec.orchestrators === undefined ? undefined : lanes);
+  if (options.dryRun) return { ...plan, repository, dryRun: true };
   const latest = store.latestProvisioning(id);
   const previous: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
   const sameManifest = latest?.manifestHash === plan.manifestHash;

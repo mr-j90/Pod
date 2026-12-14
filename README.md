@@ -20,7 +20,7 @@ An agent running as the owner’s macOS user can edit Pod’s local database and
 
 ## Advanced setup
 
-The service runs the loopback gateway, reconciles accepted cards, polls due sources, dispatches workers, and collects results. `pod up` writes a private gateway config beside the database and reuses the Atlas token stored there. Beat uses the GitHub CLI’s login for scheduled polling. The service log path appears in `pod status`. After ten minutes, a startup that has yet to reach Orca's worker-start call fails and releases its slot. When the call may have reached Orca, Pod holds the slot until it receives a receipt or completion evidence. `pod workers list <id>` shows the affected worker and Run.
+The service runs the loopback gateway, reconciles accepted cards, polls due sources, dispatches workers, and collects results. `pod up` writes a private gateway config beside the database and reuses the Atlas token stored there. Beat uses the GitHub CLI’s login for scheduled polling. The service log path appears in `pod status`. After ten minutes, a startup that has yet to reach Orca's worker-start call fails and releases its slot. If a start receipt is lost, Pod looks up the dispatch by its task ID and can collect the report from the recorded worktree. A worker whose launch or completion is still uncertain keeps its slot. `pod workers list <id>` shows the affected worker and Run.
 
 Existing active Pod projects and Atlas keep their identities when you upgrade. If you started an older gateway by hand on the same port, stop that gateway before running `pod up`.
 
@@ -63,7 +63,7 @@ The implicit `default` lane receives unmatched issues. Set `spec.defaultLane: fa
 
 Register the edited manifest and run `pod project deploy <id>` to post cards for the new lanes. Accept each lane’s card in Orca. The default bot uses `pod-<project>`. Named lanes use `pod-<project>-<lane>`. Accepted lanes with unchanged bot settings can keep dispatching while new cards await acceptance.
 
-Removing a lane drops its binding from Pod and preserves its bot and Run in Orca. Re-adding a lane or changing its bot model requires a fresh card. If the previous bot still uses the lane name, rename it in Orca before deploying. Workers already dispatched remain associated with their original Run and still count toward the project cap while running.
+Removing a lane drops its binding from Pod and preserves its bot and Run in Orca. Re-adding a lane or changing its bot model requires a fresh card. If the previous bot still uses the lane name, rename it in Orca before deploying. Workers already dispatched remain associated with their original Run and still count toward the project cap while running. When Pod retires a Run before a queued worker launches, it records the failed attempt and routes the issue again if it is still eligible.
 
 Both `pod status` and `pod project status <id>` show each configured lane and its worker counts. A lane whose card still needs to be posted shows `card_not_posted` and the exact retry command. Worker lookup errors include the affected lane and Run, including removed lanes. Atlas includes these details in project and portfolio status.
 

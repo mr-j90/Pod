@@ -158,7 +158,7 @@ export function startGateway(configPath: string, port = 0, options: {
       if (principal.role === 'atlas') {
         mcp.registerTool('pod_get_portfolio_status', { description: 'Brief Atlas on visible projects and their open dependencies', inputSchema: {} }, () => call('/v1/portfolio/status'));
         mcp.registerTool('pod_add_project', { description: 'Add a GitHub owner/repo with defaults and post an owner card in Atlas’s Home Chat. Pod completes setup after the owner accepts.', inputSchema: repositoryInput }, data => call('/v1/projects/propose', 'POST', data));
-        mcp.registerTool('pod_propose_project', { description: 'Add a project from a custom manifest and post the owner card in Atlas’s Home Chat. Pod completes setup automatically after acceptance.', inputSchema: manifestInput }, data => call('/v1/projects/propose', 'POST', data));
+        mcp.registerTool('pod_propose_project', { description: 'Apply a custom project manifest and post one Orca bot card per new lane in Atlas’s Home Chat. Pod activates each lane after the owner accepts its card.', inputSchema: manifestInput }, data => call('/v1/projects/propose', 'POST', data));
       }
       const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
       await mcp.connect(transport);
