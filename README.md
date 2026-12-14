@@ -47,6 +47,7 @@ Add `spec.orchestrators` to share one repository across several orchestrators. E
 spec:
   orchestrators:
     - name: api
+      focus: "Billing API, Stripe webhooks, invoices"
       match: { labels: [api] }
       maxConcurrentWorkers: 2
       model: gpt-6.1-terra
@@ -57,7 +58,7 @@ spec:
     requireReview: true
 ```
 
-Lane names must be unique lowercase hyphenated identifiers. Label matching is case insensitive and accepts any label listed for the lane. A label can belong to only one lane. Title prefixes are case sensitive. If a lane specifies both, the issue must meet both conditions. Pod evaluates named lanes in manifest order and assigns the issue to the first match. An issue waits for that lane if it is full or awaiting acceptance. A reserved or queued task keeps its original lane even if the issue changes. The project’s GitHub `issueTitlePrefix`, if set, still applies before lane routing.
+Lane names must be unique lowercase hyphenated identifiers. Label matching is case insensitive and accepts any label listed for the lane. A label can belong to only one lane. Title prefixes are case sensitive. If a lane specifies both, the issue must meet both conditions. Pod routes a single match directly. Without focus, overlapping matches go to the first match in manifest order. An issue waits for its assigned lane if it is full or awaiting acceptance. The project’s GitHub `issueTitlePrefix`, if set, still applies before lane routing.
 
 The implicit `default` lane receives unmatched issues. Set `spec.defaultLane: false` to leave unmatched issues undispatched. To configure the fallback’s model or worker limit, add an entry named `default` with no `match`. Lane limits default to one worker, and lane models inherit `spec.orchestrator.model`. When `orchestrators` is present, `spec.execution.maxConcurrentWorkers` is an optional project-wide cap that also counts in-flight workers from removed lanes. Without `orchestrators`, the existing project worker limit applies to the single default lane.
 
@@ -65,7 +66,19 @@ Register the edited manifest and run `pod project deploy <id>` to post cards for
 
 Removing a lane drops its binding from Pod and preserves its bot and Run in Orca. Re-adding a lane or changing its bot model requires a fresh card. If the previous bot still uses the lane name, rename it in Orca before deploying. Workers already dispatched remain associated with their original Run and still count toward the project cap while running. When Pod retires a Run before a queued worker launches, it records the failed attempt and routes the issue again if it is still eligible.
 
-Both `pod status` and `pod project status <id>` show each configured lane and its worker counts. A lane whose card still needs to be posted shows `card_not_posted` and the exact retry command. Worker lookup errors include the affected lane and Run, including removed lanes. Atlas includes these details in project and portfolio status.
+Set `focus` to describe the work a lane owns in one line of up to 240 characters. Pod includes it in the bot's instructions so the bot can flag work outside its scope. Changing the focus requires a fresh card, just like changing the bot's model.
+
+Both `pod status` and `pod project status <id>` show each configured lane, its focus when set, and its worker counts. A lane whose card still needs to be posted shows `card_not_posted` and the exact retry command. Worker lookup errors include the affected lane and Run, including removed lanes. Atlas includes these details in project and portfolio status.
+
+### Triage ambiguous issues by focus
+
+Setting at least one `focus` opts the project into triage for issues with zero or several named-lane matches. Pod classifies the issue title and description using the existing Codex CLI login and the model in `spec.orchestrator.model`. Set `spec.triage.model` to override it. If both are omitted, Codex picks its default. Pod makes at most one triage call per project per dispatch cycle and uses one available slot from the project-wide worker limit while the call runs.
+
+Pod uses the GitHub CLI login to post a short reason and apply a label such as `pod:lane:api`. These labels take precedence over match rules on focus-enabled projects. Use one to assign an issue before triage or correct its lane before launch. An issue with multiple routing labels or a label for an unknown lane appears under `routingConflicts` in project status and waits for the owner to replace the conflicting labels. Reserve the `pod:lane:` prefix for routing labels. Pod shortens long names with a stable suffix. `pod:lane:default` selects the fallback, or leaves the issue undispatched if the fallback is disabled. A queued task in a focus-enabled project can change lanes when Pod knows it never launched. A worker with an uncertain launch keeps its slot and lane.
+
+Beat must observe the routing label before dispatch uses the triage result. Before recording launch intent, Pod reads the issue directly from GitHub and checks that it is open and that its routing label or single deterministic match still selects the reserved lane. A changed route is saved for the next reservation. A failed read postpones the launch. Ambiguous issues stay pending until they have a routing label, and a model failure before a write leaves the issue eligible for later triage. The GitHub CLI identity needs permission to read issues, comment, create labels, and apply them in that repository.
+
+Triage and worker dispatch both treat issue text as untrusted. The classifier runs ephemerally with a read-only sandbox, with shell, image viewing, web search, apps, and subagents disabled as defense in depth. System-configured Codex MCP servers can remain available. Triage uses the same trust assumptions as the worker that receives the issue.
 
 ### Run GitHub issue processing manually
 
@@ -77,7 +90,7 @@ pod workers sync pod
 pod workers list pod
 ```
 
-`beat tick` polls due sources for active projects. `beat poll <project-id> <owner/repo>` polls a configured repository immediately. Beat persists issue labels and its cursor, and deduplicates updates. If an older event lacks labels and those labels could change its assigned lane, the issue waits until Beat sees it with labels. An issue older than the polling cursor may need a GitHub update before Beat sees it again. The Pod manifest selects open issues whose title begins with `[pod-e2e]`. `project dispatch` reads stored events for an active deployment and creates at most one native task per issue, within the configured worker limits.
+`beat tick` polls due sources for active projects. `beat poll <project-id> <owner/repo>` polls a configured repository immediately. Beat and the CLI skip an overlapping poll for the same project and repository while its process is alive. The manual CLI reports the overlap. The next caller can reclaim an exited process's claim. Beat persists issue labels and its cursor, and deduplicates updates. If an older event lacks labels and those labels could change its assigned lane, the issue waits until Beat sees it with labels. An issue older than the polling cursor may need a GitHub update before Beat sees it again. The Pod manifest selects open issues whose title begins with `[pod-e2e]`. `project dispatch` reads stored events for an active deployment and reserves one worker per issue within the configured worker limits.
 
 Pod sends issue content as untrusted JSON alongside fixed acceptance criteria. It starts Codex in a dedicated Orca worktree with local workspace write access, no shell network access, and connectors disabled. The checkout must be free of project-level Codex configuration. A human reviews and publishes the worker's changes. `workers sync` collects results, and `workers list` shows the recorded lane, Orca task, dispatch, and completion evidence.
 

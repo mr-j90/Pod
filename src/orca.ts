@@ -388,7 +388,8 @@ export class OrcaAdapter {
     }
   }
 
-  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string, beforeStart?: (worktree?: string) => () => void): Promise<{ dispatchId: string; worktree: string }> {
+  async dispatchWorker(project: ProjectResources, taskId: string, name: string, model?: string, retryOf?: string,
+    beforeStart?: (worktree?: string) => () => void | Promise<void>, verifyRoute?: () => Promise<void>): Promise<{ dispatchId: string; worktree: string }> {
     const repo = `id:${project.repoId}`;
     const listing = await this.command('worktree', 'list', '--repo', repo);
     if (listing.truncated === true) throw new Error('Orca worktree listing was truncated');
@@ -396,12 +397,18 @@ export class OrcaAdapter {
       ?? entity((await this.command('worktree', 'create', '--name', name, '--branch', name, '--repo', repo, '--no-parent', '--setup', 'skip')).worktree, 'worktree');
     const path = field(worktree, 'path');
     if (await lstat(`${path}/${workerReport}`, { throwIfNoEntry: false })) throw new Error('Worker report path already exists in the worktree');
+    if (verifyRoute) await verifyRoute();
     const command = await this.codexWorkerCommand(path, model);
     const terminal = entity((await this.command('terminal', 'create', '--worktree', `id:${field(worktree, 'id')}`, '--title', name, '--command', command)).terminal, 'worker terminal');
     const handle = field(terminal, 'handle');
     await this.command('terminal', 'wait', '--terminal', handle, '--for', 'tui-idle', '--timeout-ms', '20000');
-    const confirmLaunch = beforeStart?.(path);
-    confirmLaunch?.();
+    try {
+      const confirmation = beforeStart?.(path)();
+      if (confirmation) await confirmation;
+    } catch (error) {
+      if (verifyRoute) await this.command('terminal', 'close', '--terminal', handle).catch(() => undefined);
+      throw error;
+    }
     const result = await this.command('orchestration', 'worker-start', '--task', taskId, '--run', project.runId, '--from', project.caller, '--terminal', handle, '--timeout-ms', '55000', '--full', ...(retryOf ? ['--retry-of', retryOf] : []));
     const dispatchId = returnedDispatchId(result);
     if (!dispatchId) throw new OrcaAdapterError('unavailable', `Orca worker-start returned no dispatch ID (stage: ${String(result.failedStage ?? result.stage ?? result.state)})`);

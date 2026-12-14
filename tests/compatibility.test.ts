@@ -8,7 +8,7 @@ import { manifestHash, Store } from "../src/store";
 import { serviceCycle } from "../src/service";
 import { OrcaAdapter } from "../src/orca";
 import { startGateway } from "../src/gateway";
-import { readManifest } from "../src/core";
+import { defaultProject, readManifest } from "../src/core";
 import { runCli } from "../src/cli";
 import * as service from "../src/service";
 
@@ -49,6 +49,42 @@ test("new and legacy manifest versions are accepted", () => {
       expect(readManifest(path).id).toBeTruthy();
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("an upgraded project with a legacy reserved selector can show status and register a repair", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pod-legacy-selector-"));
+  const path = join(dir, "pod.sqlite"), manifestPath = join(dir, "project.json");
+  let store: Store | undefined;
+  try {
+    const project = defaultProject("org/repo");
+    const manifest = JSON.parse(project.manifest);
+    const selector = { labels: ["pod:lane:billing"] };
+    manifest.spec.orchestrators = [{ name: "api", match: selector }];
+    const legacy = JSON.stringify(manifest);
+    const old = new Database(path);
+    try {
+      old.exec(`CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, manifest TEXT NOT NULL, state TEXT NOT NULL);
+        CREATE TABLE provisioning_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, manifest_hash TEXT NOT NULL,
+          state TEXT NOT NULL, resources TEXT NOT NULL, error TEXT, owner INTEGER NOT NULL, updated_at TEXT NOT NULL, approval_id TEXT);
+        PRAGMA user_version = 2`);
+      old.query("INSERT INTO projects VALUES (?, ?, ?, 'active')").run(project.id, project.name, legacy);
+      const lane = (name: string) => ({ repoId: "repo", caller: "coordinator", runId: name, bot: { name, id: name, state: "active", runId: name } });
+      old.query("INSERT INTO provisioning_runs VALUES ('legacy', ?, ?, 'active', ?, NULL, ?, ?, NULL)").run(project.id,
+        manifestHash(legacy), JSON.stringify({ ...lane("default"), lanes: { api: lane("api") } }), process.pid, new Date().toISOString());
+    } finally { old.close(); }
+    store = new Store(path, { migrate: true });
+    const cli = (...args: string[]) => {
+      const result = spawnSync(process.execPath, [resolve("src/cli.ts"), ...args], { env: { ...process.env, HOME: dir, POD_DB: path }, encoding: "utf8" });
+      if (result.status !== 0) throw new Error(result.stderr);
+      return JSON.parse(result.stdout);
+    };
+    expect(cli("project", "status", project.id).lanes[1]).toMatchObject({ name: "api", state: "active", runId: "api" });
+    selector.labels = ["billing"];
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    expect(cli("project", "register", manifestPath)).toMatchObject({ id: project.id, state: "active" });
+    expect(JSON.parse(store.project(project.id)!.manifest).spec.orchestrators[0].match.labels).toEqual(["billing"]);
+    expect(cli("project", "status", project.id).lanes[1]).toMatchObject({ name: "api", state: "active", runId: "api" });
+  } finally { store?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("the service upgrades signed Pod and Atlas deployments without redeploying either", async () => {

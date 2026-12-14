@@ -1,7 +1,20 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import type { GithubIssue } from "./beat";
 import type { Project } from "./store";
 
 export const maxBotNameLength = 512;
+export const laneLabelPrefix = "pod:lane:";
+
+export function laneLabel(name: string) {
+  const label = laneLabelPrefix + name;
+  if (label.length <= 50) return label;
+  return `${label.slice(0, 33)}:${createHash("sha256").update(name).digest("hex").slice(0, 16)}`;
+}
+
+export function routingLabels(labels: unknown): string[] {
+  return Array.isArray(labels) ? labels.filter(label => typeof label === "string" && label.toLowerCase().startsWith(laneLabelPrefix)) : [];
+}
 const projectBotPrefix = "pod-";
 
 function object(value: unknown, name: string): Record<string, unknown> {
@@ -65,6 +78,7 @@ export type ProjectSpec = {
   beat?: { enabled?: boolean; pollingInterval?: string };
   lifecycle?: { desiredState?: string };
   orchestrator?: { template?: string; version?: string; provider?: string; model?: string };
+  triage?: { model?: string };
   orchestrators?: unknown;
   defaultLane?: unknown;
   integrations?: { github?: { repositories?: string[]; issueTitlePrefix?: string } };
@@ -73,7 +87,7 @@ export type ProjectSpec = {
 
 export function specFor(project: Project): ProjectSpec { return JSON.parse(project.manifest).spec ?? {}; }
 
-export type Lane = { name: string; labels: string[]; titlePrefix?: string; maxConcurrentWorkers: number; model?: string };
+export type Lane = { name: string; labels: string[]; titlePrefix?: string; maxConcurrentWorkers: number; model?: string; focus?: string };
 
 export function projectWorkerLimit(orchestrators: unknown, limit: unknown) {
   return orchestrators !== undefined && limit === undefined ? Infinity : workerConcurrency(limit);
@@ -100,9 +114,14 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
     const field = `Lane ${name}`;
     const maxConcurrentWorkers = lane.maxConcurrentWorkers === undefined ? 1 : workerConcurrency(lane.maxConcurrentWorkers, `${field} maxConcurrentWorkers`);
     const model = orchestratorModel(lane.model, `${field} model`) ?? baseModel;
+    const focus = lane.focus === undefined ? undefined : string(lane.focus, `${field} focus`);
+    if (focus !== undefined && (focus.length > 240 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(focus))) {
+      throw new Error(`${field} focus must be at most 240 characters on one line`);
+    }
+    const settings = { maxConcurrentWorkers, model, ...(focus !== undefined && { focus: focus.trim() }) };
     if (name === "default") {
       if (lane.match !== undefined || spec.defaultLane === false) throw new Error("The default lane has no match and requires spec.defaultLane to be enabled");
-      lanes.unshift({ ...fallback, maxConcurrentWorkers, model });
+      lanes.unshift({ ...fallback, ...settings });
       continue;
     }
     const match = object(lane.match, `${field} match`);
@@ -114,11 +133,40 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
       const duplicateLabel = labels.find(label => other.labels.includes(label));
       if (duplicateLabel) throw new Error(`Lanes ${other.name} and ${name} overlap on label ${duplicateLabel}`);
     }
-    lanes.push({ name, labels, titlePrefix, maxConcurrentWorkers, model });
+    lanes.push({ name, labels, titlePrefix, ...settings });
   }
   if (!names.has("default") && spec.defaultLane !== false) lanes.unshift(fallback);
   if (!lanes.length) throw new Error("spec.orchestrators must configure at least one lane");
   return lanes;
+}
+
+export function eligibleIssue(issue: GithubIssue, prefix?: string) {
+  return issue.state === "open" && Number.isSafeInteger(issue.number) && issue.number > 0 && typeof issue.title === "string" &&
+    (!prefix || issue.title.startsWith(prefix));
+}
+
+export function routeIssue(lanes: Lane[], issue: GithubIssue): { lane?: Lane; explicit?: string[]; conflict?: boolean; triage?: boolean } {
+  const focused = lanes.some(lane => lane.focus !== undefined);
+  const explicit = focused ? routingLabels(issue.labels) : [];
+  if (explicit.length) {
+    const label = explicit[0].toLowerCase();
+    const lane = lanes.find(lane => laneLabel(lane.name) === label);
+    return { explicit, lane, conflict: explicit.length !== 1 || (!lane && label !== laneLabel("default")) };
+  }
+  const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : undefined;
+  if (focused && !labels) return {};
+  const matches: Lane[] = [];
+  for (const lane of lanes) {
+    if (lane.name === "default" || (lane.titlePrefix && !issue.title.startsWith(lane.titlePrefix))) continue;
+    if (lane.labels.length) {
+      if (!labels) return {};
+      if (!lane.labels.some(label => labels.includes(label))) continue;
+    }
+    if (!focused) return { lane };
+    matches.push(lane);
+  }
+  if (focused) return matches.length === 1 ? { lane: matches[0] } : { triage: true };
+  return { lane: lanes.find(lane => lane.name === "default") };
 }
 
 export function canUpdateLanes(previous: Project, project: Project) {
@@ -152,6 +200,7 @@ export function parseManifest(parsed: unknown): Project {
   const orchestrator = object(spec.orchestrator, "spec.orchestrator");
   for (const key of ["template", "version", "provider"]) string(orchestrator[key], `spec.orchestrator.${key}`);
   orchestratorModel(orchestrator.model);
+  if (spec.triage !== undefined) orchestratorModel(object(spec.triage, "spec.triage").model, "spec.triage.model");
   if (spec.beat !== undefined) {
     const beat = object(spec.beat, "spec.beat");
     if (beat.enabled === true || beat.pollingInterval !== undefined) nextBeatPollAt(beat.pollingInterval);
@@ -164,7 +213,9 @@ export function parseManifest(parsed: unknown): Project {
   for (const key of ["allowProductionDeploy", "allowProtectedBranchMerge", "allowCrossProjectAccess"]) if (typeof policies[key] !== "boolean") throw new Error(`spec.policies.${key} must be boolean`);
   const execution = object(spec.execution, "spec.execution");
   const limit = projectWorkerLimit(spec.orchestrators, execution.maxConcurrentWorkers);
-  projectLanes(id, spec, undefined, limit);
+  for (const { name, labels } of projectLanes(id, spec, undefined, limit)) {
+    if (routingLabels(labels).length) throw new Error(`Lane ${name} match.labels uses the reserved ${laneLabelPrefix} prefix`);
+  }
   if (typeof execution.requireReview !== "boolean") throw new Error("spec.execution.requireReview must be boolean");
   const lifecycle = object(spec.lifecycle, "spec.lifecycle");
   if (typeof lifecycle.desiredState !== "string" || !["active", "paused", "archived"].includes(lifecycle.desiredState)) throw new Error("spec.lifecycle.desiredState must be active, paused, or archived");

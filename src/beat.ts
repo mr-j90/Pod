@@ -17,6 +17,16 @@ export interface GithubPollOptions {
   fetch?: (input: URL, init: RequestInit) => Promise<Response>;
 }
 
+function labelNames(issue: GithubIssue) {
+  return Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()).sort() : undefined;
+}
+
+export function sameIssueForTriage(before: GithubIssue, after: GithubIssue, compareBody = true) {
+  return before.sourceId === after.sourceId && before.number === after.number && before.state === after.state &&
+    before.title === after.title && (!compareBody || (before.body ?? "") === (after.body ?? "")) &&
+    JSON.stringify(labelNames(before)) === JSON.stringify(labelNames(after));
+}
+
 function hasNextPage(header: string | null): boolean {
   if (header === null) return false;
   let next = false;
@@ -28,6 +38,20 @@ function hasNextPage(header: string | null): boolean {
     if ((relations[0][1] ?? relations[0][2]).split(/\s+/).includes('next')) next = true;
   }
   return next;
+}
+
+export function githubIssue(item: unknown): GithubIssue {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid GitHub issue');
+  const { id, number, title, body, labels, state, html_url, updated_at } = item as Record<string, unknown>;
+  if (typeof id !== 'number' || !Number.isSafeInteger(id) || typeof number !== 'number' || !Number.isSafeInteger(number) ||
+      typeof title !== 'string' || (state !== 'open' && state !== 'closed') || typeof html_url !== 'string' ||
+      typeof updated_at !== 'string' || !Number.isFinite(Date.parse(updated_at))) throw new Error('Invalid GitHub issue fields');
+  const names = Array.isArray(labels) ? labels.flatMap(label => {
+    const name: unknown = typeof label === 'string' ? label : label?.name;
+    return typeof name === 'string' ? [name] : [];
+  }) : undefined;
+  return { sourceId: String(id), number, title, ...(typeof body === 'string' ? { body } : {}),
+    ...(names ? { labels: names } : {}), state, url: html_url, updatedAt: new Date(updated_at).toISOString() };
 }
 
 /** Poll one repository. Persist the returned cursor only after all issues have been ingested. */
@@ -56,16 +80,10 @@ export async function pollGithubIssues(options: GithubPollOptions): Promise<{ is
     for (const item of data) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid GitHub issue');
       if ('pull_request' in item) continue;
-      const { id, number, title, body, labels, state, html_url, updated_at } = item;
-      if (!Number.isSafeInteger(id) || !Number.isSafeInteger(number) || typeof title !== 'string' || (state !== 'open' && state !== 'closed') || typeof html_url !== 'string' || typeof updated_at !== 'string' || !Number.isFinite(Date.parse(updated_at))) throw new Error('Invalid GitHub issue fields');
-      const updated = Date.parse(updated_at);
+      const issue = githubIssue(item);
+      const updated = Date.parse(issue.updatedAt);
       latest = Math.max(latest ?? updated, updated);
-      const names = Array.isArray(labels) ? labels.flatMap(label => {
-        const name: unknown = typeof label === 'string' ? label : label?.name;
-        return typeof name === 'string' ? [name] : [];
-      }) : undefined;
-      issues.push({ sourceId: String(id), number, title, ...(typeof body === 'string' ? { body } : {}),
-        ...(names ? { labels: names } : {}), state, url: html_url, updatedAt: new Date(updated).toISOString() });
+      issues.push(issue);
     }
     const hasNext = hasNextPage(response.headers.get('link'));
     if (!hasNext) return { issues, cursor: latest === undefined ? undefined : new Date(latest).toISOString() };

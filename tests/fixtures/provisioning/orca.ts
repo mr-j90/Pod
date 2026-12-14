@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 
-type Offer = { name: string; purpose: string; chatId?: string; model?: string };
+type Offer = { name: string; purpose: string; does: string; chatId?: string; model?: string };
 type Bot = { id: string; name: string; specialty: string };
 
 export type OrcaFixture = {
@@ -101,7 +101,7 @@ switch (args[0] === "status" ? "status" : args.slice(0, 2).join(" ")) {
     }
     if (process.env.POD_TEST_RECEIPTLESS_EXIT) { process.exitCode = Number(process.env.POD_TEST_RECEIPTLESS_EXIT); break; }
     const name = flag("--name"), purpose = flag("--purpose");
-    state.offers.push({ name, purpose, chatId, model: args.includes("--model") ? flag("--model") : undefined });
+    state.offers.push({ name, purpose, does: flag("--does"), chatId, model: args.includes("--model") ? flag("--model") : undefined });
     if (process.env.POD_TEST_LOST_RECEIPT) process.exitCode = 1;
     else reply({ offered: true, message: `Your owner now sees a card proposing ${name}.` });
     break;

@@ -1,9 +1,10 @@
 import { resolve } from "node:path";
 import { assertCheckout, resolveCheckout, validateGitCheckout, type Checkout } from "./checkout";
-import { githubRepository, githubSource, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, specFor, type Lane, type ProjectSpec } from "./core";
+import { eligibleIssue, githubRepository, githubSource, issueTitlePrefix, nextBeatPollAt, orchestratorModel, projectBotName, projectId, projectLanes, projectWorkerLimit, routeIssue, specFor, type Lane, type ProjectSpec } from "./core";
 import { OrcaAdapterError, workerReport, type OrcaAdapter, type ProjectResources } from "./orca";
-import { activeLane, canReleaseWorker, laneResources, manifestHash, type DeploymentResources, type LaneResources, type Project, type Store, type WorkerRun } from "./store";
-import type { GithubIssue } from "./beat";
+import { activeLane, canReleaseWorker, laneResources, manifestHash, waitForTriage, type DeploymentResources, type LaneResources, type LiveLaunchRoute, type Project, type Store, type StoredEvent, type WorkerRun } from "./store";
+import { sameIssueForTriage, type GithubIssue } from "./beat";
+import { classifyIssue, defaultTriage, type TriageOptions } from "./triage";
 
 type Adapter = Pick<OrcaAdapter, "discoverCapabilities" | "provisionProject" | "ensurePersistentBot" | "findAcceptedBot" | "ensureTask" | "dispatchWorker" | "getExecutionStatus">;
 
@@ -132,7 +133,7 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   try {
     if (!options.reconcile) await requireCapabilities(adapter, "ensureBot", "provisionProject");
     else if (accepted.size) await requireCapabilities(adapter, "provisionProject");
-    for (const { name, model } of lanes) {
+    for (const { name, model, focus } of lanes) {
       const binding = laneResources(resources, name);
       if (activeLane(binding)) continue;
       const acceptedBot = accepted.get(name);
@@ -147,8 +148,9 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
         } else {
           const botName = binding.bot?.name ?? projectBotName(id, name === "default" ? legacySuffix : name);
           const generationKey = binding.generationKey ?? (usesLanes && !binding.bot ? run.id.slice(0, 16) : undefined);
+          const instructions = focus ? `${does} Lane focus: ${focus}. Flag issues outside this scope to the owner.` : does;
           const bot = await adapter.ensurePersistentBot({ name: botName, purpose: "Coordinate Pod project work.",
-            does: `${does} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`, reports, model, offerFromBot: options.offerFromBot },
+            does: `${instructions} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`, reports, model, offerFromBot: options.offerFromBot },
             binding.bot, bot => save(name, { bot, generationKey }));
           save(name, { bot, generationKey, error: undefined });
         }
@@ -200,6 +202,7 @@ export function listWorkers(store: Store, projectId?: string) {
 }
 
 export function projectExecutionStatus(store: Store, project: Project) {
+  const spec = specFor(project);
   const latest = store.latestProvisioning(project.id);
   const deployed = latest?.manifestHash === manifestHash(project.manifest);
   const resources: DeploymentResources = deployed ? JSON.parse(latest.resources) : {};
@@ -209,32 +212,54 @@ export function projectExecutionStatus(store: Store, project: Project) {
     ({ workerId: id, lane, runId, taskId, releaseCommand: `pod workers release ${id}` }));
   const workerLookupErrors = workers.flatMap(({ id, lane, runId, lookupError }) =>
     lookupError === null ? [] : [{ workerId: id, lane, runId, error: lookupError }]);
-  const lanes = projectLanes(project.id, specFor(project)).map(({ name }) => {
+  const configured = projectLanes(project.id, spec);
+  const lanes = configured.map(({ name, focus }) => {
     const { bot, runId, error } = laneResources(resources, name);
     const workerStatus: Partial<Record<WorkerRun["state"], number>> = {};
     const assigned = workers.filter(worker => worker.lane === name);
     for (const { state } of assigned) workerStatus[state] = (workerStatus[state] ?? 0) + 1;
     const needsCard = deployed && !bot;
     const state = needsCard ? "card_not_posted" : error ? "degraded" : bot?.state ?? "draft";
-    return { name, state, ...(needsCard && { retryCommand: `pod project deploy ${project.id}` }), bot: bot && {
+    return { name, ...(focus !== undefined && { focus }), state, ...(needsCard && { retryCommand: `pod project deploy ${project.id}` }), bot: bot && {
       name: bot.name, state: bot.state, ...(bot.state === "active" && { id: bot.id }),
     }, runId, error, workerCount: assigned.length, workerStatus };
   });
-  return { lanes, ...(workerLookupErrors.length && { workerLookupErrors }), ...(stuckWorkers.length && { stuckWorkers }) };
+  const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
+  const routingConflicts = [...latestIssues(store, project.id)].flatMap(({ source, payload }) => {
+    const route = eligibleIssue(payload, prefix) && routeIssue(configured, payload);
+    return route && route.conflict ? [{ number: payload.number, source, state: "routing conflict", labels: route.explicit }] : [];
+  });
+  return { lanes, ...(routingConflicts.length ? { routingConflicts } : {}), ...(workerLookupErrors.length && { workerLookupErrors }), ...(stuckWorkers.length && { stuckWorkers }) };
 }
 
-function routeIssue(lanes: Lane[], issue: GithubIssue) {
-  const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : undefined;
-  for (const lane of lanes) {
-    if (lane.name === "default" || (lane.titlePrefix && !issue.title.startsWith(lane.titlePrefix))) continue;
-    if (!lane.labels.length) return lane;
-    if (!labels) return;
-    if (lane.labels.some(label => labels.includes(label))) return lane;
+function latestIssues(store: Store, projectId: string) {
+  const latest = new Map<string, StoredEvent>();
+  for (const event of store.events(projectId)) {
+    if ((latest.get(event.correlationId)?.occurredAt ?? "") < event.occurredAt) latest.set(event.correlationId, event);
   }
-  return lanes.find(lane => lane.name === "default");
+  return latest.values();
 }
 
-export async function dispatchIssues(store: Store, adapter: Adapter, id: string) {
+function verifyTriageIssue(event: StoredEvent, issue: GithubIssue) {
+  if (issue?.sourceId !== event.sourceId || issue.number !== event.payload.number || !Array.isArray(issue.labels)) {
+    throw new Error("GitHub returned a different issue or omitted its labels");
+  }
+  return issue;
+}
+
+async function tryTriage(store: Store, triage: TriageOptions, repository: string, lanes: Lane[], project: Project, event: StoredEvent, deploymentId: string, model?: string) {
+  try {
+    const fresh = verifyTriageIssue(event, await triage.github.readIssue(repository, event.payload.number));
+    if (!sameIssueForTriage(event.payload, fresh, false)) return;
+    const { label, comment } = await classifyIssue(triage, fresh, lanes, model);
+    await triage.github.recordDecision(repository, fresh, label, comment,
+      () => store.markTriageWrite(project, deploymentId, event.source, fresh));
+  } catch {
+    store.audit("issue.triage.failed", `${project.id}:${event.source}#${event.payload.number}`);
+  } finally { store.finishIssueTriage(project.id); }
+}
+
+export async function dispatchIssues(store: Store, adapter: Adapter, id: string, { triage = defaultTriage }: { triage?: TriageOptions } = {}) {
   const project = requireProject(store, id);
   const deployment = store.latestProvisioning(id);
   if (project.state !== "active" || deployment?.manifestHash !== manifestHash(project.manifest)) throw new Error(`Dispatch requires an active deployment of ${id}`);
@@ -243,12 +268,14 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
   const source = githubSource(repository);
   const prefix = issueTitlePrefix(spec.integrations?.github?.issueTitlePrefix);
   const limit = projectWorkerLimit(spec.orchestrators, spec.execution?.maxConcurrentWorkers);
-  const lanes = projectLanes(id, spec, orchestratorModel(spec.orchestrator?.model), limit);
+  const baseModel = orchestratorModel(spec.orchestrator?.model);
+  const triageModel = orchestratorModel(spec.triage?.model, "spec.triage.model") ?? baseModel;
+  const lanes = projectLanes(id, spec, baseModel, limit);
+  const focused = lanes.some(lane => lane.focus !== undefined);
   const resources: DeploymentResources = JSON.parse(deployment.resources);
   if (spec.orchestrators === undefined && deployment.state !== "active") throw new Error(`Dispatch requires an active deployment of ${id}`);
   const workers = await syncWorkers(store, adapter, id);
-  const queued = new Map(workers.filter(worker => worker.state === "queued" && worker.source === source)
-    .map(worker => [worker.sourceId, worker.lane]));
+  const queued = new Map(workers.filter(worker => worker.state === "queued" && worker.source === source).map(worker => [worker.sourceId, worker.lane]));
   const bindings = new Map<string, ProjectResources>();
   for (const { name } of lanes) {
     const binding = laneResources(resources, name);
@@ -258,17 +285,23 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
   }
   if (!bindings.size) return workers;
   await requireCapabilities(adapter, "ensureTask", "dispatchWorker");
-  const latest = new Map<string, ReturnType<Store["events"]>[number]>();
-  for (const event of store.events(id)) {
-    if (event.source !== source) continue;
-    if ((latest.get(event.sourceId)?.occurredAt ?? "") < event.occurredAt) latest.set(event.sourceId, event);
-  }
+  store.reapIssueTriage(id);
   let failure: { error: unknown } | undefined;
-  for (const event of latest.values()) {
+  let canTriage = true;
+  for (const event of latestIssues(store, id)) {
     const issue = event.payload;
-    if (issue.state !== "open" || !Number.isSafeInteger(issue.number) || issue.number < 1 || typeof issue.title !== "string" || (prefix && !issue.title.startsWith(prefix))) continue;
-    const assigned = queued.get(event.sourceId);
-    const lane = assigned === undefined ? routeIssue(lanes, issue) : lanes.find(lane => lane.name === assigned);
+    if (event.source !== source || !eligibleIssue(issue, prefix)) continue;
+    const route = routeIssue(lanes, issue);
+    const attempt = focused ? store.issueTriage(event) : null;
+    if (route.conflict || waitForTriage(attempt, !!route.explicit)) continue;
+    if (route.triage && !attempt) {
+      if (!canTriage || !store.claimIssueTriage(project, event, deployment.id, limit)) continue;
+      canTriage = false;
+      await tryTriage(store, triage, repository, lanes, project, event, deployment.id, triageModel);
+      continue;
+    }
+    const assigned = focused ? undefined : queued.get(event.sourceId);
+    const lane = assigned === undefined ? route.lane : lanes.find(item => item.name === assigned);
     if (!lane) continue;
     const binding = bindings.get(lane.name);
     if (!binding) continue;
@@ -286,8 +319,18 @@ export async function dispatchIssues(store: Store, adapter: Adapter, id: string)
     try {
       const taskId = reservation.taskId ?? await adapter.ensureTask(binding, { title, spec: task });
       if (!reservation.taskId) store.recordNativeTask(reservation.id, taskId);
-      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf,
-        worktree => store.markWorkerLaunching(reservation.id, worktree));
+      let live: LiveLaunchRoute | undefined;
+      const verificationError = () => new OrcaAdapterError("worker_preflight", `Could not verify ${title} before launch`);
+      const verifyRoute = focused ? async () => {
+        try { live = { issue: verifyTriageIssue(event, await triage.github.readIssue(repository, issue.number)), requireLabel: !!route.explicit }; }
+        catch { throw verificationError(); }
+        store.verifyWorkerLaunch(reservation.id, live);
+      } : undefined;
+      const beforeStart = (worktree?: string) => {
+        if (focused && !live) throw verificationError();
+        return store.markWorkerLaunching(reservation.id, worktree, live);
+      };
+      const worker = await adapter.dispatchWorker(binding, taskId, `pod-${id}-${issue.number}-${reservation.id.slice(0, 8)}`, lane.model, reservation.retryOf, beforeStart, verifyRoute);
       store.startWorker(reservation.id, worker.dispatchId, worker.worktree);
     } catch (error) {
       const receiptCode = error instanceof OrcaAdapterError ? error.receiptCode : undefined;
