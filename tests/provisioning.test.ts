@@ -7,11 +7,11 @@ import { dirname, join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { startGateway } from "../src/gateway";
-import { OrcaAdapter, OrcaAdapterError } from "../src/orca";
+import { OrcaAdapter, OrcaAdapterError, workerReport } from "../src/orca";
 import { serviceCycle, serviceSettings, serviceStatus } from "../src/service";
 import { Store } from "../src/store";
 import { parseManifest } from "../src/core";
-import { dispatchIssues } from "../src/orchestrator";
+import { dispatchIssues, syncWorkers } from "../src/orchestrator";
 import type { OrcaFixture } from "./fixtures/provisioning/orca";
 import { prepareCheckout } from "./fixtures/provisioning/checkout";
 
@@ -49,6 +49,7 @@ test("each lane requires its own card proof and uses its own Run", async () => {
     writeFileSync(path, JSON.stringify(laneManifest([apiLane, webLane])));
     expect(f.json(["project", "plan", path])).toMatchObject({ valid: true, actions: ["register draft", "post Orca bot cards"] });
     const env = f.register("alpha", path);
+    expect(f.json(["project", "deploy", "alpha", "--dry-run"], env).actions[0]).toMatch(/one .* card per new lane/i);
     const deploy = ["project", "deploy", "alpha"];
     const status = () => f.json(["project", "status", "alpha"]);
     f.save({ ...f.state(), bots: [{ id: "preexisting", name: "Unrelated", specialty: "Unrelated" }] });
@@ -464,6 +465,158 @@ test("removing a pending lane invalidates its card before the lane is re-added",
   } finally { f.close(); }
 });
 
+test.each(["pending", "active", "paused"] as const)("an incompatible manifest round trip retires the %s lane identity", async state => {
+  const f = fixture();
+  try {
+    const path = join(f.home, "lanes.yaml");
+    const manifest = JSON.stringify(laneManifest([apiLane], { defaultLane: false }));
+    writeFileSync(path, manifest);
+    const env = f.register("alpha", path);
+    const deploy = ["project", "deploy", "alpha"];
+    const orca = f.adapter({ POD_TEST_OWNER_SERVICE: "1" });
+    const cycle = () => serviceCycle(f.store, orca, noIssues);
+    f.json(deploy, env);
+    if (state !== "pending") {
+      f.accept("pod-alpha-api");
+      await cycle();
+      if (state === "paused") f.json(["project", "pause", "alpha"]);
+    }
+    const original = f.store.latestProvisioning("alpha")!;
+    const oldCard = f.state().offers[0]!;
+    const intermediate = laneManifest([]);
+    intermediate.spec.lifecycle = { desiredState: "paused" };
+    writeFileSync(path, JSON.stringify(intermediate));
+    f.json(["project", "register", path]);
+    expect(f.store.latestProvisioning("alpha")?.id).not.toBe(original.id);
+    writeFileSync(path, manifest);
+    f.json(["project", "register", path]);
+    expect(f.store.latestProvisioning("alpha")?.manifestHash).toBe(original.manifestHash);
+    expect(f.json(["project", "status", "alpha"]).lanes).toEqual([
+      expect.objectContaining({ name: "api", state: "card_not_posted" }),
+    ]);
+    if (state === "pending") f.accept("pod-alpha-api");
+    await cycle();
+    expect(f.state().runs).toHaveLength(state === "pending" ? 0 : 1);
+    renameFakeBot(f, "pod-alpha-api");
+    f.json(deploy, env);
+    expect(f.state().offers.at(-1)?.purpose).not.toBe(oldCard.purpose);
+    f.accept("pod-alpha-api");
+    await cycle();
+    expect(f.state().runs).toHaveLength(state === "pending" ? 1 : 2);
+  } finally { f.close(); }
+});
+
+test("a queued retry rechecks the latest event before launching", async () => {
+  const f = fixture();
+  try {
+    const { orca, ingest } = await activeLanes(f, [{ ...apiLane, maxConcurrentWorkers: 2 }]);
+    ingest(1, "First", ["api"]);
+    ingest(2, "Second", ["api"]);
+    const dispatch = () => dispatchIssues(f.store, orca, "alpha");
+    orca.dispatchWorker = async () => { throw new OrcaAdapterError("worker_preflight", "Codex unavailable"); };
+    await expect(dispatch()).rejects.toThrow("Codex unavailable");
+    const second = f.store.workers("alpha")[1]!;
+    expect(second.state).toBe("queued");
+    const concurrent = new Store(f.db);
+    try {
+      const launched: string[] = [];
+      orca.dispatchWorker = async (_, taskId) => {
+        if (taskId.endsWith("#1")) {
+          concurrent.ingestIssues("alpha", "github:fixtures/alpha", [{
+            sourceId: "2", number: 2, title: "Second", labels: ["api"], state: "closed", updatedAt: "2026-01-02T00:00:00Z",
+          }], undefined);
+        }
+        launched.push(taskId);
+        return { dispatchId: taskId, worktree: f.home };
+      };
+      expect((await dispatch())[1]).toMatchObject({ id: second.id, state: "queued" });
+      expect(launched).toEqual(["GitHub fixtures/alpha#1"]);
+      ingest(2, "Reopened outside API", [], "2026-01-03T00:00:00Z");
+      expect((await dispatch())[1]).toMatchObject({ id: second.id, lane: "api", state: "running" });
+    } finally { concurrent.close(); }
+  } finally { f.close(); }
+});
+
+test.each(["removed", "changed"] as const)("a queued preflight attempt can route fresh after its lane is %s", async edit => {
+  const f = fixture();
+  try {
+    const { orca, ingest } = await activeLanes(f, [apiLane]);
+    orca.ensureTask = async ({ runId }, { title }) => `${runId}:${title}`;
+    ingest(1, "Retry this issue", ["api"]);
+    const dispatch = () => dispatchIssues(f.store, orca, "alpha");
+    const start = orca.dispatchWorker;
+    orca.dispatchWorker = async () => { throw new OrcaAdapterError("worker_preflight", "Codex unavailable"); };
+    await expect(dispatch()).rejects.toThrow("Codex unavailable");
+    const [queued] = f.store.workers("alpha");
+    expect(queued).toMatchObject({ state: "queued", lane: "api", runId: "run-2" });
+
+    const path = join(f.home, "retirement.yaml");
+    writeFileSync(path, JSON.stringify(laneManifest(edit === "removed" ? [] : [{ ...apiLane, model: "next-model" }])));
+    f.json(["project", "register", path]);
+    expect(f.store.workers("alpha")[0]).toMatchObject({ id: queued!.id, state: "failed", evidence: expect.stringMatching(/retired.*before launch/i) });
+    orca.dispatchWorker = start;
+    if (edit === "changed") {
+      expect(await dispatch()).toHaveLength(1);
+      renameFakeBot(f, "pod-alpha-api");
+      f.json(["project", "deploy", "alpha"], { ORCA_AGENT_SESSION_ID: "existing-bot-chat" });
+      f.accept("pod-alpha-api");
+      await serviceCycle(f.store, orca, noIssues);
+    }
+    const workers = await dispatch();
+    expect(workers).toHaveLength(2);
+    expect(workers[0]).toMatchObject({ taskId: queued!.taskId, runId: "run-2", state: "failed" });
+    expect(workers[1]).toMatchObject({ sourceId: "1", lane: edit === "removed" ? "default" : "api", runId: edit === "removed" ? "run-1" : "run-3", state: "running" });
+  } finally { f.close(); }
+});
+
+test("a lost worker receipt recovers the dispatch by task and collects a file-only report", async () => {
+  const f = fixture();
+  try {
+    const { ingest } = await activeLanes(f, [apiLane], 1);
+    ingest(1, "The original issue", ["api"]);
+    const worktree = mkdtempSync(join(f.home, "worker-"));
+    const encode = (result: object) => JSON.stringify({ ok: true, result });
+    const calls: string[] = [];
+    const orca = new OrcaAdapter(async () => encode({ app: { running: true }, runtime: {
+      state: "ready", reachable: true, capabilities: ["orchestration.contract.v1", "worktree.create-idempotency.v1"],
+    } }), undefined, undefined, async args => {
+      const op = args.slice(0, 2).join(" ");
+      calls.push(op);
+      if (op === "orchestration task-create") return encode({ task: { id: "native-task" } });
+      if (op === "worktree list") return encode({ worktrees: [] });
+      if (op === "worktree create") return encode({ worktree: { id: "local-worktree", path: worktree } });
+      if (op === "terminal create") return encode({ terminal: { handle: "local-terminal" } });
+      if (op === "terminal wait") return encode({});
+      if (op === "orchestration worker-start") throw new Error("Orca receipt lost");
+      if (op === "orchestration task-list") return encode({ tasks: [{ id: "native-task" }] });
+      if (op === "orchestration dispatch-show") {
+        expect(args.slice(2, 4)).toEqual(["--task", "native-task"]);
+        return encode({ dispatch: { id: "lost-dispatch" } });
+      }
+      if (op === "orchestration worker-show") {
+        expect(args.slice(2, 4)).toEqual(["--dispatch", "lost-dispatch"]);
+        return encode({ projection: { stage: { activity: "done" }, liveness: { verdict: "exited" } }, observation: { exactWorker: true } });
+      }
+      throw new Error(`Unexpected fake command ${op}`);
+    });
+    Object.assign(orca, { codexWorkerCommand: async () => "exec fake-codex" });
+    await expect(dispatchIssues(f.store, orca, "alpha")).rejects.toThrow("failed without a receipt");
+    const [unknown] = f.store.workers("alpha");
+    expect(unknown).toMatchObject({ state: "unknown", taskId: "native-task", dispatchId: null, worktree });
+    writeFileSync(join(worktree, workerReport), JSON.stringify({ outcome: "succeeded", summary: "File-only result" }));
+    const reopened = new Store(f.db);
+    try {
+      expect(await syncWorkers(reopened, orca, "alpha")).toEqual([expect.objectContaining({
+        id: unknown!.id, state: "succeeded", dispatchId: "lost-dispatch", worktree,
+        evidence: { kind: "worker_report", report: expect.objectContaining({ summary: "File-only result" }) },
+      })]);
+      f.store.startWorker(unknown!.id, "lost-dispatch", worktree);
+      expect(reopened.workers("alpha")[0]?.state).toBe("succeeded");
+      expect(calls.filter(op => op === "orchestration worker-start")).toHaveLength(1);
+    } finally { reopened.close(); }
+  } finally { f.close(); }
+});
+
 test("an interrupted card post gives a retry command and preserves a named lane's lost Run receipt", async () => {
   const f = fixture();
   try {
@@ -655,6 +808,7 @@ test("Atlas's installed tool reaches the loopback gateway and proposes the card 
     const proxyUrl = `http://127.0.0.1:${proxy.port}`;
     await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "atlas", "mcp", f.db],
       env: { HOME: f.home, HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, ALL_PROXY: proxyUrl, NO_PROXY: "" } }));
+    expect((await client.listTools()).tools.find(tool => tool.name === "pod_propose_project")?.description).toMatch(/one .* card per new lane/i);
     const manifest = Bun.YAML.parse(readFileSync(join(fixtures, "alpha.yaml"), "utf8")) as Record<string, unknown>;
     const repoPath = prepareCheckout(join(f.home, "alpha"), "fixtures/alpha");
     const result = await client.callTool({ name: "pod_propose_project", arguments: { manifest, repoPath } });

@@ -84,8 +84,11 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
       legacy.query("INSERT INTO atlas_deployment VALUES (1, 'approved-atlas', 'active', ?, ?, NULL, NULL)").run(
         `http://127.0.0.1:${server.port}/mcp`, JSON.stringify({ id: atlasId, name: "Atlas", state: "active" }));
       legacy.query("INSERT INTO events VALUES ('event-legacy', 'pod', 'github:mr-j90/Pod', '42', ?, ?, '{}')").run(timestamp, timestamp);
+      legacy.query("INSERT INTO events VALUES ('event-prelaunch', 'pod', 'github:mr-j90/Pod', '43', ?, ?, '{}')").run(timestamp, timestamp);
       legacy.exec(`INSERT INTO task_refs VALUES ('ref-legacy', 'pod', 'event-legacy', 'github:mr-j90/Pod', '42', 'task-legacy');
-        INSERT INTO worker_runs VALUES ('worker-legacy', 'ref-legacy', 'run_ee00963046ab', 'dispatch-legacy', 'running', '/checkout', NULL);`);
+        INSERT INTO worker_runs VALUES ('worker-legacy', 'ref-legacy', 'run_ee00963046ab', 'dispatch-legacy', 'running', '/checkout', NULL);
+        INSERT INTO task_refs VALUES ('ref-prelaunch', 'pod', 'event-prelaunch', 'github:mr-j90/Pod', '43', NULL);
+        INSERT INTO worker_runs VALUES ('worker-prelaunch', 'ref-prelaunch', 'run_ee00963046ab', NULL, 'starting', NULL, NULL);`);
     } finally { legacy.close(); }
     store = new Store(path);
     const calls: string[] = [];
@@ -118,14 +121,16 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     expect(store.activeAtlas()?.bot.id).toBe(atlasId);
     expect(store.provisioningRuns("pod")).toEqual([expect.objectContaining({ id: "provision-pod", state: "active", approvalId: "approved-pod", resources: JSON.stringify(resources) })]);
     expect(store.workers("pod").map(worker => [worker.dispatchId, worker.lane, worker.runId, worker.state])).toEqual([
-      ["dispatch-legacy", "default", "run_ee00963046ab", "succeeded"], ["dispatch-task-new", "default", "run_ee00963046ab", "succeeded"],
+      ["dispatch-legacy", "default", "run_ee00963046ab", "succeeded"], [null, "default", "run_ee00963046ab", "failed"],
+      ["dispatch-task-new", "default", "run_ee00963046ab", "succeeded"],
     ]);
+    expect(store.workers("pod")[1]?.evidence).toContain("before launch");
     const status = spawnSync(process.execPath, [resolve("src/cli.ts"), "project", "status", "pod"], {
       env: { ...process.env, HOME: dir, POD_DB: path }, encoding: "utf8",
     });
     expect(status.status).toBe(0);
     expect(JSON.parse(status.stdout).lanes).toEqual([expect.objectContaining({
-      name: "default", state: "active", bot: { name: "pod-pod", id: "pod-pod-id", state: "active" }, runId: "run_ee00963046ab", workerCount: 2,
+      name: "default", state: "active", bot: { name: "pod-pod", id: "pod-pod-id", state: "active" }, runId: "run_ee00963046ab", workerCount: 3,
     })]);
     const previous = process.env.POD_DB;
     process.env.POD_DB = path;
@@ -146,7 +151,7 @@ test("the service upgrades signed Pod and Atlas deployments without redeploying 
     expect(calls).toEqual(["bot tools", "bot tools rm", "bot tools add", "orchestration task-create"]);
     expect(tool).toContain(resolve("src/cli.ts"));
     const portfolio = await fetch(`http://127.0.0.1:${server.port}/v1/portfolio/status`, { headers: { Authorization: `Bearer ${token}` } });
-    expect(await portfolio.json()).toMatchObject({ projects: [{ id: "pod", state: "active", bot: { id: "pod-pod-id" }, workerStatus: { succeeded: 2 } }] });
+    expect(await portfolio.json()).toMatchObject({ projects: [{ id: "pod", state: "active", bot: { id: "pod-pod-id" }, workerStatus: { succeeded: 2, failed: 1 } }] });
     expect(store.db.query("SELECT a.signature FROM provisioning_runs p JOIN approvals a ON a.id=p.approval_id").get()).toEqual({ signature: "legacy-project-signature" });
     expect(store.db.query("SELECT a.signature FROM atlas_deployment d JOIN atlas_approvals a ON a.id=d.approval_id").get()).toEqual({ signature: "legacy-atlas-signature" });
     expect(store.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
