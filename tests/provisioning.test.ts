@@ -261,6 +261,14 @@ test("the first matching lane wins with spare capacity and queued workers keep t
     ingest(2, "[web] Now web only", [], "2026-01-02T00:00:00Z");
     orca.dispatchWorker = start;
     expect((await dispatch())[1]).toMatchObject({ id: queued.id, taskId: queued.taskId, lane: "api", state: "running" });
+
+    const reordered = join(f.home, "reordered.yaml");
+    writeFileSync(reordered, JSON.stringify(laneManifest([webLane, apiLane])));
+    f.json(["project", "register", reordered]);
+    ingest(3, "[web] Both selectors match", ["api"]);
+    expect((await dispatch())[2]).toMatchObject({ sourceId: "3", lane: "web", state: "running" });
+    ingest(4, "[web] Unknown labels");
+    expect((await dispatch())[3]).toMatchObject({ sourceId: "4", lane: "web", state: "running" });
   } finally { f.close(); }
 });
 

@@ -198,12 +198,14 @@ export function laneStatus(store: Store, project: Project) {
 }
 
 function routeIssue(lanes: Lane[], issue: GithubIssue) {
-  const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : [];
-  const matches = lanes.filter(lane => lane.name !== "default" &&
-    (!lane.labels.length || lane.labels.some(label => labels.includes(label))) &&
-    (!lane.titlePrefix || issue.title.startsWith(lane.titlePrefix)));
-  if (matches.length > 1) return;
-  return matches[0] ?? lanes.find(lane => lane.name === "default");
+  const labels = Array.isArray(issue.labels) ? issue.labels.filter(label => typeof label === "string").map(label => label.toLowerCase()) : undefined;
+  for (const lane of lanes) {
+    if (lane.name === "default" || (lane.titlePrefix && !issue.title.startsWith(lane.titlePrefix))) continue;
+    if (!lane.labels.length) return lane;
+    if (!labels) return;
+    if (lane.labels.some(label => labels.includes(label))) return lane;
+  }
+  return lanes.find(lane => lane.name === "default");
 }
 
 export async function dispatchIssues(store: Store, adapter: Adapter, id: string) {

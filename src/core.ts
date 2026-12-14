@@ -109,9 +109,6 @@ export function projectLanes(id: string, spec: Pick<ProjectSpec, "orchestrators"
     for (const other of lanes) {
       const duplicateLabel = labels.find(label => other.labels.includes(label));
       if (duplicateLabel) throw new Error(`Lanes ${other.name} and ${name} overlap on label ${duplicateLabel}`);
-      if (titlePrefix && other.titlePrefix && (titlePrefix.startsWith(other.titlePrefix) || other.titlePrefix.startsWith(titlePrefix))) {
-        throw new Error(`Lanes ${other.name} and ${name} overlap on titlePrefix`);
-      }
     }
     lanes.push({ name, labels, titlePrefix, maxConcurrentWorkers, model });
   }
