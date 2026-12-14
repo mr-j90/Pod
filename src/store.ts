@@ -14,7 +14,7 @@ export type PersistentBot = { name: string; offer?: { purpose: string; rosterIds
   { state: "requesting" } | { state: "awaiting_owner_acceptance"; receipt: string } | { state: "active"; id: string }
 );
 export type ProjectBot = PersistentBot & { runId?: string };
-export type LaneResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; error?: string };
+export type LaneResources = { repoId?: string; runId?: string; caller?: string; bot?: ProjectBot; error?: string; generationKey?: string };
 export type DeploymentResources = LaneResources & { lanes?: Record<string, LaneResources>; repoPath?: string; checkoutIdentity?: string; checkoutKey?: string };
 export type ProvisioningRun = { id: string; projectId: string; manifestHash: string; approvalId: string | null; state: "provisioning" | "awaiting_owner_acceptance" | "active" | "degraded"; resources: string; error: string | null; owner: number; updatedAt: string };
 type AtlasDeployment = { state: ProvisioningRun["state"] | "awaiting_approval"; mcpUrl: string; bot: PersistentBot | null; error: string | null; chat: string | null; handoffAt: number | null };
@@ -129,13 +129,24 @@ export class Store {
         this.assertNoStartingOperation(old);
         const latest = this.latestProvisioning(project.id);
         if (latest?.manifestHash === manifestHash(old.manifest) && canUpdateLanes(old, project)) {
-          const resources: DeploymentResources = JSON.parse(latest.resources);
-          const lanes = projectLanes(project.id, specFor(project));
+          const { repoPath, checkoutIdentity, checkoutKey, lanes: oldBindings, ...defaultBinding }: DeploymentResources = JSON.parse(latest.resources);
+          const oldSpec = specFor(old), spec = specFor(project);
+          const oldLanes = new Map(projectLanes(project.id, oldSpec, oldSpec.orchestrator?.model).map(lane => [lane.name, lane]));
+          const lanes = projectLanes(project.id, spec, spec.orchestrator?.model);
+          const retained: Record<string, LaneResources> = {};
+          const resources: DeploymentResources = { repoPath, checkoutIdentity, checkoutKey, lanes: retained };
+          for (const { name, model } of lanes) {
+            const prior = oldLanes.get(name);
+            if (!prior || prior.model !== model) continue;
+            if (name === "default") Object.assign(resources, defaultBinding);
+            else if (oldBindings && Object.hasOwn(oldBindings, name)) retained[name] = oldBindings[name]!;
+          }
           const ready = lanes.filter(({ name }) => activeLane(laneResources(resources, name))).length;
-          const deploymentState = ready === lanes.length ? "active" : "awaiting_owner_acceptance";
+          const keepActive = old.state === "active" || old.state === "paused";
+          const deploymentState = keepActive && ready === lanes.length ? "active" : "awaiting_owner_acceptance";
           this.db.query(`INSERT INTO provisioning_runs (${deploymentColumns}) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`)
-            .run(crypto.randomUUID(), project.id, manifestHash(project.manifest), deploymentState, latest.resources, process.pid, new Date().toISOString());
-          state = old.state === "paused" ? "paused" : ready ? "active" : deploymentState;
+            .run(crypto.randomUUID(), project.id, manifestHash(project.manifest), deploymentState, JSON.stringify(resources), process.pid, new Date().toISOString());
+          state = old.state === "paused" ? "paused" : keepActive && ready ? "active" : "awaiting_owner_acceptance";
         }
       }
       this.db.query(`INSERT INTO projects(id, name, manifest, state) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
@@ -168,6 +179,9 @@ export class Store {
     return this.db.query<ProvisioningRun, [string]>(`${provisioningSelect} WHERE project_id=? ORDER BY rowid DESC LIMIT 1`).get(project);
   }
   beginDeployment(project: Project, checkout?: Checkout, expected?: ProvisioningRun) {
+  hasEarlierDeployment(project: string) {
+    return this.db.query<{ present: number }, [string]>("SELECT 1 AS present FROM provisioning_runs WHERE project_id=? LIMIT 1 OFFSET 1").get(project) !== null;
+  }
     return this.db.transaction(() => {
       const current = this.project(project.id);
       const hash = manifestHash(project.manifest);

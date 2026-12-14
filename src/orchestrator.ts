@@ -80,10 +80,10 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
   const suggestedPath = options.repoPath ?? (options.reconcile ? undefined : process.env.POD_ORCA_REPO_PATH);
   const plan = deploymentPlan(project, resolvedTemplate, suggestedPath);
   if (options.dryRun) return { ...plan, repository, ...(spec.orchestrators !== undefined && { lanes }), dryRun: true };
-  const history = store.provisioningRuns(id);
-  const latest = history[0];
+  const latest = store.latestProvisioning(id);
   const previous: DeploymentResources = latest ? JSON.parse(latest.resources) : {};
   const sameManifest = latest?.manifestHash === plan.manifestHash;
+  const usesLanes = spec.orchestrators !== undefined || (sameManifest && previous.lanes !== undefined);
   const accepted = new Map<string, NonNullable<Awaited<ReturnType<Adapter["findAcceptedBot"]>>>>();
   let failure: { error: unknown; message: string } | undefined;
   const recordFailure = (error: unknown) => {
@@ -102,7 +102,8 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
         if (match) accepted.set(name, match);
       } catch (error) { recordFailure(error); }
     }
-    const interrupted = latest.state === "provisioning" && lanes.some(({ name }) => activeLane(laneResources(previous, name)));
+    const interrupted = (latest.state === "provisioning" || project.state !== "active") &&
+      lanes.some(({ name }) => activeLane(laneResources(previous, name)));
     if (!accepted.size && !interrupted) {
       if (failure) throw failure.error;
       return;
@@ -114,12 +115,12 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
     ? resolveCheckout(suggestedPath ?? previous.repoPath)
     : undefined;
   if (checkout) validateGitCheckout(checkout, repository);
-  const { run, unchanged } = store.beginDeployment(project, checkout, options.reconcile ? latest : undefined);
+  const { run, unchanged } = store.beginDeployment(project, checkout, options.reconcile ? latest ?? undefined : undefined);
   let resources: DeploymentResources = JSON.parse(run.resources);
   const deployment = { projectId: id, template: plan.template, unchanged, provisioningRunId: run.id };
   if (unchanged) return { ...deployment, state: run.state, resources };
   const { does, reports } = resolvedTemplate;
-  const legacySuffix = spec.orchestrators === undefined && history.some(prior => prior.id !== run.id) ? run.id.slice(0, 8) : undefined;
+  const legacySuffix = !options.reconcile && !usesLanes && store.hasEarlierDeployment(id) ? run.id.slice(0, 8) : undefined;
   const save = (name: string, progress: LaneResources) => {
     resources = name === "default" ? { ...resources, ...progress } : { ...resources,
       lanes: { ...resources.lanes, [name]: { ...laneResources(resources, name), ...progress } } };
@@ -136,15 +137,17 @@ export async function deployProject(store: Store, adapter: Adapter, target: stri
         if (options.reconcile) {
           if (!acceptedBot || !offeredCheckout) continue;
           const current = offeredCheckout;
-          const provisioned = await adapter.provisionProject({ projectId: id, repository, lane: name, checkoutKey: resources.checkoutKey, ...current },
+          const provisioned = await adapter.provisionProject({ projectId: id, repository, lane: name,
+            checkoutKey: binding.generationKey ?? resources.checkoutKey, ...current },
             progress => save(name, progress), () => assertCheckout(current));
           save(name, { ...provisioned, bot: { ...acceptedBot, runId: provisioned.runId }, error: undefined });
         } else {
           const botName = binding.bot?.name ?? projectBotName(id, name === "default" ? legacySuffix : name);
+          const generationKey = binding.generationKey ?? (usesLanes && !binding.bot ? run.id.slice(0, 16) : undefined);
           const bot = await adapter.ensurePersistentBot({ name: botName, purpose: "Coordinate Pod project work.",
             does: `${does} Use pod project status ${id} to find the ${name === "default" ? "Run" : `${name} lane's Run`}.`, reports, model, offerFromBot: options.offerFromBot },
-            binding.bot, bot => save(name, { bot }));
-          save(name, { bot, error: undefined });
+            binding.bot, bot => save(name, { bot, generationKey }));
+          save(name, { bot, generationKey, error: undefined });
         }
       } catch (error) {
         save(name, { error: recordFailure(error) });
