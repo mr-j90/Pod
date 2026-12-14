@@ -39,6 +39,30 @@ POD_ORCA_REPO_PATH=/path/to/checkout pod project deploy my-project
 
 Accept the card in Atlas’s Home Chat. The service finishes provisioning. `pod project status my-project` shows the pending offer, Run, and any errors. `pod doctor` shows Orca connectivity and capabilities. `pod orca projects` lists Orca projects.
 
+### Split a project into lanes
+
+Add `spec.orchestrators` to share one repository across several orchestrators. Each lane has its own Orca bot, Run, and worker limit.
+
+```yaml
+spec:
+  orchestrators:
+    - name: api
+      match: { labels: [api] }
+      maxConcurrentWorkers: 2
+      model: gpt-6.1-terra
+    - name: web
+      match: { titlePrefix: "[pod-e2e] [web]" }
+  execution:
+    maxConcurrentWorkers: 3
+    requireReview: true
+```
+
+Lane names must be unique lowercase hyphenated identifiers. Label matching is case insensitive and accepts any label listed for the lane. Title prefixes are case sensitive. If a lane specifies both, the issue must meet both conditions. A label can belong to only one lane, and two lanes cannot use identical or nested prefixes. Use one routing label per issue and keep it consistent with the title prefix. If an issue satisfies several lanes, dispatch skips it until its labels or title identify a single lane. The project’s GitHub `issueTitlePrefix`, if set, still applies before lane routing.
+
+The implicit `default` lane receives unmatched issues. Set `spec.defaultLane: false` to leave unmatched issues undispatched. To configure the fallback’s model or worker limit, add an entry named `default` with no `match`. Lane limits default to one worker, and lane models inherit `spec.orchestrator.model`. When `orchestrators` is present, `spec.execution.maxConcurrentWorkers` is an optional project-wide cap that also counts in-flight workers from removed lanes. Without `orchestrators`, the existing project worker limit applies to the single default lane.
+
+Register the edited manifest and run `pod project deploy <id>` to post cards for the new lanes. Accept each lane’s card in Orca. The default bot uses `pod-<project>`. Named lanes use `pod-<project>-<lane>`. Accepted lanes can keep dispatching while the new cards await acceptance. Removing a lane from the registered manifest stops dispatching to its Run and keeps its bot, Run, and worker history. Both `pod status` and `pod project status <id>` show each configured lane and its worker counts. Atlas includes lanes in project and portfolio status, and `pod workers list <id>` includes the assigned lane for every worker.
+
 ### Run GitHub issue processing manually
 
 ```sh
@@ -49,7 +73,7 @@ pod workers sync pod
 pod workers list pod
 ```
 
-`beat tick` polls due sources for active projects. `beat poll <project-id> <owner/repo>` polls a configured repository immediately. Beat persists its cursor and deduplicates updates. The Pod manifest selects open issues whose title begins with `[pod-e2e]`. `project dispatch` reads stored events for an active deployment and creates at most one native task per issue, within `spec.execution.maxConcurrentWorkers`.
+`beat tick` polls due sources for active projects. `beat poll <project-id> <owner/repo>` polls a configured repository immediately. Beat persists issue labels and its cursor, and deduplicates updates. Events stored before labels were captured gain labels the next time Beat sees that issue. The Pod manifest selects open issues whose title begins with `[pod-e2e]`. `project dispatch` reads stored events for an active deployment and creates at most one native task per issue, within the configured worker limits.
 
 Pod sends issue content as untrusted JSON alongside fixed acceptance criteria. It starts Codex in a dedicated Orca worktree with local workspace write access, no shell network access, and connectors disabled. The checkout must be free of project-level Codex configuration. A human reviews and publishes the worker's changes. `workers sync` collects results, and `workers list` shows the recorded Orca task, dispatch, and completion evidence. A start whose outcome is uncertain holds its worker slot for inspection.
 
