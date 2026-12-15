@@ -19,13 +19,15 @@ Pod coordinates GitHub issue work across local Orca agents. Atlas tracks the por
 ## Requirements
 
 - macOS with the Orca app open
+- Orca CLI (`orca`) on PATH
 - [Bun](https://bun.sh)
 - Codex CLI signed in
 - GitHub CLI signed in to github.com
+- A project checkout whose `origin` points to the GitHub repository. Atlas can clone it during setup.
 
 ## Quick start
 
-1. **Start Pod.** Run `./pod up` from a fresh Pod checkout. It installs dependencies, sets up `pod` on PATH, and starts the per-user service. Accept the Atlas card in the Orca chat it names. If Orca has no bots, create a Codex bot named **Pod Setup**, ask it to run the command shown by `pod up`, and accept the Atlas card in that chat.
+1. **Start Pod.** Run `./pod up` from a fresh Pod checkout. It installs dependencies, sets up `pod` on PATH, and starts the per-user service. If the output reports a PATH update, open a new login shell. Accept the Atlas card in the Orca chat named in the output. If Orca has no bots, create a Codex bot named **Pod Setup**, ask it to run the command shown by `./pod up`, and accept the card there. Wait for Atlas to show `active` in `pod status` before continuing.
 2. **Add a repository.** In Atlas’s Home Chat, say **add `owner/repo`**.
 3. **Activate the project.** Accept the project bot card in Orca. Pod registers the checkout and creates the coordinator terminal and Run.
 
@@ -49,7 +51,13 @@ Open a GitHub issue whose title starts with `[pod-e2e]`. Pod dispatches a worker
 
 ## Upgrading
 
-Pull the latest changes into your Pod checkout. Stop any gateways or dispatch commands you started by hand, then run `pod up`. When the database needs a schema upgrade, Pod stops the previous background service, waits for it to exit, migrates the database, and restarts the service. Atlas and active projects keep their identities and existing deployments.
+Pull the latest changes into your Pod checkout. Stop any gateways or dispatch commands you started by hand, then run `pod up`.
+
+- If the database needs a schema upgrade, `pod up` stops the previous service, waits for it to exit, migrates the database, and starts the service.
+- If the launch agent plist changes, `pod up` reloads it and starts the service.
+- If the schema and plist are current, `pod up` starts a stopped service or reports `already running` and leaves the current process running. In the latter case, run `pod down` followed by `pod up` to load the updated code.
+
+Atlas and active projects keep their identities and existing deployments.
 
 ## Guides
 
@@ -89,9 +97,11 @@ spec:
     requireReview: true
 ```
 
-Lane names must be unique lowercase hyphenated identifiers. Label matching is case insensitive and accepts any label listed for the lane. A label can belong to only one lane. Title prefixes are case sensitive. If a lane specifies both, the issue must meet both conditions. Pod routes a single match directly. Without focus, overlapping matches go to the first match in manifest order. An issue waits for its assigned lane if it is full or awaiting acceptance. The project’s GitHub `issueTitlePrefix`, if set, still applies before lane routing.
+Lane names must be unique lowercase hyphenated identifiers. Label matching is case insensitive and accepts any label listed for the lane. A label can belong to only one lane. Title prefixes are case sensitive. If a lane specifies both, the issue must meet both conditions. An issue waits for its assigned lane if it is full or awaiting acceptance. The project’s GitHub `issueTitlePrefix`, if set, still applies before lane routing.
 
-The implicit `default` lane receives unmatched issues. Set `spec.defaultLane: false` to leave unmatched issues undispatched. To configure the fallback’s model or worker limit, add an entry named `default` with no `match`. Lane limits default to one worker, and lane models inherit `spec.orchestrator.model`. When `orchestrators` is present, `spec.execution.maxConcurrentWorkers` is an optional project-wide cap that also counts in-flight workers from removed lanes. Without `orchestrators`, the existing project worker limit applies to the single default lane.
+On projects without focus, Pod uses the first matching named lane in manifest order and sends unmatched issues to the implicit `default` lane. Set `spec.defaultLane: false` to disable the fallback. On focus-enabled projects, issues with zero or multiple named-lane matches and no routing label go to [triage](#triage-ambiguous-issues-by-focus).
+
+To configure the fallback’s model or worker limit, add an entry named `default` with no `match`. Lane limits default to one worker, and lane models inherit `spec.orchestrator.model`. When `orchestrators` is present, `spec.execution.maxConcurrentWorkers` is an optional project-wide cap that also counts in-flight workers from removed lanes. Without `orchestrators`, the existing project worker limit applies to the single default lane.
 
 Register the edited manifest and run `pod project deploy <id>` to post cards for the new lanes. Accept each lane’s card in Orca. The default bot uses `pod-<project>`. Named lanes use `pod-<project>-<lane>`. Accepted lanes with unchanged bot settings can keep dispatching while new cards await acceptance.
 
@@ -103,7 +113,7 @@ Both `pod status` and `pod project status <id>` show each configured lane, its f
 
 ### Triage ambiguous issues by focus
 
-Setting at least one `focus` opts the project into triage for issues with zero or several named-lane matches. Pod classifies the issue title and description using the existing Codex CLI login and the model in `spec.orchestrator.model`. Set `spec.triage.model` to override it. If both are omitted, Codex picks its default. Pod makes at most one triage call per project per dispatch cycle and uses one available slot from the project-wide worker limit while the call runs.
+Setting `focus` on at least one lane enables triage. Once Beat has recorded an issue’s labels, Pod checks for a routing label first. In its absence, Pod routes a single named-lane match directly and sends issues with zero or multiple matches to triage. Pod classifies the issue title and description using the existing Codex CLI login and the model in `spec.orchestrator.model`. Set `spec.triage.model` to override it. If both are omitted, Codex picks its default. Pod makes at most one triage call per project per dispatch cycle and uses one available slot from the project-wide worker limit while the call runs.
 
 Pod uses the GitHub CLI login to post a short reason and apply a label such as `pod:lane:api`. These labels take precedence over match rules on focus-enabled projects. Use one to assign an issue before triage or correct its lane before launch. An issue with multiple routing labels or a label for an unknown lane appears under `routingConflicts` in project status and waits for the owner to replace the conflicting labels. Reserve the `pod:lane:` prefix for routing labels. Pod shortens long names with a stable suffix. `pod:lane:default` selects the fallback, or leaves the issue undispatched if the fallback is disabled. A queued task in a focus-enabled project can change lanes when Pod knows it never launched. A worker with an uncertain launch keeps its slot and lane.
 
@@ -148,6 +158,18 @@ Use `pod project pause <id>`, `pod project resume <id>`, or `pod project archive
 The owner accepts bot cards in the Orca app. An agent can propose a project, and the proposal may leave a draft manifest and a local clone. Declining a card leaves the project unprovisioned. Pod waits for a new bot in Orca’s roster with the current card’s marker before it changes the Orca checkout registry or creates a coordinator terminal or Run.
 
 An agent running as the owner’s macOS user can edit Pod’s local database and affect recorded lifecycle, provisioning, and scheduling state. The card remains the owner’s authorization to create a bot in Orca.
+
+## Troubleshooting
+
+| Symptom | What to do |
+| --- | --- |
+| You declined a project card. | Wait five minutes, then repeat the request in Atlas. |
+| You need to replace the Atlas card or retry an unanswered handoff. | Wait five minutes, then run `pod up` again. |
+| Orca already has a bot with the proposed name. | Rename the existing bot in Orca before retrying. |
+| A lane shows `card_not_posted`. | Run the retry command shown in its status. |
+| A command tells you to run `pod up` to upgrade the database. | Run `pod up` to apply the schema upgrade. |
+| An uncertain worker startup still holds a slot. | Check in Orca that any launch request has finished and no worker is running. If project status shows a release command, run `pod workers release <worker-id>`. |
+| You need the service logs. | Find the log path in `pod status`. |
 
 ## Reference
 
@@ -225,15 +247,3 @@ bun test
 - [`tests/`](tests/) contains test suites and fixtures.
 - [`projects/`](projects/) contains the Pod manifest and examples.
 - [`SPEC.md`](SPEC.md) describes the architecture and tracks the remaining proof-of-concept acceptance criteria.
-
-## Troubleshooting
-
-| Symptom | What to do |
-| --- | --- |
-| You declined a project card. | Wait five minutes, then repeat the request in Atlas. |
-| You need to replace the Atlas card or retry an unanswered handoff. | Wait five minutes, then run `pod up` again. |
-| Orca already has a bot with the proposed name. | Rename the existing bot in Orca before retrying. |
-| A lane shows `card_not_posted`. | Run the retry command shown in its status. |
-| A command tells you to run `pod up` to upgrade the database. | Run `pod up` to apply the schema upgrade. |
-| An uncertain worker startup still holds a slot. | Check in Orca that any launch request has finished and no worker is running. If project status shows a release command, run `pod workers release <worker-id>`. |
-| You need the service logs. | Find the log path in `pod status`. |
